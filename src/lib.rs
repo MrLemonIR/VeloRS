@@ -165,12 +165,15 @@
 //! dependencies for it). Do not claim the APK graph is
 //! rustyline-free until that flag lands and is verified in a
 //! real Android build, which this lane did not run. Likewise the
-//! release profile's `panic = "abort"` means the JNI
-//! `catch_unwind` guards only help unwind builds; in the APK a
-//! panic aborts the process either way, so JNI code below is
-//! written to avoid panicking (poison-tolerant locks, checked
-//! table/function pointers, modified-UTF-8 conversion) rather
-//! than relying on catching.
+//! release profile is `panic = "unwind"` (P0 reliability:
+//! a worldgen/engine panic must be containable and shut the
+//! server down gracefully, never abort the process), so the
+//! JNI `catch_unwind` guards below are live in release/APK
+//! builds too. JNI code is still written to avoid panicking
+//! (poison-tolerant locks, checked table/function pointers,
+//! modified-UTF-8 conversion) rather than relying on
+//! catching, because a panic must never unwind across the
+//! JNI boundary into the JVM.
 
 /// Vendored upstream Velors Brigadier command crate.
 pub use velors_command;
@@ -1763,9 +1766,9 @@ mod jni_android {
     static HANDLE: OnceLock<Mutex<Option<crate::ServerHandle>>> = OnceLock::new();
     fn handle() -> &'static Mutex<Option<crate::ServerHandle>> { HANDLE.get_or_init(|| Mutex::new(None)) }
 
-    /// Poison-tolerant lock: with `panic = "abort"` in the release
-    /// profile a poisoned `unwrap()` would kill the app on the
-    /// next JNI call; the guarded state (an Option) stays usable.
+    /// Poison-tolerant lock: a poisoned `unwrap()` would panic
+    /// on the next JNI call; the guarded state (an Option)
+    /// stays usable.
     fn lock<T>(m: &Mutex<T>) -> MutexGuard<'_, T> {
         m.lock().unwrap_or_else(|e| e.into_inner())
     }

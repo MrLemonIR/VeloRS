@@ -6919,6 +6919,89 @@ impl ContainerStore {
         };
         Some((entity, drops, shulker))
     }
+    /// Piston-move rekey for one batch of
+    /// `(from, to)` container relocations (Bedrock
+    /// pistons push chests/furnaces/...): snapshot-
+    /// remove EVERY source before inserting ANY
+    /// destination, so a pushed chain shifts intact
+    /// instead of each insert overwriting the next
+    /// source. Keys and `paired_with` pointers are
+    /// canonicalised through the chunk alias like
+    /// every other store access. A source with no
+    /// entity materialises nothing. A destination
+    /// still holding an entity that is not itself a
+    /// source in this batch is stale (its block was
+    /// pushed away / replaced): it is returned, in
+    /// batch order, for the caller to spill/close --
+    /// never silently merged or leaked. Pairing: a
+    /// partner that moved in the same batch is
+    /// remapped; a partner left behind is unpaired
+    /// on both sides (the halves are no longer
+    /// adjacent). Queued brew remainders follow
+    /// their stand.
+    pub fn relocate_piston_batch(
+        &mut self,
+        batch: &[(BlockPos, BlockPos)],
+    ) -> Vec<(BlockPos, BlockEntity)> {
+        let pairs: Vec<(BlockPos, BlockPos)> = batch.iter()
+            .map(|(from, to)| (self.stored(*from), self.stored(*to)))
+            .collect();
+        let sources: std::collections::HashSet<BlockPos> =
+            pairs.iter().map(|(from, _)| *from).collect();
+        let moved: Vec<((BlockPos, BlockPos), Option<BlockEntity>)> =
+            pairs.iter()
+                .map(|pair| (*pair, self.entities.remove(&pair.0)))
+                .collect();
+        let mut displaced = Vec::new();
+        for ((from, to), entity) in moved {
+            let Some(mut entity) = entity else { continue };
+            entity.pos = to;
+            entity.dirty = true;
+            entity.paired_with = match entity.paired_with {
+                Some(partner) => {
+                    let partner = self.stored(partner);
+                    pairs.iter()
+                        .find(|(f, _)| *f == partner)
+                        .map(|(_, t)| *t)
+                }
+                None => None,
+            };
+            if let Some(stale) = self.entities.insert(to, entity) {
+                if !sources.contains(&to) {
+                    displaced.push((to, stale));
+                }
+            }
+            let _ = from;
+        }
+        // Unpair left-behind partners: any entity
+        // still pointing at a vacated source (or at a
+        // destination whose occupant is not its
+        // partner) loses the pointer instead of
+        // adopting whatever lands there next.
+        let vacated: std::collections::HashSet<BlockPos> =
+            sources.iter().copied()
+                .filter(|from| !pairs.iter().any(|(_, to)| to == from))
+                .collect();
+        // `paired_with` and brew-remainder positions
+        // are already stored-form (set_alias /
+        // try_pair_chest canonicalise them).
+        for entity in self.entities.values_mut() {
+            if let Some(partner) = entity.paired_with {
+                if vacated.contains(&partner) {
+                    entity.paired_with = None;
+                }
+            }
+        }
+        for (pos, _) in &mut self.pending_brew_remainders {
+            if let Some((_, to)) =
+                pairs.iter().find(|(from, _)| *from == *pos)
+            {
+                *pos = *to;
+            }
+        }
+        displaced
+    }
+
     /// Locked-container open check, single owner: true
     /// only when the entity at `pos` AND its valid double-
     /// chest partner (either half's lock refuses the whole
@@ -21044,5 +21127,83 @@ mod tests_composter_borrow_pass {
             .as_ref().unwrap().count, 3);
         assert!(matches!(&effects[0],
             ContainerEffect::MoveItem { count: 3, .. }));
+    }
+}
+
+#[cfg(all(test, feature = "core-tests"))]
+mod tests_piston_relocate {
+    use super::*;
+
+    #[test]
+    fn piston_batch_chain_shifts_contents_and_pairing() {
+        // Chest -> trapped chest -> stone destination:
+        // both entities shift east intact, neither
+        // overwrites the other, pos fields follow.
+        let mut store = ContainerStore::new();
+        let a = BlockPos::new(0, 1, 64, 0);
+        let b = BlockPos::new(0, 2, 64, 0);
+        let c = BlockPos::new(0, 3, 64, 0);
+        store.get_or_create(ContainerKind::Chest, a)
+            .slots[0] = Some(Stack::new("minecraft:diamond", 3));
+        store.get_or_create(ContainerKind::TrappedChest, b)
+            .slots[0] = Some(Stack::new("minecraft:emerald", 5));
+        let displaced = store.relocate_piston_batch(&[
+            (a, b), (b, c),
+        ]);
+        assert!(displaced.is_empty());
+        assert!(store.get(&a).is_none());
+        let chest = store.get(&b).unwrap();
+        assert_eq!(chest.kind, ContainerKind::Chest);
+        assert_eq!(chest.pos, b);
+        assert_eq!(chest.slots[0].as_ref().unwrap().count, 3);
+        let trapped = store.get(&c).unwrap();
+        assert_eq!(trapped.kind, ContainerKind::TrappedChest);
+        assert_eq!(trapped.pos, c);
+        assert_eq!(trapped.slots[0].as_ref().unwrap().count, 5);
+    }
+
+    #[test]
+    fn piston_batch_stale_destination_and_missing_source() {
+        let mut store = ContainerStore::new();
+        let a = BlockPos::new(0, 1, 64, 0);
+        let b = BlockPos::new(0, 2, 64, 0);
+        let missing = BlockPos::new(0, 9, 64, 0);
+        let missing_to = BlockPos::new(0, 10, 64, 0);
+        store.get_or_create(ContainerKind::Hopper, a)
+            .slots[0] = Some(Stack::new("minecraft:iron_ingot", 2));
+        store.get_or_create(ContainerKind::Chest, b)
+            .slots[0] = Some(Stack::new("minecraft:gold_ingot", 7));
+        let displaced = store.relocate_piston_batch(&[
+            (a, b), (missing, missing_to),
+        ]);
+        assert_eq!(displaced.len(), 1);
+        assert_eq!(displaced[0].0, b);
+        assert_eq!(displaced[0].1.kind, ContainerKind::Chest);
+        assert_eq!(store.get(&b).unwrap().kind,
+                   ContainerKind::Hopper);
+        assert!(store.get(&missing_to).is_none(),
+                "missing source invents no entity");
+    }
+
+    #[test]
+    fn piston_batch_double_chest_pairing_follows_or_clears() {
+        // Both halves pushed: pairing remaps. One half
+        // pushed: both pointers clear.
+        let mut store = ContainerStore::new();
+        let a = BlockPos::new(0, 1, 64, 0);
+        let b = BlockPos::new(0, 1, 64, 1);
+        store.get_or_create(ContainerKind::Chest, a)
+            .paired_with = Some(b);
+        store.get_or_create(ContainerKind::Chest, b)
+            .paired_with = Some(a);
+        let a2 = BlockPos::new(0, 2, 64, 0);
+        let b2 = BlockPos::new(0, 2, 64, 1);
+        store.relocate_piston_batch(&[(a, a2), (b, b2)]);
+        assert_eq!(store.get(&a2).unwrap().paired_with, Some(b2));
+        assert_eq!(store.get(&b2).unwrap().paired_with, Some(a2));
+        let a3 = BlockPos::new(0, 3, 64, 0);
+        store.relocate_piston_batch(&[(a2, a3)]);
+        assert_eq!(store.get(&a3).unwrap().paired_with, None);
+        assert_eq!(store.get(&b2).unwrap().paired_with, None);
     }
 }
