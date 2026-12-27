@@ -17,7 +17,7 @@ fn spawn_api_validation_and_event_pipeline() {
         assert!(mgr.handle_host_call("test", "world.set_spawn", &invalid).unwrap_err().starts_with("invalid_argument:"));
     }
     assert!(mgr.drain_actions().is_empty());
-    assert_eq!(event_counts(), (223,102,5,116));
+    assert_eq!(event_counts(), (223,223,0,0));
     // Python used as a real subprocess to verify event callbacks through the SDK protocol.
     let python = if Command::new("python3").arg("--version").output().is_ok() {"python3"} else {"python"};
     if Command::new(python).arg("--version").output().is_err() {

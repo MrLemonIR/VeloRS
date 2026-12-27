@@ -1,141 +1,14 @@
-//! BH lane14 wiring-proof tests: gameplay / items call sites.
+//! Check gameplay and item rules against the vendored crates, and pin
+//! the calls that connect those rules to the Bedrock server. The pure
+//! adapter tests cover return values. The source checks distinguish
+//! the live entry points from helpers exercised only by tests.
 //!
-//! Status these tests pin (2026-12-15, see PROVENANCE.md):
-//! `crates/velors-gameplay` + `crates/velors-items` are vendored
-//! verbatim, are root `[dependencies]`, and are re-exported from
-//! `src/lib.rs` (`pub use velors_gameplay; pub use velors_items;`),
-//! so this file calls the vendored code directly through
-//! `pocketrust::velors_gameplay` / `pocketrust::velors_items` and
-//! cross-checks the Bedrock call sites against it. Root deps now
-//! also include `velors-command`, `velors-client-lib`
-//! (`default-features = false`) and `mod_api`
-//! (`velors-mod-vocab`); `src/lib.rs` re-exports command/core/
-//! gameplay/items/world/`mod_api` but NOT `velors_client_lib`,
-//! which the cfg-gated code in `entities.rs` names directly,
-//! plus exactly one shim use in `gameplay.rs`
-//! (`use velors_client_lib::mobs::Species;` inside the vehicle
-//! `can_ride_cart`) and exactly one fully-qualified
-//! `velors_client_lib::mobs::Species::Zombie` in `player.rs`
-//! (inside `can_ride_cart_velors`), both pinned by exact count
-//! below -- not a blanket allowance for client-lib use.
-//! The level bridge DOES exist now (`VelorsLevel` +
-//! `velors_level::{velors_villager_social_tick,
-//! velors_mob_loot_tick}` in `entities.rs`, plus
-//! `DirectVillagerGameplay` in `villager.rs`, with cfg-gated tick
-//! entry points and a `#[cfg(not(...))]` Bedrock fallback), and
-//! the gate is now ON by default: root `build.rs` emits
-//! `cargo:rustc-cfg=velors_gameplay` (plus the
-//! `rustc-check-cfg` declaration) for every build of the root
-//! package -- lib, bin, tests and the Android cdylib, so
-//! `scripts/*.sh` / the APK inherit it with no `RUSTFLAGS`.
-//! `VELORS_GAMEPLAY_WIRED` / `VILLAGER_GAMEPLAY_WIRED` are
-//! therefore true in a default build. Opt-out for bisect /
-//! fallback comparison only: `BH_NO_VELORS_GAMEPLAY=1`.
-//!
-//! Honest scope -- cfg ON is not "all Velors gameplay live".
-//! Only gated systems with a live caller run. Today that is:
-//! (a) the 200-tick villager social pass in `tick_mobs_impl`,
-//! which calls `velors_level::velors_villager_social_tick`
-//! (reputation / meet / farmer composter work / golem,
-//! instantiating `DirectVillagerGameplay` exactly once,
-//! pinned below) instead of the Bedrock fallback; and
-//! (b) ground loot -- `server.rs` swapped to
-//! `tick_mobs_with_items` / `tick_mobs_single_with_items` with
-//! `&mut dim.items` (pinned by
-//! `server_tick_mobs_with_items_swap_is_live` below), so
-//! `mob_loot_pickup` -> `velors_mob_loot_tick` runs on the
-//! live server. That loot pass DOES instantiate
-//! `DirectVelorsGameplay` (exactly once, pinned below) and
-//! runs mob looting / villager pickups / reputation through
-//! it, plus one direct `piglins::piglin_pickups(` call.
-//! Still not live via the entities adapter: its pure
-//! TNT/boat/minecart rules have no server caller through
-//! `VelorsGameplayAdapter` (boat/cart rules reach the server
-//! via the separate `player.rs` `*_velors` methods below);
-//! the Bedrock fallback adapters are what an opt-out
-//! (`BH_NO_VELORS_GAMEPLAY=1`) build runs.
-//!
-//! Proven two ways:
-//! 1. Behaviour: vendored pure rules (boats / minecarts / primed
-//!    TNT / mining / cooldown component / enchant level names)
-//!    called directly and matched against the `entities` adapter
-//!    fallback, `inventory::items` (food, shield, bundle, dig
-//!    speed / break time; its `use_cooldown_ticks` feeds
-//!    Bedrock prototype seconds (ender pearl/chorus 1s, goat
-//!    horn 7s, wind charge 0.5s) into Velors
-//!    `velors_items::cooldowns` resolution, asserted directly
-//!    below -- shield 0, its 5-tick raise delay is separate) and
-//!    `velors_adapter` (id mapping,
-//!    bundle, cooldowns, food, damage chain, shield, POI, modes,
-//!    merchant cost, immunity, fall, mining modifiers/progress);
-//!    `inventory::gameplay` velors-world/core calls cross-checked
-//!    against the adapter so call paths cannot drift.
-//! 2. Source audit (`include_str!`, comment lines stripped): the
-//!    direct `velors_gameplay::*` call sites exist in
-//!    `entities.rs` / `villager.rs` and, except exactly three
-//!    inline-`#[cfg(velors_gameplay)]` calls in
-//!    entities.rs before `DirectVelorsGameplay` (one
-//!    `piglins::finish_admiring(` in the tick; exact counts
-//!    pinned), every one
-//!    sits at or after the cfg-gated `DirectVelorsGameplay` /
-//!    `DirectVillagerGameplay` structs (the tick entry points
-//!    before them call `velors_level::*` under their own cfg);
-//!    their vendored targets exist. `player.rs` now also calls
-//!    `velors_gameplay::*` directly: exactly 5 code references
-//!    (boats `clamp_rider_yaw`, minecarts `cart_seat` /
-//!    `cart_push_from` / `cart_is_destroyed` / `can_ride_cart`,
-//!    in the ungated `*_velors` rider methods, beside the older
-//!    adapter-generic methods). `server.rs` calls 4 of those 5
-//!    (`can_ride_cart_velors`, `minecart_push_velors`,
-//!    `clamp_boat_rider_yaw_velors`,
-//!    `minecart_seat_position_velors`); `vehicle_hit_destroys_velors`
-//!    has NO server caller yet (0, pinned) -- compiled/tested in
-//!    `player.rs` only, not live behaviour.
-//!    live `velors_items::` / `velors_adapter::` /
-//!    `velors_world::` / `velors_core::` call sites exist in
-//!    items / gameplay / containers / crafting / inventory /
-//!    entities / player / velors_adapter; `server.rs` really
-//!    calls `inventory::gameplay::*` + `inventory::items::*` and
-//!    the `tick_mobs_with_items` / `tick_mobs_single_with_items`
-//!    swap with `&mut dim.items` that makes loot live; root
-//!    Cargo.toml depends on velors-core/world/gameplay/items/
-//!    command/client-lib + `mod_api`. `gameplay::can_ride_cart`
-//!    is now the direct `minecarts::can_ride_cart(Species, ..)`
-//!    call (Bedrock short name mapped to `Species`); its single
-//!    `velors_client_lib` shim use is pinned by exact count.
-//!    Food `eat_ticks` in `items.rs` is a local Bedrock table
-//!    value (32 normal / 16 dried kelp), NOT a
-//!    `velors_world::consumable::consume_ticks` call -- that
-//!    call has 0 occurrences in `items.rs`, pinned below. The
-//!    old durability/enchant inject-and-read-back wrappers are
-//!    gone as tautologies: `inventory.rs` proper names
-//!    `velors_items::` exactly 3 times, all equipment-slot
-//!    ordinals/names (`equipment::{ARMOR, OFFHAND}`,
-//!    `equipment::{CHEST, HEAD, OFFHAND}`,
-//!    `equipment::SLOT_NAMES`; pinned exactly below), not
-//!    durability -- its `max_durability` is still a local
-//!    Bedrock table; `gameplay`/`items` are `#[path]` submodules
-//!    pinned via their own files), and `crafting.rs` names no
-//!    `velors_items::durability::stack_max_damage(` /
-//!    `crate::velors_adapter::short_name(` (it imports the owner
-//!    `crate::inventory::gameplay::short_name`;
-//!    its real Velors call is the bundle `from_items`).
-//!    `gameplay.rs` damage now calls
-//!    `velors_world::damage_reduction::{after_armor,after_magic}`
-//!    (not `combat_rules::after_*`; `combat_rules::ArmorWorld`
-//!    is the trait it implements).
-//!
-//! The cfg gate became default via `build.rs` (2026-12-15); the
-//! old pinned-gate assertion was flipped, not deleted:
-//! `direct_gameplay_cfg_on_by_default` now asserts WIRED true
-//! (via the `BH_VELORS_GAMEPLAY_CFG` marker `build.rs` emits,
-//! so an intentional `BH_NO_VELORS_GAMEPLAY=1` opt-out build
-//! asserts the consistent off state instead of a false red),
-//! and `build_rs_turns_velors_gameplay_on_by_default` audits
-//! `build.rs` / `Cargo.toml` / `scripts/*.sh` so the default
-//! cannot silently regress to opt-in. If the cfg is ever
-//! removed entirely, flip these pins to assert the ungated
-//! direct path instead of deleting the proof.
+//! The default build enables velors_gameplay. Villager social and
+//! witness updates have Bedrock fallback paths when the cfg is off.
+//! The ground loot pass and several vehicle rules use gameplay
+//! directly. Keep separate checks for the live server tick, the
+//! bridge, and the Bedrock adapters so a change of caller shows up
+//! even when the underlying helper still works.
 
 use pocketrust::entities::{
     velors_damage_after_reduction, velors_entity_loot_table_id,
@@ -201,14 +74,7 @@ fn direct_gameplay_cfg_on_by_default() {
          build (build.rs emits the cfg; opt out only via \
          BH_NO_VELORS_GAMEPLAY=1)"
     );
-    // Honest scope: WIRED true means the gated code compiles
-    // in, not that every gated system runs. The live direct
-    // systems are the tick_mobs villager social pass
-    // (instantiates DirectVillagerGameplay) and ground loot
-    // via the server tick_mobs_with_items swap (loot pass
-    // instantiates DirectVelorsGameplay), both pinned by
-    // exact count below. The Bedrock fallback adapters are
-    // the opt-out path. See the file header.
+    // The local adapters remain available in the default build.
     assert!(!BedrockGameplayAdapter.is_direct_velors());
     assert!(!BedrockVillagerAdapter.is_direct_velors());
 }
@@ -231,27 +97,14 @@ fn vendored_gameplay_pure_rules_called_directly_match_fallback() {
             "boat wood for {item}"
         );
     }
-    // Bare `chest_boat`/`chest_raft` are the one deliberate
-    // divergence, not a match: Bedrock carries the wood in
-    // aux/meta, so the fallback (and the adapter, whose wood
-    // whitelist shields callers) refuse to guess and answer
-    // `None` -- pinned again in `gameplay_adapter_boat_rules`
-    // below. The vendored Velors suffix strip has no such
-    // guard: `chest_boat` loses `_boat` and reports a bogus
-    // wood `"chest"` with chest=false, so the raw vendored
-    // call must never be fed a bare Bedrock id directly.
+    // Bare Bedrock chest variants carry the wood in aux data.
+    // Neither implementation can infer a wood named "chest".
     for item in ["minecraft:chest_boat", "minecraft:chest_raft"] {
-        assert_eq!(
-            boats::any_boat_wood(item),
-            Some(("chest", false)),
-            "vendored quirk for {item}"
-        );
+        assert_eq!(boats::any_boat_wood(item), None, "vendored {item}");
         assert_eq!(a.boat_wood(item), None, "fallback for {item}");
         assert_eq!(adapter::boat_wood(item), None, "adapter for {item}");
     }
     assert_eq!((boats::WIDTH, boats::HEIGHT), a.boat_size());
-    // Vendored sizes are f32-as-f64, fallback literals are f64:
-    // same vanilla values, not bit-identical.
     assert!((minecarts::WIDTH - a.minecart_size().0).abs() < 1e-6);
     assert!((minecarts::HEIGHT - a.minecart_size().1).abs() < 1e-6);
     assert_eq!(tnt::PrimedTnt::SIZE, 0.98_f32 as f64);
@@ -409,7 +262,7 @@ fn gameplay_adapter_boat_rules() {
 #[test]
 fn gameplay_adapter_minecart_and_tnt_rules() {
     let a = BedrockGameplayAdapter;
-    assert_eq!(a.minecart_size(), (0.98, 0.7));
+    assert_eq!(a.minecart_size(), (0.98_f32 as f64, 0.7_f32 as f64));
     assert_eq!(a.cart_push_from([0.0, 64.0, 0.0], [0.0, 64.0, 0.0]), None);
     let (px, pz) = a
         .cart_push_from([1.0, 64.0, 0.0], [0.0, 64.0, 0.0])
@@ -862,9 +715,10 @@ fn count_code(src: &str, needle: &str) -> usize {
 }
 
 fn assert_code_contains(src: &str, file: &str, needles: &[&str]) {
+    let code = code_lines(src).join("\n");
     for needle in needles {
         assert!(
-            count_code(src, needle) > 0,
+            code.contains(*needle),
             "{file}: missing call site `{needle}`"
         );
     }
@@ -887,9 +741,22 @@ const BUILD_SLOT_SH: &str = include_str!("../scripts/build-slot.sh");
 const BUILD_APK_SH: &str = include_str!("../scripts/build-apk.sh");
 const VERIFY_DIST_SH: &str = include_str!("../scripts/verify-dist.sh");
 
+// The host also consumes gameplay types outside the Direct adapters.
+// Track the pre-adapter references by module so that new dependencies
+// require a deliberate update even if a different call is removed.
+fn assert_gameplay_modules(src: &str, expected: &[(&str, usize)]) {
+    let mut counts = std::collections::BTreeMap::new();
+    let code = code_lines(src).join("\n");
+    for path in code.split("velors_gameplay::").skip(1) {
+        let module = path.trim_start().split("::").next().unwrap();
+        *counts.entry(module).or_insert(0) += 1;
+    }
+    assert_eq!(counts, expected.iter().copied().collect());
+}
+
 #[test]
-fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
-    // Every direct call the Direct impl is supposed to make.
+fn direct_gameplay_call_sites_and_villager_cfg_gates() {
+    // Direct calls and the shared villager trait defaults.
     assert_code_contains(
         ENTITIES,
         "src/entities.rs",
@@ -898,8 +765,10 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
             "velors_gameplay::villagers::villager_pickups(",
             "velors_gameplay::villagers::villager_meet(",
             "velors_gameplay::villagers::villager_golem_check(",
-            "velors_gameplay::villagers::kick_villager_out_of_bed(",
-            "velors_gameplay::villagers::villager_reputation_of(",
+            "fn villager_kick_out_of_bed(",
+            "fn villager_reputation(&self, entities:",
+            "v.reputation(player)",
+            "velors_gameplay::minecarts::push_quarter(push)",
             "velors_gameplay::mob_looting::tick_mob_looting(",
             "velors_gameplay::piglins::finish_admiring(",
             "velors_gameplay::tnt::PrimedTnt::SIZE",
@@ -921,44 +790,28 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
             "velors_gameplay::minecarts::can_ride_cart(",
             "velors_gameplay::villager_level::VillagerLevel",
             "velors_gameplay::mob_looting::LootingLevel",
-            // velors-client-lib dep is named only inside the
-            // cfg-gated direct/bridge code (Species for
-            // can_ride_cart, the shadow level's Mob/Item types).
+            "velors_client_lib::items::ItemStack::new(",
             "use velors_client_lib::mobs::Species;",
             "use velors_client_lib as hc;",
             "pub use velors_level::VelorsLevel;",
             "pub mod velors_level {",
-            // Cfg-gated tick entry points + Bedrock fallback.
+            // Level entry points and the Bedrock social fallback.
             "velors_level::velors_villager_social_tick(",
             "velors_level::velors_mob_loot_tick(",
             "#[cfg(not(velors_gameplay))]",
         ],
     );
-    assert!(
-        count_code(ENTITIES, "#[cfg(velors_gameplay)]") >= 4,
-        "src/entities.rs: cfg-gated direct/bridge paths vanished"
-    );
-
-    // All velors_gameplay / velors_client_lib code references
-    // sit after the cfg-gated Direct struct starts, except the
-    // pinned pre-Direct calls: the piglin hand-over and admire
-    // finish (ungated single-owner Velors paths; local fallback
-    // cores deleted, finish total count 2 incl. one entities
-    // test call after the Direct struct), pinned exactly
-    // below. The one fox_food call is the bridge
-    // `FoxLevel::fox_food` after the Direct struct (the
-    // facade fox/dolphin duplicates are deleted). No other
-    // ungated direct reference may
-    // silently become a live claim.
-    assert_eq!(
-        count_code(
-            ENTITIES,
-            "velors_gameplay::piglins::finish_admiring("
-        ),
-        2,
-        "src/entities.rs piglin finish_admiring count changed \
-         from 2 (1 ungated tick call + 1 test call)"
-    );
+    // Social ticks and witness updates still have fallback paths.
+    let code = code_lines(ENTITIES).join("").split_whitespace().collect::<String>();
+    for call in [
+        "#[cfg(velors_gameplay)]{letev=velors_level::velors_villager_social_tick(",
+        "#[cfg(not(velors_gameplay))]villager_social_tick(entities)",
+        "#[cfg(velors_gameplay)]extra.extend(velors_level::velors_villager_murdered(",
+        "#[cfg(not(velors_gameplay))]villager_witness_kill(",
+    ] {
+        assert!(code.contains(call), "missing gated call {call}");
+    }
+    assert_eq!(count_code(ENTITIES, "velors_gameplay::piglins::finish_admiring("), 1);
     assert_eq!(
         count_code(ENTITIES, "velors_gameplay::foxes::fox_food("),
         1,
@@ -966,15 +819,11 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
          (bridge FoxLevel::fox_food only; facade duplicates \
          deleted)"
     );
-    // Live instantiations, exact counts (re-audited
-    // 2026-12-15): the loot pass instantiates
-    // DirectVelorsGameplay once and calls piglin_pickups
-    // once; the social pass instantiates
-    // DirectVillagerGameplay once. Zero would mean the
-    // header's live-scope claim is stale again.
     for (needle, want) in [
         ("let mut adapter = DirectVelorsGameplay { level };", 1),
-        ("velors_gameplay::piglins::piglin_pickups(", 1),
+        ("adapter.level.piglin_pickups();", 1),
+        ("level.finish_admiring(", 1),
+        ("level.give_piglin(0, &stack)", 1),
         ("DirectVillagerGameplay::new(level)", 1),
         ("adapter.mob_looting_tick(", 1),
         ("adapter.work_at_composter(", 1),
@@ -983,61 +832,29 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
             count_code(ENTITIES, needle),
             want,
             "src/entities.rs `{needle}` count changed from \
-             {want}: update the header live-scope note honestly"
+             {want}: check the live callers"
         );
     }
-    let direct_start = ENTITIES
-        .find("pub struct DirectVelorsGameplay")
+    let (host, _) = ENTITIES.split_once("pub struct DirectVelorsGameplay")
         .expect("DirectVelorsGameplay exists");
-    let cfg_at = ENTITIES[..direct_start]
-        .rfind("#[cfg(velors_gameplay)]")
-        .expect("DirectVelorsGameplay is cfg-gated");
-    assert!(cfg_at < direct_start);
-    for (idx, line) in ENTITIES.lines().enumerate() {
-        if line.trim_start().starts_with("//") {
-            continue;
-        }
-        if line.contains("velors_gameplay::")
-            || line.contains("velors_client_lib")
-        {
-            let byte = ENTITIES
-                .lines()
-                .take(idx)
-                .map(|l| l.len() + 1)
-                .sum::<usize>();
-            // The pre-Direct allow-list: the ungated piglin
-            // hand-over/admire-finish single-owner paths (incl.
-            // the bridge ItemStack construction; exact counts
-            // pinned above, so this allow-list cannot silently
-            // widen in count).
-            let inline_cfg_exception = line.contains(
-                "velors_gameplay::piglins::finish_admiring(",
-            ) || line.contains(
-                "velors_gameplay::piglins::give_piglin(",
-            ) || line.contains(
-                "velors_client_lib::items::ItemStack::new(",
-            );
-            assert!(
-                byte > direct_start || inline_cfg_exception,
-                "src/entities.rs:{}: ungated velors_gameplay call: {}",
-                idx + 1,
-                line.trim()
-            );
-        }
-    }
+    assert_gameplay_modules(host, &[
+        ("boats", 9),
+        ("fireworks", 2),
+        ("minecarts", 8),
+        ("natural_spawning", 7),
+        ("pandas", 2),
+        ("piglin_level", 2),
+        ("seats", 1),
+        ("tick_profile", 10),
+        ("tnt", 14),
+        ("trident", 7),
+        ("villager_level", 9),
+        ("wandering_trader", 3),
+    ]);
 
-    // Player side: BOTH paths exist now. The adapter-generic
-    // rider methods remain, AND the ungated `*_velors` rider
-    // methods call velors_gameplay directly -- exactly 5 code
-    // references (not 0; the old adapter-only pin is stale).
-    // Exact count + each needle, so a 6th direct call must be
-    // justified and this pin updated deliberately.
-    assert_eq!(
-        count_code(PLAYER, "velors_gameplay::"),
-        5,
-        "src/player.rs velors_gameplay count changed from the \
-         5 direct *_velors rider calls: update lane14 pins"
-    );
+    // Five rider calls plus the statistics field and its initializer.
+    assert_eq!(count_code(PLAYER, "velors_gameplay::"), 7);
+    assert_eq!(count_code(PLAYER, "velors_gameplay::stats::Stats"), 2);
     assert_code_contains(
         PLAYER,
         "src/player.rs",
@@ -1070,7 +887,7 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
         "src/server.rs",
         &[
             "can_ride_cart_velors(",
-            "minecart_push_velors(",
+            "entities::vehicle_collision_push(",
             "clamp_boat_rider_yaw_velors(",
             "minecart_seat_position_velors(",
         ],
@@ -1080,12 +897,10 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
         0,
         "src/server.rs started calling \
          vehicle_hit_destroys_velors: flip this pin and the \
-         header live-scope note honestly"
+         live call checks"
     );
 
-    // villager.rs: same shape -- DirectVillagerGameplay exists
-    // behind the cfg, every velors_gameplay code reference sits
-    // at/after it, and the wired flag is cfg-driven.
+    // Villager state uses gameplay types before the gated adapter.
     assert_code_contains(
         VILLAGER,
         "src/villager.rs",
@@ -1093,37 +908,24 @@ fn direct_gameplay_call_sites_exist_and_are_cfg_gated() {
             "pub const VILLAGER_GAMEPLAY_WIRED: bool =",
             "pub struct DirectVillagerGameplay<L> {",
             "velors_gameplay::villagers::villager_reputation_tick(",
-            "velors_gameplay::villagers::villager_reputation(",
-            "velors_gameplay::villagers::villager_reputation_of(",
+            "velors_gameplay::villagers::villager_work_at_composter(",
+            "fn reputation(&self, world: &VillagerWorld",
+            "self.reputation_of(world, id, uuid)",
+            "fn reputation_of(&self, world: &VillagerWorld",
+            "v.gossips.reputation(uuid)",
+            "fn kick_out_of_bed(",
         ],
     );
-    let villager_direct = VILLAGER
-        .find("pub struct DirectVillagerGameplay")
+    assert!(code_lines(VILLAGER).join("\n").contains(
+        "#[cfg(velors_gameplay)]\n#[allow(unexpected_cfgs)]\npub struct DirectVillagerGameplay"
+    ));
+    let (host, _) = VILLAGER.split_once("pub struct DirectVillagerGameplay")
         .expect("DirectVillagerGameplay exists");
-    assert!(
-        VILLAGER[..villager_direct]
-            .rfind("#[cfg(velors_gameplay)]")
-            .is_some(),
-        "DirectVillagerGameplay is cfg-gated"
-    );
-    for (idx, line) in VILLAGER.lines().enumerate() {
-        if line.trim_start().starts_with("//") {
-            continue;
-        }
-        if line.contains("velors_gameplay::") {
-            let byte = VILLAGER
-                .lines()
-                .take(idx)
-                .map(|l| l.len() + 1)
-                .sum::<usize>();
-            assert!(
-                byte > villager_direct,
-                "src/villager.rs:{}: ungated velors_gameplay call: {}",
-                idx + 1,
-                line.trim()
-            );
-        }
-    }
+    assert_gameplay_modules(host, &[
+        ("village_siege", 1),
+        ("villager_level", 1),
+        ("wandering_trader", 17),
+    ]);
 }
 
 #[test]
@@ -1236,12 +1038,7 @@ fn live_adapter_and_velors_world_call_sites_exist() {
             "pub use mod_api;",
         ],
     );
-    // velors-client-lib is a root dep but is NOT re-exported:
-    // only cfg-gated entities code, the single Species shim
-    // in gameplay::can_ride_cart and the single
-    // Species::Zombie in player::can_ride_cart_velors (exact
-    // counts pinned above) name it. Flip when that changes
-    // instead of assuming the re-export exists.
+    // velors-client-lib stays internal to the host and bridge.
     assert_eq!(
         count_code(LIB, "pub use velors_client_lib"),
         0,
@@ -1291,14 +1088,8 @@ fn live_adapter_and_velors_world_call_sites_exist() {
         "src/crafting.rs started calling \
          velors_adapter::short_name: update lane14 pins"
     );
-    // inventory.rs proper: shield_rules via the adapter, a
-    // LOCAL max_durability table, gameplay/items as #[path]
-    // submodules (their Velors calls are pinned via
-    // GAMEPLAY/ITEMS, not through this file), and exactly 3
-    // direct velors_items:: references -- all equipment-slot
-    // ordinals/names, not durability (the durability/bundle/
-    // enchant inject-and-read-back wrappers stay removed as
-    // tautologies; max_durability remains the local table).
+    // The local durability table coexists with the equipment,
+    // component, bundle and drop helpers from velors_items.
     assert_code_contains(
         INVENTORY,
         "src/inventory.rs",
@@ -1309,19 +1100,16 @@ fn live_adapter_and_velors_world_call_sites_exist() {
             "#[path = \"items.rs\"]",
             "pub mod gameplay;",
             "pub mod items;",
-            "use velors_items::equipment::{ARMOR, OFFHAND};",
-            "use velors_items::equipment::{CHEST, HEAD, OFFHAND};",
-            "velors_items::equipment::SLOT_NAMES",
+            "velors_items::equipment::bedrock_equip_index(ordinal.ordinal())",
+            "velors_items::equipment::slot_ordinal(armor_name)?",
+            "velors_items::equipment::bedrock_equip_index(ordinal)",
+            "velors_items::properties::unbreakable_from_stack_nbt(",
+            "velors_items::bundle::INSERT",
+            "velors_items::items::bedrock_drop_count(",
         ],
     );
-    assert_eq!(
-        count_code(INVENTORY, "velors_items::"),
-        3,
-        "src/inventory.rs velors_items:: count changed from \
-         the 3 equipment-slot references: justify it and \
-         update these pins, do not relabel the local \
-         max_durability table as Velors wiring"
-    );
+    assert_eq!(count_code(INVENTORY, "velors_items::equipment::"), 3);
+    assert_eq!(count_code(INVENTORY, "velors_items::"), 12);
     assert_code_contains(
         ENTITIES,
         "src/entities.rs",
@@ -1342,7 +1130,7 @@ fn live_adapter_and_velors_world_call_sites_exist() {
         &[
             "velors_core::game_mode::GameMode::from_id(",
             "crate::velors_adapter::shield_blocked_damage(",
-            "crate::velors_adapter::BedrockFood",
+            "velors_world::food::FoodData::default()",
             "crate::velors_adapter::FallTracker",
         ],
     );
@@ -1421,9 +1209,8 @@ fn live_adapter_and_velors_world_call_sites_exist() {
         GAMEPLAY,
         "src/gameplay.rs",
         &[
-            "velors_world::damage_reduction::after_armor(",
-            "velors_world::damage_reduction::after_magic(",
-            "impl velors_world::combat_rules::ArmorWorld",
+            "velors_world::damage_reduction::plain_after_reduction(",
+            "velors_world::damage_reduction::PlainDamageInputs {",
             "velors_core::game_mode::GameMode::from_id(",
             "velors_world::player_food::bedrock_can_eat(",
             "velors_gameplay::boats::clamp_rider_yaw(",
@@ -1514,20 +1301,8 @@ fn root_cargo_depends_on_gameplay_items_and_client_lib() {
         }),
         "velors-client-lib dep lost default-features = false"
     );
-    // That dep is consumed by the cfg-gated entities code,
-    // plus the single Species shim in gameplay::can_ride_cart
-    // and the single Species::Zombie in
-    // player::can_ride_cart_velors (exact count 1 each,
-    // pinned in the source audit above).
-    // Exactly 2 code references (re-audited 2026-12-15):
-    // `use velors_client_lib::mobs::Species;` and
-    // `use velors_client_lib as hc;`, both cfg-gated.
-    assert_eq!(
-        count_code(ENTITIES, "velors_client_lib"),
-        2,
-        "src/entities.rs velors_client_lib count changed \
-         from the 2 cfg-gated uses: justify and update pins"
-    );
+    // Species, the level bridge and the piglin hand-over stack.
+    assert_eq!(count_code(ENTITIES, "velors_client_lib"), 3);
 
     // And the live velors_items call sites that dep enables.
     assert!(count_code(ITEMS, "velors_items::") >= 5,
@@ -1675,7 +1450,7 @@ fn server_tick_mobs_with_items_swap_is_live() {
     );
     // And the entries server calls really reach the loot pass:
     // tick_mobs_impl ends each tick step with mob_loot_pickup
-    // over the supplied items, which under the cfg is the
+    // over the supplied items, which calls the
     // direct Velors velors_mob_loot_tick.
     assert_code_contains(
         ENTITIES,
