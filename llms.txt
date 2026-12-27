@@ -12,7 +12,7 @@
 - Plugin API: all 223 catalog events, commands, scoreboard, boss bar, forms, custom JSON UI, custom mob-AI registration, raw packets, full item NBT, multiworld/import host calls; SDKs for Rust, Python, Go, PHP
 - Plugins: one compiled `.wasm`, `.so` or `.dll` file dropped into `plugins/`, plus ordinary file/folder plugins; each plugin creates its own config/data folder
 - Worlds: multiworld plus Bedrock `.mcworld`, `.zip` and folder map import for extra worlds and the main world
-- Commands: 117 registered commands with autocomplete and selectors
+- Commands: 118 registered commands with autocomplete and selectors
 - License: LGPL-3.0-or-later
 - Website: https://velors-mc.github.io/VeloRS/
 - Plugin Store: https://velors-mc.github.io/VeloRS/plugins/

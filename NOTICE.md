@@ -245,5 +245,15 @@ not covered by that licence; see `NOTICE.bedrock.md`.
   other licence in this file. This disclosure does not
   grant rights in that data.
 
+## RankSystem (`src/ranksystem/`)
+
+Native Rust port of IvanCraft623/RankSystem
+(https://github.com/IvanCraft623/RankSystem), Copyright
+IvanCraft623, licensed under the Apache License 2.0. A copy
+of that license is in `LICENSE-Apache-2.0` at the
+repository root. Format defaults and command semantics
+follow the original plugin; storage, wiring and exclusions
+are documented in docs/RANKS.md.
+
 Minecraft is a trademark of Mojang/Microsoft; velors is not
 affiliated with or endorsed by Mojang or Microsoft.

@@ -1,10 +1,10 @@
 # server.properties reference
 
-Synced with the property table in `src/config.rs` (`PROPERTIES`, 155 keys;
+Synced with the property table in `src/config.rs` (`PROPERTIES`, 161 keys;
 the same table renders a fresh default file and drives the parser).
-All 155 parse, render, take a `VELORS_<KEY>` env override and reload, but
+All 161 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**25/155 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
+**25/161 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
 enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
 keys `server-authoritative-movement`,
 `server-authoritative-block-breaking`, `disable-player-interaction`,
@@ -19,7 +19,7 @@ but not enforced by the server — `do-entity-drops`,
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
 `disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**25**); a
 non-default value for any of the 25 is named at startup/`/reload`. The other
-130/155 sit outside that list, but 3 of them are still only scan gates (the
+136/161 sit outside that list, but 3 of them are still only scan gates (the
 datapack / resource-pack / behavior-pack toggles, which only gate a
 startup/reload folder count — pack loading/sending is a later phase),
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
@@ -166,6 +166,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `command-blocks-enabled` | `true` | Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). **Interaction-gate only:** false blocks operator interaction, but command-block execution is not wired yet, so true does not make command blocks run. |
 | `entity-visibility-distance` | `96` (Android `64`) | Distance in blocks at which mobs are shown to players (hidden beyond +16). |
 | `item-despawn-seconds` | `300` | Seconds before dropped items despawn (vanilla 300; 0 = never; clamped to at most 86400). |
+
 ## Rank system
 
 Native ranks/permissions module (`src/ranksystem/`, see RANKS.md). Rank
@@ -174,12 +175,13 @@ definitions live in `ranksystem/ranks.json` and user data in
 
 | Property | Default | Description |
 |---|---|---|
-| `rank-system-enabled` | `true` | Master switch for the ranksystem module (rank permissions, /ranksystem, chat/nametag formatting, expiry ticker). |
+| `rank-system-enabled` | `false` | Master switch for the ranksystem module (rank permissions, /ranksystem, chat/nametag formatting, expiry ticker). Off by default so existing servers keep vanilla chat/nametag behaviour until it is enabled. |
 | `rank-chat-enabled` | `true` | Apply rank chat formatting to player chat. |
 | `rank-chat-format` | `{chat_ranks_prefix}{chat_name-color}{name}{chat_format}{message}` | Chat template; tags: {chat_ranks_prefix} {chat_highest-rank_prefix} {chat_name-color} {name} {display_name} {message}. |
 | `rank-nametag-enabled` | `true` | Apply rank nametag formatting above player heads. |
 | `rank-nametag-format` | `{nametag_ranks_prefix}{nametag_name-color}{name}` | Nametag template; tags: {nametag_ranks_prefix} {nametag_highest-rank_prefix} {nametag_name-color} {name} {display_name}. |
 | `rank-expire-notification` | `true` | Notify a player when their temporary rank or permission expires. |
+
 ## Gamerules (all 35 Bedrock rules)
 
 Every Bedrock gamerule has a `server.properties` property at its vanilla

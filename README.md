@@ -198,7 +198,7 @@ None of this is presented as a replacement for existing projects in the ecosyste
 | Physics | AABB collision & tick-based movement | Shared model for players, mobs, and projectiles |
 | AI | Goal-based mob AI | Vanilla behaviours: creeper fuse, enderman stare, witch potions, piglin barter |
 | Inventory | Transactional inventory system | Server-authoritative, matches Bedrock's transaction packets |
-| Commands | 117 commands | Paper-style set with autocomplete, selectors, permission defaults |
+| Commands | 118 commands | Paper-style set with autocomplete, selectors, permission defaults |
 | Console | Live console | Thread-tagged coloured log, tab-completion, command hints |
 | Mobile | Android launcher app | Start/stop, live in-app log, copy/share log, join from the same phone |
 | Content | Full registries | 1,253 blocks / 15,162 states / 1,789 items, creative inventory |
@@ -239,7 +239,7 @@ velors is organized as clean modules in one crate. Each module has one job — t
 </tr>
 <tr>
 <td align="center"><img src="https://img.shields.io/badge/-cmd-1c2130?style=flat-square&logo=gnubash&logoColor=e07a3f" alt=""/></td>
-<td><b>Commands</b><br/>117 commands with autocomplete, selectors and permission defaults. See <a href="#commands">Commands</a>.</td>
+<td><b>Commands</b><br/>118 commands with autocomplete, selectors and permission defaults. See <a href="#commands">Commands</a>.</td>
 </tr>
 <tr>
 <td align="center"><img src="https://img.shields.io/badge/-plugin-1c2130?style=flat-square&logo=plug&logoColor=f2b134" alt=""/></td>
@@ -277,7 +277,7 @@ velors is organized as clean modules in one crate. Each module has one job — t
   <text x="35" y="266" fill="#f4f4f5" font-family="Consolas, monospace" font-size="12">inventory.rs — items, creative menu</text>
 
   <rect x="360" y="236" width="300" height="50" rx="6" fill="#1c2130" stroke="#3f7de0" stroke-width="1.5"/>
-  <text x="375" y="266" fill="#f4f4f5" font-family="Consolas, monospace" font-size="12">commands.rs — 117 commands</text>
+  <text x="375" y="266" fill="#f4f4f5" font-family="Consolas, monospace" font-size="12">commands.rs — 118 commands</text>
 
   <rect x="20" y="298" width="640" height="50" rx="6" fill="#1c2130" stroke="url(#layerA)" stroke-width="1.5"/>
   <text x="35" y="328" fill="#f4f4f5" font-family="Consolas, monospace" font-size="13">server.rs — sessions, tick loop, console</text>
@@ -340,7 +340,7 @@ Inventory is server-authoritative and follows Bedrock's own transaction protocol
 
 ### Commands
 
-117 commands are registered with client autocomplete, selectors (`@s/@p/@a/@e/@r` with arguments), aliases and Paper-style permission defaults: gamemode, give, tp, time, weather, effect, enchant, fill, clone, setblock, summon, locate, scoreboard, bossbar, title, playsound and more. Commands that are only partial say so in `/help <command>`; unsupported ones return a clear error instead of pretending.
+118 commands are registered with client autocomplete, selectors (`@s/@p/@a/@e/@r` with arguments), aliases and Paper-style permission defaults: gamemode, give, tp, time, weather, effect, enchant, fill, clone, setblock, summon, locate, scoreboard, bossbar, title, playsound and more. Commands that are only partial say so in `/help <command>`; unsupported ones return a clear error instead of pretending.
 
 ## Configuration
 
@@ -434,7 +434,7 @@ velors/
 │   ├── dimensions.rs  # nether, end, portals
 │   ├── entities.rs    # 30 mobs, AI, equipment, physics, pathfinding
 │   ├── inventory.rs   # transactions, creative menu, item use
-│   ├── commands.rs    # 117 commands
+│   ├── commands.rs    # 118 commands
 │   ├── player.rs      # player state, movement validation
 │   ├── server.rs      # sessions, tick loop, console
 │   ├── plugins.rs     # plugin API: EventBus, scheduler, transports
