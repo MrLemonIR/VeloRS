@@ -7,6 +7,9 @@ pub mod tags;
 pub mod users;
 pub mod utils;
 
+#[cfg(test)]
+mod tests;
+
 pub use rank::Rank;
 pub use settings::Settings;
 pub use store::{ExpiryKind, RankStore};
