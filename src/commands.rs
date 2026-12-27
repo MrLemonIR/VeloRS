@@ -210,6 +210,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("op", "Grants operator status", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false)]]),
     ("pardon", "Removes a player from the ban list", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false)]]),
     ("pardon-ip", "Removes an IP from the ban list", 1, &[], &[&[("address", ParamKind::Type(56), false)]]),
+    ("ranksystem", "Ranks & permissions manager (ranksystem native module)", 0, &["ranks"], &[&[("action", ParamKind::Type(68), true)]]),
     // Bedrock /particle <particle> <position> [variable...]
     // (docs/audit-freeze/plan-particles2.md: the Molang
     // variable tail replaces Java's count; position is
@@ -3469,6 +3470,10 @@ impl Exec {
             "banlist" => self.cmd_banlist(ctx, &c),
             "kick" => self.cmd_kick(ctx, &c),
             "op" => self.cmd_op(ctx, &c, true),
+            "ranksystem" | "ranks" => err(
+                "/ranksystem runs on the server command path; \
+                 it cannot run through /execute",
+            ),
             "deop" => self.cmd_op(ctx, &c, false),
             "whitelist" => self.cmd_whitelist(ctx, &c),
             "defaultgamemode" => self.cmd_defaultgamemode(ctx, &c),
@@ -13892,7 +13897,7 @@ mod tests {
 
     #[test]
     fn defs_count_and_status() {
-        assert_eq!(COMMAND_DEFS.len(), 117);
+        assert_eq!(COMMAND_DEFS.len(), 118);
         assert_eq!(status_counts(), (44, 68, 5));
         assert_eq!(implementation_status("give"), ImplementationStatus::Partial);
         assert_eq!(
