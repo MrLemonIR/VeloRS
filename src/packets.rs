@@ -4838,6 +4838,32 @@ pub fn block_entity_nbt_bytes(
                 w.end();
             }
         }
+        CommandBlock => {
+            // Fields confirmed across Bedrock's documented
+            // command-block BE schema (id, CustomName, x/y/z,
+            // isMovable are written generically above). A few
+            // flag names in the public schema are themselves
+            // marked unconfirmed/unknown (e.g. LPCommandMode,
+            // LPRedstoneMode, conditionMet, powered) -- those are
+            // deliberately NOT written: a wrong guess there would
+            // silently mis-render the GUI on reopen with no way
+            // to notice, which is worse than leaving the client
+            // to its own default for that one field. Execution
+            // (commands.rs) never reads this NBT -- it reads the
+            // BlockEntity fields directly -- so nothing here can
+            // affect what actually runs.
+            w.string("Command", &entity.command_text);
+            w.string("LastOutput", &entity.command_last_output);
+            w.list_start("LastOutputParams", 8, 0);
+            w.int("SuccessCount", entity.command_success_count);
+            w.int("TickDelay", entity.command_tick_delay as i32);
+            w.byte("TrackOutput", entity.command_track_output as i8);
+            w.byte("auto", (!entity.command_needs_redstone) as i8);
+            w.byte("conditionalMode", entity.command_conditional as i8);
+            w.byte("ExecuteOnFirstTick",
+                entity.command_execute_on_first_tick as i8);
+            w.int("Version", 37);
+        }
         // EnderChest (per-player contents), EnchantingTable:
         // BE existence is all the client needs to open the window.
         _ => {}
@@ -5000,6 +5026,74 @@ pub fn parse_sign_edit_packet(payload: &[u8])
         return None;
     }
     Some(SignEditData { pos, front, back })
+}
+
+/// Command block mode (gophertunnel CommandBlockImpulse/Repeating/
+/// Chain), matching the vanilla three command-block kinds.
+pub const COMMAND_BLOCK_IMPULSE: u32 = 0;
+pub const COMMAND_BLOCK_REPEATING: u32 = 1;
+pub const COMMAND_BLOCK_CHAIN: u32 = 2;
+
+/// Parsed client -> server CommandBlockUpdate (PK_COMMAND_BLOCK_UPDATE,
+/// 0x4E). `block` distinguishes a physical command block (`position`,
+/// `mode`, `needs_redstone`, `conditional` set) from one riding in a
+/// minecart (`minecart_runtime_id` set instead, the rest default).
+/// Only the physical-block form is acted on today; the minecart form
+/// parses cleanly but the caller drops it (no minecart command block
+/// support yet), matching "never touch what isn't implemented".
+#[derive(Clone, Debug, PartialEq)]
+pub struct CommandBlockUpdateData {
+    pub block: bool,
+    pub position: Option<BlockPos>,
+    pub mode: u32,
+    pub needs_redstone: bool,
+    pub conditional: bool,
+    pub minecart_runtime_id: u64,
+    pub command: String,
+    pub last_output: String,
+    pub name: String,
+    pub filtered_name: String,
+    pub should_track_output: bool,
+    pub tick_delay: u32,
+    pub execute_on_first_tick: bool,
+}
+
+/// Parse a client PK_COMMAND_BLOCK_UPDATE payload. `None` for a
+/// truncated/malformed packet. Mirrors gophertunnel's
+/// CommandBlockUpdate.Marshal field order for protocol 766
+/// (Minecraft 1.21.50): deliberately no trailing
+/// `LastOutputIsRawMessage` byte here -- that field belongs to a
+/// later protocol revision and reading it at this protocol would
+/// desync every packet parsed after this one.
+pub fn parse_command_block_update_packet(payload: &[u8])
+    -> Option<CommandBlockUpdateData>
+{
+    let mut reader = Reader::new(payload);
+    let block = reader.bool()?;
+    let (position, mode, needs_redstone, conditional, minecart_runtime_id) =
+        if block {
+            let pos = reader.block_pos()?;
+            let mode = reader.varuint32()?;
+            let needs_redstone = reader.bool()?;
+            let conditional = reader.bool()?;
+            (Some(pos), mode, needs_redstone, conditional, 0u64)
+        } else {
+            let runtime_id = reader.varuint()?;
+            (None, 0u32, false, false, runtime_id)
+        };
+    let command = reader.string()?;
+    let last_output = reader.string()?;
+    let name = reader.string()?;
+    let filtered_name = reader.string()?;
+    let should_track_output = reader.bool()?;
+    let tick_delay = reader.le32()?;
+    let execute_on_first_tick = reader.bool()?;
+    Some(CommandBlockUpdateData {
+        block, position, mode, needs_redstone, conditional,
+        minecart_runtime_id, command, last_output, name,
+        filtered_name, should_track_output, tick_delay,
+        execute_on_first_tick,
+    })
 }
 
 /// Chunk-payload block-entity tail: concatenated network-NBT

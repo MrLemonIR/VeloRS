@@ -1998,7 +1998,7 @@ pub enum ContainerKind {
     Stonecutter, CartographyTable, Loom, SmithingTable, Beacon,
     Lectern, Jukebox, Sign, Bed, Banner, DecoratedPot, FlowerPot,
     ChiseledBookshelf, Crafter, Campfire, CraftingTable,
-    ChestMinecart, HopperMinecart, ChestBoat,
+    ChestMinecart, HopperMinecart, ChestBoat, CommandBlock,
 }
 
 impl ContainerKind {
@@ -2037,6 +2037,8 @@ impl ContainerKind {
             _ if is_coloured_variant(n, "shulker_box") => {
                 Self::ShulkerBox
             }
+            "command_block" | "repeating_command_block"
+            | "chain_command_block" => Self::CommandBlock,
             _ if n == "sign" || n.ends_with("_sign") => Self::Sign,
             _ if n == "bed" => Self::Bed,
             // Bedrock banner BLOCKS are standing/wall
@@ -2075,7 +2077,9 @@ impl ContainerKind {
             Self::ChiseledBookshelf => 6,
             Self::Campfire => 4,
             Self::CraftingTable => 9,
-            Self::Sign | Self::Bed | Self::Banner => 0,
+            // Not real containers: no inventory slots.
+            Self::Sign | Self::Bed | Self::Banner
+            | Self::CommandBlock => 0,
         }
     }
     /// Bedrock ContainerOpen window type, verified against
@@ -2177,6 +2181,7 @@ impl ContainerKind {
             Self::ChiseledBookshelf => "ChiseledBookshelf",
             Self::Crafter => "Crafter",
             Self::Campfire => "Campfire",
+            Self::CommandBlock => "CommandBlock",
             Self::Anvil | Self::Grindstone | Self::Stonecutter
             | Self::CartographyTable | Self::Loom | Self::SmithingTable
             | Self::CraftingTable | Self::ChestMinecart
@@ -2242,7 +2247,7 @@ impl ContainerKind {
             ChestMinecart => &[(63, 0, 27)],
             ChestBoat => &[(63, 0, velors_gameplay::boats::CHEST_SLOTS)],
             HopperMinecart => &[(63, 0, 5)],
-            Sign | Bed | Banner | FlowerPot => &[],
+            Sign | Bed | Banner | FlowerPot | CommandBlock => &[],
         }
     }
     /// Primary FullContainerName id (first sub-container), for
@@ -2336,6 +2341,51 @@ pub struct BlockEntity {
     /// 072-wave2-A: lectern book page count (0 = unknown). Needed
     /// for the Bedrock spread-based comparator signal (W95).
     pub book_pages: u32,
+    /// Command block (impulse/repeating/chain): the entered
+    /// command text, verbatim as submitted by the editing
+    /// client (never re-validated here -- execution, not
+    /// storage, is where a bad command simply fails).
+    pub command_text: String,
+    /// Command block mode: 0 = impulse, 1 = repeating,
+    /// 2 = chain (packets::COMMAND_BLOCK_* constants).
+    pub command_block_mode: u32,
+    /// Command block: last line of output from its most
+    /// recent execution, shown in the edit GUI when
+    /// `command_track_output` is set.
+    pub command_last_output: String,
+    /// Command block: whether the output box is shown/kept
+    /// (vanilla `TrackOutput`, called `ShouldTrackOutput` on
+    /// the wire).
+    pub command_track_output: bool,
+    /// Command block: only run when the command block it is
+    /// chained from (the block behind its arrow) last
+    /// succeeded. Ignored by impulse/repeating blocks, which
+    /// have no upstream neighbour to gate on.
+    pub command_conditional: bool,
+    /// Command block: requires redstone power to activate
+    /// when true; always active (vanilla "Always Active")
+    /// when false.
+    pub command_needs_redstone: bool,
+    /// Repeating/chain command block: run once as soon as it
+    /// is powered/enabled, instead of waiting a full
+    /// `command_tick_delay` first.
+    pub command_execute_on_first_tick: bool,
+    /// Repeating command block: ticks between automatic runs.
+    pub command_tick_delay: u32,
+    /// Command block: vanilla `SuccessCount` -- the comparator
+    /// output of its most recent execution (messages/affected
+    /// count), 0 after a failed or not-yet-run command.
+    pub command_success_count: i32,
+    /// Command block: whether its most recent execution
+    /// succeeded; this is what a downstream conditional chain
+    /// block reads from the block it is chained from.
+    pub command_last_success: bool,
+    /// Command block: redstone-power state observed on the
+    /// last tick it was checked, for impulse-mode rising-edge
+    /// detection (vanilla: an impulse block fires once per
+    /// power-off -> power-on transition, not every powered
+    /// tick).
+    pub command_powered: bool,
     /// BH-lane14 crafter: crafting animation ticks left
     /// (Velors CRAFTING_TICKS=6) and the redstone `triggered`
     /// latch (fires once per rising edge, not while held).
@@ -2413,6 +2463,16 @@ impl BlockEntity {
             brew_ingredient: None, campfire_timers: [0; 4],
             campfire_inputs: [None, None, None, None],
             last_interacted_slot: None, book_pages: 0,
+            command_text: String::new(), command_block_mode: 0,
+            command_last_output: String::new(),
+            command_track_output: false, command_conditional: false,
+            // Vanilla default for a freshly placed command block is
+            // "Always Active" (needs_redstone = false); the player
+            // must opt INTO requiring redstone via the GUI toggle.
+            command_needs_redstone: false,
+            command_execute_on_first_tick: false,
+            command_tick_delay: 0, command_success_count: 0,
+            command_last_success: false, command_powered: false,
             crafting_ticks: 0, crafter_triggered: false,
             cooldown_set_seq: 0, ticker_seq: 0,
             cook_total_override: None,
