@@ -21246,6 +21246,10 @@ impl Game {
             self.fire_plugin_after("player.quit", data);
         }
         self.armor_seen.remove(&addr);
+        if let Some(player) = self.players.get(&addr) {
+            let name = player.username().to_lowercase();
+            self.native_forms.retain(|_, (owner, _)| owner != &name);
+        }
         if let Some(player) = self.players.remove(&addr) {
             // Close the old session_task on EVERY drop path
             // (timeout, ghost, client-disconnected, and via
@@ -69524,6 +69528,8 @@ impl Game {
         let mut out = self.ranks.format_with_tags(&settings.chat_format, &view);
         if out.contains("{message}") {
             out = out.replace("{message}", message);
+        } else {
+            out.push_str(message);
         }
         Some(out)
     }
@@ -69579,14 +69585,28 @@ impl Game {
         }
     }
 
-    fn rank_save_users(&mut self) {
+    fn rank_save_users(&mut self) -> bool {
         let data_dir = self.rank_data_dir();
-        self.ranks.save_users(&data_dir);
+        let ok = self.ranks.save_users(&data_dir);
+        if !ok {
+            log_line(
+                "[ranksystem] could not save ranksystem/users.json \
+                 (broken existing file is left untouched)",
+            );
+        }
+        ok
     }
 
-    fn rank_save_ranks(&mut self) {
+    fn rank_save_ranks(&mut self) -> bool {
         let data_dir = self.rank_data_dir();
-        self.ranks.save_ranks(&data_dir);
+        let ok = self.ranks.save_ranks(&data_dir);
+        if !ok {
+            log_line(
+                "[ranksystem] could not save ranksystem/ranks.json \
+                 (broken existing file is left untouched)",
+            );
+        }
+        ok
     }
 
     fn rank_set_rank(
@@ -69596,7 +69616,9 @@ impl Game {
         expires: Option<i64>,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.set_rank(user, rank, expires)?;
-        self.rank_save_users();
+        if !self.rank_save_users() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.fire_plugin_after("ranksystem.user_rank_set", json!({
             "user": user.to_lowercase(),
             "rank": rank.to_lowercase(),
@@ -69612,7 +69634,9 @@ impl Game {
         rank: &str,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.remove_rank(user, rank)?;
-        self.rank_save_users();
+        if !self.rank_save_users() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.fire_plugin_after("ranksystem.user_rank_remove", json!({
             "user": user.to_lowercase(),
             "rank": rank.to_lowercase(),
@@ -69628,7 +69652,9 @@ impl Game {
         expires: Option<i64>,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.set_permission(user, node, expires)?;
-        self.rank_save_users();
+        if !self.rank_save_users() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.fire_plugin_after("ranksystem.user_permission_set", json!({
             "user": user.to_lowercase(),
             "node": node,
@@ -69643,7 +69669,9 @@ impl Game {
         node: &str,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.remove_permission(user, node)?;
-        self.rank_save_users();
+        if !self.rank_save_users() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.fire_plugin_after("ranksystem.user_permission_remove", json!({
             "user": user.to_lowercase(),
             "node": node,
@@ -69658,7 +69686,9 @@ impl Game {
         inheritance: &[String],
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.create_rank(name, "", "", "", "", "", permissions, inheritance)?;
-        self.rank_save_ranks();
+        if !self.rank_save_ranks() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.rank_refresh_all_nametags();
         Ok(())
     }
@@ -69668,7 +69698,9 @@ impl Game {
         name: &str,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.delete_rank(name)?;
-        self.rank_save_ranks();
+        if !self.rank_save_ranks() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.rank_refresh_all_nametags();
         Ok(())
     }
@@ -69680,7 +69712,9 @@ impl Game {
         value: &str,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.edit_rank(name, field, value)?;
-        self.rank_save_ranks();
+        if !self.rank_save_ranks() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
         self.rank_refresh_all_nametags();
         Ok(())
     }
@@ -69690,7 +69724,10 @@ impl Game {
         name: &str,
     ) -> Result<(), crate::ranksystem::store::RankError> {
         self.ranks.set_default_rank(name)?;
-        self.rank_save_ranks();
+        if !self.rank_save_ranks() {
+            return Err(crate::ranksystem::store::RankError::SaveFailed);
+        }
+        self.rank_refresh_all_nametags();
         Ok(())
     }
 
@@ -69837,8 +69874,9 @@ impl Game {
                 u.ranks.iter().map(|r| {
                     match r.expires {
                         Some(seconds) => format!(
-                            "§f- §b{} §7(expires {})", r.name,
-                            crate::ranksystem::time_text(seconds.max(0))),
+                            "§f- §b{} §7(expires in {})", r.name,
+                            crate::ranksystem::time_text(
+                                (seconds - crate::ranksystem::unix_now()).max(0))),
                         None => format!("§f- §b{} §7(permanent)", r.name),
                     }
                 }).collect::<Vec<String>>()
@@ -69849,8 +69887,9 @@ impl Game {
                 u.permissions.iter().map(|p| {
                     match p.expires {
                         Some(seconds) => format!(
-                            "§f- §e{} §7(expires {})", p.node,
-                            crate::ranksystem::time_text(seconds.max(0))),
+                            "§f- §e{} §7(expires in {})", p.node,
+                            crate::ranksystem::time_text(
+                                (seconds - crate::ranksystem::unix_now()).max(0))),
                         None => format!("§f- §e{} §7(permanent)", p.node),
                     }
                 }).collect::<Vec<String>>()
@@ -69919,6 +69958,12 @@ impl Game {
                 match self.rank_create_rank(name, &[], &[]) {
                     Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_CREATED, &[("rank", name)])]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_ALREADY_EXISTS,
                         &[("rank", name)])]),
@@ -69939,6 +69984,12 @@ impl Game {
                     Err(crate::ranksystem::store::RankError::IsDefault) => self
                         .rank_result_err(vec![
                             crate::ranksystem::messages::RANK_DELETE_DEFAULT.to_string()]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_NOT_FOUND, &[("rank", name)])]),
                 }
@@ -69947,15 +69998,16 @@ impl Game {
                 if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.edit") {
                     return self.rank_result_err(vec![text]);
                 }
-                if rest.len() < 3 {
+                if rest.len() < 2 {
                     return self.rank_result_err(vec![
-                        "Usage: /ranksystem edit <rank> <field> <value>".to_string(),
+                        "Usage: /ranksystem edit <rank> <field> [value]".to_string(),
                         "Fields: nametag-prefix, nametag-color, chat-prefix,                          chat-color, chat-format, add-permission,                          remove-permission, add-inheritance, remove-inheritance"
                             .to_string(),
                     ]);
                 }
                 let (name, field) = (&rest[0], &rest[1]);
-                let value = rest[2..].join(" ");
+                // No value clears a prefix/color/format field.
+                let value = rest[2.min(rest.len())..].join(" ");
                 match self.rank_edit_rank(name, field, &value) {
                     Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_EDIT_SUCCESS,
@@ -69963,6 +70015,12 @@ impl Game {
                     Err(crate::ranksystem::store::RankError::UnknownField) => self
                         .rank_result_err(vec![format!(
                             "§cUnknown edit field: {}", field)]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_NOT_FOUND,
                         &[("rank", name)])]),
@@ -69980,6 +70038,12 @@ impl Game {
                     Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_SET_DEFAULT_SUCCESS,
                         &[("rank", name)])]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_NOT_FOUND,
                         &[("rank", name)])]),
@@ -70023,6 +70087,12 @@ impl Game {
                         .rank_result_err(vec![
                             crate::ranksystem::messages::RANK_DEFAULT_REFUSE_ASSIGN
                                 .to_string()]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::RANK_NOT_FOUND,
                         &[("rank", rank)])]),
@@ -70045,6 +70115,12 @@ impl Game {
                         .rank_result_err(vec![
                             crate::ranksystem::messages::RANK_DEFAULT_REFUSE_REMOVE
                                 .to_string()]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::USER_RANK_REMOVE_NO_RANK,
                         &[("rank", rank), ("user", user)])]),
@@ -70077,6 +70153,12 @@ impl Game {
                     Err(crate::ranksystem::store::RankError::AlreadyHasPermission) => self
                         .rank_result_err(vec![format!(
                             "§c{} already has the {} permission!", user, node)]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![format!(
                         "§cInvalid permission node: {}", node)]),
                 }
@@ -70094,6 +70176,12 @@ impl Game {
                     Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
                         crate::ranksystem::messages::USER_PERMISSION_REMOVE_SUCCESS,
                         &[("permission", node), ("user", user)])]),
+                    Err(crate::ranksystem::store::RankError::InvalidInput) => self
+                        .rank_result_err(vec![
+                            "§cInvalid input (name/node too long or contains control characters).".to_string()]),
+                    Err(crate::ranksystem::store::RankError::SaveFailed) => self
+                        .rank_result_err(vec![
+                            "§cRank data could not be saved; check the server log and the ranksystem/ files.".to_string()]),
                     Err(_) => self.rank_result_err(vec![Self::rank_msg(
                         crate::ranksystem::messages::USER_PERMISSION_REMOVE_NO_PERMISSION,
                         &[("permission", node), ("user", user)])]),
@@ -70157,6 +70245,10 @@ impl Game {
             return;
         };
         let name = player.username().to_lowercase();
+        self.native_forms.retain(|_, (owner, _)| owner != &name);
+        if self.native_forms.len() >= 256 {
+            return;
+        }
         let form_id = self.next_native_form_id;
         self.next_native_form_id += 1;
         if self.next_native_form_id >= u64::MAX {
@@ -70180,6 +70272,49 @@ impl Game {
             .map(|p| p.username().to_lowercase()).unwrap_or_default();
         if viewer != owner {
             return;
+        }
+        // Re-authorize on every answer: the manage gate
+        // plus the node for the action this form performs.
+        // A form left open across a permission revoke, rank
+        // expiry or module shutdown must not stay usable.
+        let is_op = self
+            .players
+            .get(&addr)
+            .map(|p| p.state.op)
+            .unwrap_or(false);
+        use crate::ranksystem::forms::FormRequest;
+        let needed = match &request {
+            FormRequest::RankEditor { .. } => {
+                Some("ranksystem.command.edit")
+            }
+            FormRequest::ConfirmDeleteRank { .. } => {
+                Some("ranksystem.command.delete")
+            }
+            FormRequest::SelectRank { .. }
+            | FormRequest::SelectRankDuration { .. } => {
+                Some("ranksystem.command.setrank")
+            }
+            FormRequest::RemoveRank { .. } => {
+                Some("ranksystem.command.removerank")
+            }
+            FormRequest::SetPermission { .. } => {
+                Some("ranksystem.command.setpermission")
+            }
+            FormRequest::RemovePermission { .. } => {
+                Some("ranksystem.command.removepermission")
+            }
+            _ => None,
+        };
+        if self
+            .rank_gate(&viewer, is_op, "ranksystem.command.manage")
+            .is_err()
+        {
+            return;
+        }
+        if let Some(node) = needed {
+            if self.rank_gate(&viewer, is_op, node).is_err() {
+                return;
+            }
         }
         let next = self.rank_form_apply(&request, &response);
         if let Some(next) = next {
@@ -70214,6 +70349,9 @@ impl Game {
                 Some(FormRequest::RankInfo { rank })
             }
             FormRequest::RankInfo { rank } => match index(response)? {
+                _ if self.ranks.get_rank(rank).is_none() => {
+                    Some(FormRequest::RanksList)
+                }
                 0 => Some(FormRequest::RankEditor { rank: rank.clone() }),
                 1 => Some(FormRequest::ConfirmDeleteRank { rank: rank.clone() }),
                 2 => Some(FormRequest::RanksList),
@@ -70221,7 +70359,10 @@ impl Game {
             }
             FormRequest::RankEditor { rank } => {
                 let values = response.as_array()?;
-                if values.len() < 5 {
+                // Custom-form answers carry one slot per
+                // element; labels answer null, so inputs
+                // sit at odd indices 1,3,5,7,9.
+                if values.len() < 10 {
                     return Some(FormRequest::RankInfo { rank: rank.clone() });
                 }
                 let fields = [
@@ -70229,7 +70370,7 @@ impl Game {
                     "chat-prefix", "chat-color", "chat-format",
                 ];
                 for (i, field) in fields.iter().enumerate() {
-                    let value = values.get(i)
+                    let value = values.get(2 * i + 1)
                         .and_then(|v| v.as_str()).unwrap_or("");
                     let _ = self.rank_edit_rank(rank, field, value);
                 }
@@ -70244,7 +70385,7 @@ impl Game {
                 }
             }
             FormRequest::UserInput => {
-                let user = field_at(response, 0)?.trim().to_lowercase();
+                let user = field_at(response, 1)?.trim().to_lowercase();
                 if user.is_empty() {
                     return Some(FormRequest::UserInput);
                 }
@@ -70269,25 +70410,33 @@ impl Game {
                     })
                     .map(|rank| rank.name.clone())
                     .collect();
+                if candidates.is_empty() {
+                    return Some(FormRequest::UserMenu { user: user.clone() });
+                }
                 let rank = candidates.get(index(response)?)?.clone();
-                let _ = self.rank_set_rank(user, &rank, None);
-                Some(FormRequest::UserMenu { user: user.clone() })
+                Some(FormRequest::SelectRankDuration {
+                    user: user.clone(),
+                    rank,
+                })
             }
             FormRequest::RemoveRank { user } => {
                 let entries: Vec<String> = self.ranks
                     .user(user)
                     .map(|u| u.ranks.iter().map(|r| r.name.clone()).collect())
                     .unwrap_or_default();
+                if entries.is_empty() {
+                    return Some(FormRequest::UserMenu { user: user.clone() });
+                }
                 let rank = entries.get(index(response)?)?.clone();
                 let _ = self.rank_remove_rank(user, &rank);
                 Some(FormRequest::UserMenu { user: user.clone() })
             }
             FormRequest::SetPermission { user } => {
-                let node = field_at(response, 0)?.trim().to_string();
+                let node = field_at(response, 1)?.trim().to_string();
                 if node.is_empty() {
                     return Some(FormRequest::SetPermission { user: user.clone() });
                 }
-                let duration = field_at(response, 1).unwrap_or_default();
+                let duration = field_at(response, 3).unwrap_or_default();
                 let expires = if duration.trim().is_empty() {
                     None
                 } else {
@@ -70303,8 +70452,29 @@ impl Game {
             }
             FormRequest::RemovePermission { user } => {
                 let nodes = self.ranks.user_permission_nodes(user);
+                if nodes.is_empty() {
+                    return Some(FormRequest::UserMenu { user: user.clone() });
+                }
                 let node = nodes.get(index(response)?)?.clone();
                 let _ = self.rank_remove_permission(user, &node);
+                Some(FormRequest::UserMenu { user: user.clone() })
+            }
+            FormRequest::SelectRankDuration { user, rank } => {
+                let duration = field_at(response, 1).unwrap_or_default();
+                let expires = if duration.trim().is_empty() {
+                    None
+                } else {
+                    match crate::ranksystem::parse_duration(&duration) {
+                        Some(seconds) => Some(seconds),
+                        None => {
+                            return Some(FormRequest::SelectRankDuration {
+                                user: user.clone(),
+                                rank: rank.clone(),
+                            })
+                        }
+                    }
+                };
+                let _ = self.rank_set_rank(user, rank, expires);
                 Some(FormRequest::UserMenu { user: user.clone() })
             }
             FormRequest::UserInfo { user } => match index(response)? {
