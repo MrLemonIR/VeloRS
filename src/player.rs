@@ -371,6 +371,17 @@ pub const OUTBOUND_BULK_CAP_BYTES: usize =
         2 * 1024 * 1024
     };
 
+/// P1-8: absolute unsent-bytes ceiling per session
+/// (all producers, not just bulk). Far above the bulk
+/// cap and any legitimate join burst, so only a client
+/// that has stopped reading ever reaches it.
+pub const OUTBOUND_HARD_CAP_BYTES: usize =
+    if cfg!(target_os = "android") {
+        8 * 1024 * 1024
+    } else {
+        32 * 1024 * 1024
+    };
+
 /// One encoded game packet, shared by reference: a
 /// broadcast or a cached LevelChunk handed to N players
 /// is one allocation, cloned by refcount only.
@@ -1752,6 +1763,34 @@ impl Player {
         }
         let bytes: usize =
             packets.iter().map(|p| p.len()).sum();
+        // P1-8: hard ceiling on unsent outbound bytes.
+        // Bulk (chunk) enqueue already pauses at
+        // OUTBOUND_BULK_CAP_BYTES, but every other
+        // producer (chat/movement/block updates/plugin
+        // sends) queued into the unbounded channel
+        // forever for a client that stopped reading --
+        // one dead/slow session grew memory without
+        // bound until the session timeout. Past the
+        // ceiling the batch is dropped and counted
+        // (same observable pattern as a full queue
+        // below); the session timeout then reaps it.
+        if self.queued_outbound_bytes()
+            >= OUTBOUND_HARD_CAP_BYTES
+        {
+            static DROPPED_OVER_CAP:
+                std::sync::atomic::AtomicU64 =
+                std::sync::atomic::AtomicU64::new(0);
+            let dropped = DROPPED_OVER_CAP.fetch_add(
+                1, std::sync::atomic::Ordering::Relaxed) + 1;
+            if dropped == 1 || dropped % 1000 == 0 {
+                eprintln!(
+                    "[net] outbound over hard cap: dropped \
+                     batch #{dropped} ({bytes} bytes, \
+                     session {})",
+                    self.addr);
+            }
+            return;
+        }
         // Count BEFORE handing to the session task: it may
         // take and send the batch (decrementing) before a
         // post-send increment lands, leaking the count
