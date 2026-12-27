@@ -1560,6 +1560,37 @@ pub fn is_piston_container_block(short: &str) -> bool {
         | "crafting_table")
 }
 
+/// Breakable blocks that still carry a container /
+/// block entity in containers.rs (`ContainerKind::
+/// from_block`): a piston destroys the block, so the
+/// coordinator must break-capture the entity (shulker
+/// contents ride the dropped box, campfire / pot
+/// contents spill, sign / banner / bed identity is
+/// captured or cleared) instead of leaving it stale
+/// at the cell for the next block to adopt. Mirrored
+/// here like [`is_piston_container_block`].
+pub fn is_piston_broken_container_block(short: &str) -> bool {
+    matches!(short, "bed" | "decorated_pot" | "flower_pot"
+        | "campfire" | "soul_campfire"
+        | "standing_banner" | "wall_banner")
+        || short.ends_with("shulker_box")
+        || short == "sign" || short.ends_with("_sign")
+}
+
+/// One container-carrying breakable a piston move
+/// destroyed: the coordinator break-captures the
+/// container entity at `pos` (same `dim`) and
+/// suppresses the plain `Effect::Drop` of `block`
+/// when the capture itself spawns the item
+/// (content-carrying shulker / patterned banner).
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub struct PistonBrokenBlock {
+    pub dim: i32,
+    pub pos: Pos,
+    /// Full destroyed block name, as stored.
+    pub block: String,
+}
+
 /// One container block a piston move relocated
 /// (BH wave24): the coordinator rekeys its
 /// container entity `from` -> `to` (same `dim`;
@@ -2516,6 +2547,13 @@ pub struct RedstoneEngine {
     piston_relocates: Vec<PistonContainerRelocate>,
     /// Next relocate batch id (BH wave24).
     next_relocate_batch: u64,
+    /// Container-carrying breakables destroyed by
+    /// native piston moves, for the coordinator's
+    /// break-capture. Never pruned, like relocates:
+    /// dropping one strands the entity (shulker
+    /// contents included) at a cell whose block is
+    /// already gone.
+    piston_broken: Vec<PistonBrokenBlock>,
     /// Last tick stamp seen (tick/notify/recompute), so
     /// `piston_set` can stamp descriptor start ticks.
     last_now: u64,
@@ -2581,6 +2619,7 @@ impl RedstoneEngine {
             moving_blocks: Vec::new(),
             piston_relocates: Vec::new(),
             next_relocate_batch: 1,
+            piston_broken: Vec::new(),
             last_now: 0,
             observer_pulse_until: HashMap::new(),
             observer_known: HashSet::new(),
@@ -2852,6 +2891,17 @@ impl RedstoneEngine {
         &mut self,
     ) -> Vec<PistonContainerRelocate> {
         std::mem::take(&mut self.piston_relocates)
+    }
+
+    /// Claim every recorded piston-broken container
+    /// block, oldest first: the coordinator
+    /// break-captures each entity beside
+    /// [`Self::take_piston_container_relocates`],
+    /// before the changed-cell notifies recompute.
+    pub fn take_piston_broken_blocks(
+        &mut self,
+    ) -> Vec<PistonBrokenBlock> {
+        std::mem::take(&mut self.piston_broken)
     }
 
     /// Edge-triggered lever set (BH wave3): if the
@@ -7174,6 +7224,11 @@ impl RedstoneEngine {
                          effects: &mut Vec<Effect>) {
         for p in destroyed {
             let dv = world.block(dim, *p);
+            if is_piston_broken_container_block(dv.short()) {
+                self.piston_broken.push(PistonBrokenBlock {
+                    dim, pos: *p, block: dv.name.clone(),
+                });
+            }
             world.set_block(dim, *p, &BlockView::air());
             self.clear_cell_state(dim, *p);
             Self::push_changed(changed, *p);
@@ -13299,6 +13354,48 @@ mod tests_bh_wave24_relocate {
                    Some(&((2, 64, 0), "moved")));
         assert!(!map.contains_key(&(0, (10, 64, 0))),
                 "missing source invents no entity");
+    }
+
+    #[test]
+    fn piston_broken_container_breakables_are_recorded() {
+        // P0-7: shulker/campfire destroyed by the arm
+        // are recorded for break-capture; a plain
+        // breakable (torch) is not, and the moved
+        // chest still relocates.
+        for yes in ["red_shulker_box", "undyed_shulker_box",
+                    "oak_sign", "standing_sign", "bed",
+                    "standing_banner", "wall_banner",
+                    "decorated_pot", "flower_pot",
+                    "campfire", "soul_campfire"] {
+            assert!(is_piston_broken_container_block(yes),
+                    "{yes}");
+            assert!(piston_breakable(yes), "{yes}");
+        }
+        for no in ["torch", "chest", "stone", "oak_door"] {
+            assert!(!is_piston_broken_container_block(no),
+                    "{no}");
+        }
+        let mut w = W::default();
+        w.put((0, 64, 0), piston(false));
+        w.putn((1, 64, 0), "minecraft:red_shulker_box");
+        let mut rs = RedstoneEngine::new();
+        let mut fx = Vec::new();
+        let view = w.block(0, (0, 64, 0));
+        assert!(rs.piston_set(&mut w, 0, (0, 64, 0),
+                              &view, true, &mut fx));
+        assert_eq!(w.name((1, 64, 0)),
+                   "minecraft:piston_arm_collision");
+        let broken = rs.take_piston_broken_blocks();
+        assert_eq!(broken, vec![PistonBrokenBlock {
+            dim: 0, pos: (1, 64, 0),
+            block: "minecraft:red_shulker_box".to_string(),
+        }]);
+        assert!(rs.take_piston_broken_blocks().is_empty());
+        // Plain drop still emitted for the coordinator
+        // to suppress when the capture spawns the box.
+        assert!(fx.iter().any(|e| matches!(e,
+            Effect::Drop { pos: (1, 64, 0), item, .. }
+            if item == "minecraft:red_shulker_box")));
     }
 }
 

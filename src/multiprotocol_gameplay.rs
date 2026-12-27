@@ -1528,21 +1528,23 @@ fn translate_inventory_slot(
     let mut w = Writer::with_capacity(packet.len() + 32);
     w.packet(PK_INVENTORY_SLOT);
     if protocol <= 686 {
-        // Container id enum byte + slot + item.
-        w.u8(container);
+        // Window id byte + slot + item. The first field is
+        // the window in every family; writing the container
+        // enum here sent slot updates to a phantom window.
+        w.u8(window.min(255) as u8);
         w.varuint(slot as u64);
         write_wire_stack(&mut w, protocol, stack.as_ref(), form);
         return Some(w.finish());
     }
     if protocol == 712 {
-        w.varint(container as i64);
+        w.varint(window as i64);
         w.varuint(slot as u64);
         w.varint(dynamic.unwrap_or(0) as i64);
         write_wire_stack(&mut w, protocol, stack.as_ref(), form);
         return Some(w.finish());
     }
     if protocol == 729 {
-        w.varuint(container as u64);
+        w.varuint(window as u64);
         w.varuint(slot as u64);
         write_container_name_for(
             &mut w, protocol, container, dynamic,
@@ -1552,7 +1554,7 @@ fn translate_inventory_slot(
         return Some(w.finish());
     }
     if protocol >= 975 {
-        w.varuint(container as u64);
+        w.varuint(window as u64);
         w.varuint(slot as u64);
         w.bool(true);
         write_container_name_for(
@@ -1798,13 +1800,20 @@ fn translate_item_stack_response(
                 let filtered = r.string()?;
                 let durability = r.varint32()?;
                 w.bytes(&head);
+                // Net id is present iff Amount > 0 (2168
+                // Cereal binding); head is [slot, hotbar,
+                // amount]. Always writing it desynced every
+                // cleared-slot response.
+                let net_id_present = head[2] > 0;
                 if protocol >= 2193 {
-                    w.bool(true);
+                    w.bool(net_id_present);
                 } else {
-                    w.bool(true);
-                    w.bool(true);
+                    w.bool(net_id_present);
+                    w.bool(net_id_present);
                 }
-                w.varint(net_id as i64);
+                if net_id_present {
+                    w.varint(net_id as i64);
+                }
                 w.string(&custom);
                 w.bool(!filtered.is_empty());
                 if !filtered.is_empty() {
@@ -1912,7 +1921,7 @@ fn translate_add_player(
     // vertical fly speed (see translate_ability_data); the
     // rest is copied verbatim once located.
     let gamemode = r.varint()?;
-    w.varint(gamemode);
+    w.varint(game_type_for(protocol, gamemode));
     copy_entity_metadata(protocol, &mut r, &mut w)?;
     // PropertySyncData: int count + entries, float count +
     // entries. The native encoder sends both empty; parse
@@ -2181,13 +2190,20 @@ fn translate_move_player_outbound(
     let mode = r.u8()?;
     r.bool()?;
     let _riding = r.varuint()?;
+    // 2168+: teleport data is an optional with its own
+    // presence byte BEFORE the cause/item pair, present
+    // only in Teleport mode. Inserting a false byte after
+    // the pair made the client read the cause as the
+    // presence flag and the rest as tick.
+    let teleport_at = r.pos;
     if mode == 2 {
         r.bytes(8)?; // teleport cause + item
     }
     let tick_at = r.pos;
     let mut w = Writer::with_capacity(packet.len() + 1);
-    w.bytes(&packet[..tick_at]);
-    w.bool(false); // optional teleport data: absent
+    w.bytes(&packet[..teleport_at]);
+    w.bool(mode == 2);
+    w.bytes(&packet[teleport_at..tick_at]);
     w.bytes(&packet[tick_at..]);
     Some(w.finish())
 }
@@ -2227,7 +2243,9 @@ pub fn translate_outbound<'a>(
         PK_PLAY_STATUS | PK_DISCONNECT | PK_RESOURCE_PACKS_INFO
         | PK_RESOURCE_PACK_STACK | PK_START_GAME
         | PK_CHUNK_RADIUS_UPDATED | PK_NETWORK_SETTINGS
-        | PK_ITEM_REGISTRY | 337 => Some(std::borrow::Cow::Borrowed(packet)),
+        | PK_ITEM_REGISTRY | PK_JIGSAW_STRUCTURE_DATA | 337 => {
+            Some(std::borrow::Cow::Borrowed(packet))
+        }
         PK_CREATIVE_CONTENT => {
             Some(std::borrow::Cow::Owned(creative_content_packet_for(protocol)))
         }
@@ -2586,7 +2604,6 @@ pub fn translate_outbound<'a>(
         }
         // Version-stable-enough gameplay packets.
         PK_SET_TIME | PK_SET_DIFFICULTY
-        | PK_SET_PLAYER_GAME_TYPE | PK_SET_DEFAULT_GAME_TYPE
         | PK_SET_HEALTH | PK_PLAYER_HOTBAR
         | PK_CONTAINER_SET_DATA | PK_CONTAINER_CLOSE
         | PK_REMOVE_ACTOR | PK_TAKE_ITEM_ACTOR
@@ -2601,10 +2618,26 @@ pub fn translate_outbound<'a>(
         | PK_DEATH_INFO | PK_SHOW_CREDITS | PK_SET_LAST_HURT_BY
         | PK_PLAYER_START_ITEM_COOLDOWN
         | PK_NETWORK_STACK_LATENCY | PK_EMOTE
-        | PK_UPDATE_PLAYER_GAME_TYPE
         | PK_SET_DISPLAY_OBJECTIVE | PK_REMOVE_OBJECTIVE
         | PK_SET_COMMANDS_ENABLED | PK_MODAL_FORM_REQUEST => {
             Some(std::borrow::Cow::Borrowed(packet))
+        }
+        PK_SET_PLAYER_GAME_TYPE | PK_SET_DEFAULT_GAME_TYPE
+        | PK_UPDATE_PLAYER_GAME_TYPE => {
+            // First field is the GameType varint; the tail
+            // (UpdatePlayerGameType runtime id + flags) is
+            // version-stable.
+            if !(2168..=2193).contains(&protocol) {
+                return Some(std::borrow::Cow::Borrowed(packet));
+            }
+            let mut r = Reader::new(packet);
+            r.pos = payload_at;
+            let native = r.varint()?;
+            let mut w = Writer::with_capacity(packet.len() + 2);
+            w.packet(pid);
+            w.varint(game_type_for(protocol, native));
+            w.bytes(&packet[r.pos..]);
+            Some(std::borrow::Cow::Owned(w.finish()))
         }
         // Everything else is unverified for this client:
         // drop rather than risk a broken-packet kick.
@@ -3703,33 +3736,69 @@ fn translate_command_request(
     if protocol < 898 {
         return Some(packet.to_vec());
     }
+    // 898+: CommandOriginData.Type is a string discriminator
+    // ("Player"/"DevConsole"/"Test"/"AutomationPlayer"),
+    // then UUID, RequestId string, PlayerId int64 LE
+    // (always present), IsInternal bool, Version string.
+    // Reading the type as varuint took the string length as
+    // the origin and misparsed the rest, dropping every
+    // command from those clients. A numeric origin is still
+    // accepted as a fallback when the tag is not a known
+    // name (the two shapes cannot both validate).
     let mut r = Reader::new(packet);
     r.pos = payload_at;
     let command = r.string()?;
-    let origin_type = r.varuint32()?;
-    let uuid = r.bytes(16)?.to_vec();
-    let request_id = r.string()?;
-    let player_id = {
-        let b = r.bytes(8)?;
-        i64::from_le_bytes([
-            b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
-        ])
+    let after_command = r.pos;
+    let origin_type = match r.string().as_deref() {
+        Some("Player") | Some("player") => Some(0u32),
+        Some("DevConsole") | Some("devconsole") => Some(3),
+        Some("Test") | Some("test") => Some(4),
+        Some("AutomationPlayer") | Some("automationplayer") => Some(5),
+        _ => None,
     };
-    let internal = if r.remaining() > 0 {
-        r.bool()?
-    } else {
-        false
-    };
-    if r.remaining() > 0 {
-        r.string()?; // version string
-    }
+    let (origin_type, uuid, request_id, player_id, internal) =
+        if let Some(origin_type) = origin_type {
+            let uuid = r.bytes(16)?.to_vec();
+            let request_id = r.string()?;
+            let b = r.bytes(8)?;
+            let player_id = i64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]);
+            let internal = if r.remaining() > 0 {
+                r.bool()?
+            } else {
+                false
+            };
+            if r.remaining() > 0 {
+                r.string()?; // version string
+            }
+            (origin_type, uuid, request_id, player_id, internal)
+        } else {
+            r.pos = after_command;
+            let origin_type = r.varuint32()?;
+            let uuid = r.bytes(16)?.to_vec();
+            let request_id = r.string()?;
+            let b = r.bytes(8)?;
+            let player_id = i64::from_le_bytes([
+                b[0], b[1], b[2], b[3], b[4], b[5], b[6], b[7],
+            ]);
+            let internal = if r.remaining() > 0 {
+                r.bool()?
+            } else {
+                false
+            };
+            if r.remaining() > 0 {
+                r.string()?; // version string
+            }
+            (origin_type, uuid, request_id, player_id, internal)
+        };
     let mut w = Writer::new();
     w.packet(PK_COMMAND_REQUEST);
     w.string(&command);
     w.varuint(origin_type as u64);
     w.bytes(&uuid);
     w.string(&request_id);
-    if matches!(origin_type, 1 | 13) {
+    if matches!(origin_type, 3 | 4) {
         // DevConsole / Test: native expects varint64 player id.
         w.varint(player_id);
     }
@@ -3750,22 +3819,46 @@ fn translate_interact(
     r.pos = payload_at;
     let action = r.u8()?;
     let target = r.varuint()?;
-    // Optional mouse position rides along; native only
-    // carries a position for LeaveVehicle/MouseOverEntity,
-    // whose action values do not exist in the 898 enum, so
-    // the mouse position is dropped.
-    let native_action = match action {
-        3 => 3, // StopRiding -> LeaveVehicle
-        5 => 5, // NpcOpen
-        6 => 6, // OpenInventory
-        _ => return None,
+    // Optional position: presence byte + Vec3 when present.
+    let position = if r.remaining() > 0 && r.bool()? {
+        Some(r.bytes(12)?.to_vec())
+    } else {
+        None
+    };
+    // 898..=2193: StopRiding 1, InteractUpdate 2, NpcOpen 3,
+    // OpenInventory 4. Native/2225: 3, 4, 5, 6. The old
+    // identity map dropped OpenInventory (4) for every
+    // 898..=2193 client and forwarded NpcOpen as
+    // LeaveVehicle.
+    let native_action = if protocol >= 2225 {
+        match action {
+            3..=6 => action,
+            _ => return None,
+        }
+    } else {
+        match action {
+            1 => 3,
+            2 => 4,
+            3 => 5,
+            4 => 6,
+            _ => return None,
+        }
     };
     let mut w = Writer::new();
     w.packet(PK_INTERACT);
     w.u8(native_action);
     w.varuint(target);
-    if native_action == 3 {
-        w.bytes(&[0u8; 12]);
+    if matches!(native_action, 3 | 4) {
+        // Native carries the Vec3 (no presence byte) for
+        // LeaveVehicle / MouseOverEntity only.
+        match &position {
+            Some(pos) => {
+                w.bytes(pos);
+            }
+            None => {
+                w.bytes(&[0u8; 12]);
+            }
+        }
     }
     Some(w.finish())
 }
@@ -4007,6 +4100,132 @@ pub fn capability_matrix() -> Vec<VersionCapability> {
 #[cfg(test)]
 mod gameplay_tests {
     use super::*;
+
+    #[test]
+    fn join_blocker_translations_2168_plus() {
+        // Jigsaw passes the outbound choke point at 2225.
+        let adapter = SessionAdapter::for_protocol(2225);
+        let jigsaw = jigsaw_structure_data_packet_for(2225).unwrap();
+        assert!(translate_outbound(&adapter, &jigsaw).is_some());
+
+        // MovePlayer teleport: presence byte before the
+        // cause/item pair; non-teleport gets a false byte
+        // before tick.
+        let move_packet = |mode: u8| {
+            let mut w = Writer::new();
+            w.packet(PK_MOVE_PLAYER);
+            w.varuint(7);
+            w.bytes(&[0u8; 24]);
+            w.u8(mode);
+            w.bool(true);
+            w.varuint(0);
+            if mode == 2 {
+                w.lei32(3);
+                w.lei32(4);
+            }
+            w.varuint(99);
+            w.finish()
+        };
+        let out = translate_outbound(&adapter, &move_packet(2))
+            .unwrap().into_owned();
+        let native = move_packet(2);
+        assert_eq!(out.len(), native.len() + 1);
+        // Presence byte sits right before the teleport pair
+        // (8 bytes + 1 tick byte from the end).
+        assert_eq!(out[out.len() - 10], 1);
+        assert_eq!(&out[out.len() - 9..out.len() - 1],
+                   &native[native.len() - 9..native.len() - 1]);
+        let out = translate_outbound(&adapter, &move_packet(0))
+            .unwrap().into_owned();
+        assert_eq!(out[out.len() - 2], 0);
+        assert_eq!(*out.last().unwrap(), 99);
+
+        // InventorySlot first field is the window, not the
+        // container enum (32), in old and new families.
+        let slot = crate::packets::inventory_slot_packet(
+            2, 5, None, 32);
+        for protocol in [685, 712, 729, 975, 2225] {
+            let a = SessionAdapter::for_protocol(protocol);
+            let out = translate_outbound(&a, &slot)
+                .unwrap().into_owned();
+            // Packet header is one byte (id 50); window 2
+            // follows (u8 at 685, varint/varuint elsewhere,
+            // zigzag 2 == 4 at 712).
+            let expected = if protocol == 712 { 4 } else { 2 };
+            assert_eq!(out[1], expected, "protocol {protocol}");
+        }
+
+        // ItemStackResponse: net id present iff amount > 0.
+        let mut w = Writer::new();
+        w.packet(PK_ITEM_STACK_RESPONSE);
+        w.varuint(1); // entries
+        w.u8(0); // result ok
+        w.varint(1); // request id
+        w.varuint(1); // containers
+        w.u8(32);
+        w.bool(false); // container name, no dynamic id
+        w.varuint(2); // slots
+        for (amount, net_id) in [(0u8, 7i64), (3, 9)] {
+            w.bytes(&[5, 5, amount]);
+            w.varint(net_id);
+            w.string("");
+            w.string("");
+            w.varint(0);
+        }
+        let out = translate_outbound(&adapter, &w.finish())
+            .unwrap().into_owned();
+        // Cleared slot: head + false presence, no net id.
+        assert!(out.windows(4).any(|b| b == [5, 5, 0, 0]));
+        // Filled slot: head + true presence + net id (zigzag 9).
+        assert!(out.windows(5).any(|b| b == [5, 5, 3, 1, 18]));
+
+        // SetPlayerGameType Creative (native 1) renumbers to
+        // 2 at 2193 and stays 1 at 2225.
+        let mut w = Writer::new();
+        w.packet(PK_SET_PLAYER_GAME_TYPE);
+        w.varint(1);
+        let pkt = w.finish();
+        let a2193 = SessionAdapter::for_protocol(2193);
+        let out = translate_outbound(&a2193, &pkt).unwrap();
+        assert_eq!(out[1], 4); // zigzag 2
+        let out = translate_outbound(&adapter, &pkt).unwrap();
+        assert_eq!(out[1], 2); // zigzag 1
+
+        // Interact OpenInventory: 4 at 2193, 6 at 2225; both
+        // normalise to native 6. NpcOpen 3 at 2193 -> 5, not
+        // LeaveVehicle.
+        let interact = |action: u8| {
+            let mut w = Writer::new();
+            w.packet(PK_INTERACT);
+            w.u8(action);
+            w.varuint(0);
+            w.bool(false); // position absent
+            w.finish()
+        };
+        let out = translate_inbound(&a2193, &interact(4)).unwrap();
+        assert_eq!(out[1], 6);
+        let out = translate_inbound(&a2193, &interact(3)).unwrap();
+        assert_eq!(out[1], 5);
+        let out = translate_inbound(&adapter, &interact(6)).unwrap();
+        assert_eq!(out[1], 6);
+
+        // CommandRequest with string origin at 2225
+        // normalises to the native numeric origin shape.
+        let mut w = Writer::new();
+        w.packet(PK_COMMAND_REQUEST);
+        w.string("/say hi");
+        w.string("Player");
+        w.bytes(&[0u8; 16]);
+        w.string("");
+        w.le64(0); // player id
+        w.bool(false);
+        w.string("1");
+        let out = translate_inbound(&adapter, &w.finish()).unwrap();
+        let req = crate::packets::parse_command_request(&out[1..])
+            .unwrap();
+        assert_eq!(req.command, "/say hi");
+        assert_eq!(req.origin.origin, 0);
+    }
 
     #[test]
     fn leaf_litter_keeps_real_name_everywhere() {
