@@ -2454,7 +2454,7 @@ pub fn propose_despawn(e: &mut Mob, ctx: &TickContext,
         return true;
     }
     e.dead = true;
-    e.death_ticks = DEATH_TICKS;
+    e.death_ticks = e.corpse_ticks();
     events.push(EntityEvent::RemoveMob { id: e.runtime_id });
     true
 }
@@ -4689,15 +4689,31 @@ impl Mob {
     pub fn is_mob(&self) -> bool {
         self.def().is_some()
     }
+    /// Corpse lifetime in ticks: the Ender Dragon keeps its
+    /// multi-second vanilla death sequence
+    /// (duration::DRAGON_DEATH, ~10s); every other mob uses
+    /// the generic DEATH_TICKS. Single owner for tick_corpse,
+    /// is_corpse and is_removable, so the server reap
+    /// (retain(!is_removable)) and tick_death_timers cannot
+    /// remove the dragon at DEATH_TICKS. Instant removals
+    /// set death_ticks = corpse_ticks() so a despawned
+    /// dragon is still removable immediately.
+    pub fn corpse_ticks(&self) -> u32 {
+        if self.short == "ender_dragon" {
+            crate::animations::duration::DRAGON_DEATH as u32
+        } else {
+            DEATH_TICKS
+        }
+    }
     /// Dead but still present as a corpse playing the death
     /// animation: non-targetable, non-colliding, no AI.
     pub fn is_corpse(&self) -> bool {
-        self.dead && self.death_ticks < DEATH_TICKS
+        self.dead && self.death_ticks < self.corpse_ticks()
     }
     /// Server reap gate: only remove the mob (RemoveActor)
     /// once the corpse has finished, or for instant removals.
     pub fn is_removable(&self) -> bool {
-        self.dead && self.death_ticks >= DEATH_TICKS
+        self.dead && self.death_ticks >= self.corpse_ticks()
     }
     pub fn is_tamed(&self) -> bool {
         self.owner.is_some() || self.tags.contains("velors:tamed")
@@ -5595,10 +5611,15 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     // was already synced via the health attribute, but clients
     // never got the CHARGED flag, the WITHER_INVULNERABLE_TIME
     // key (48), or the scale growth that goes with the charge.
-    let wither_charge_ticks_left: i32 = if let
-        crate::mob_hostile::HostileMachine::WitherCharge(c) = &e.hostile
-    {
-        if c.invulnerable() { c.ticks_left } else { 0 }
+    // wither_charging() also honours the charged tag, so a
+    // restored post-charge wither (fresh machine, tag set)
+    // never re-shows the spawn-charge telegraph.
+    let wither_charge_ticks_left: i32 = if wither_charging(e) {
+        if let crate::mob_hostile::HostileMachine::
+            WitherCharge(c) = &e.hostile
+        {
+            c.ticks_left
+        } else { 0 }
     } else { 0 };
     if wither_charge_ticks_left > 0 {
         flags |= 1 << 27; // CHARGED
@@ -5692,7 +5713,8 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     // BUGFIX #3: Piglin admiring gold (AI tracks admire_until +
     // the held offhand item already) never surfaced the ADMIRING
     // flag (bit 94) to clients, so the admire pose never played.
-    if e.short == "piglin" && e.admire_until != 0 && !e.dead {
+    if e.short == "piglin" && e.admire_until != 0
+        && e.piglin.offhand.is_some() && !e.dead {
         flags2 |= 1 << (94 - 64);
     }
     // BUGFIX #4: Warden sonic boom charge telegraph (bit 107),
@@ -8022,7 +8044,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             ctx.difficulty);
         if e.rng.chance(chance) {
             e.dead = true;
-            e.death_ticks = DEATH_TICKS;
+            e.death_ticks = e.corpse_ticks();
             events.push(EntityEvent::SpawnMob {
                 kind: "minecraft:zombie_villager".into(),
                 position: pos, dimension: dim, baby: false,
@@ -8259,7 +8281,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
     // tick_corpse below keeps the corpse around for
     // duration::DRAGON_DEATH (~10s) instead of the generic
     // 1s corpse delay so the sequence has time to play.
-    if e.short == "ender_dragon" {
+    if e.short == "ender_dragon" && cause != "despawn" {
         events.push(EntityEvent::ActorEvent {
             id: e.runtime_id, event: 37, data: 0,
         });
@@ -8270,7 +8292,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
     let instant = matches!(e.short.as_str(),
         "ender_crystal" | "end_crystal") || cause == "despawn"
         || e.def().is_none();
-    e.death_ticks = if instant { DEATH_TICKS } else { 0 };
+    e.death_ticks = if instant { e.corpse_ticks() } else { 0 };
     events.push(EntityEvent::MobDied {
         id: e.runtime_id, kind: e.kind.clone(), position: pos,
         dimension: dim, cause: cause.to_string(),
@@ -8292,11 +8314,7 @@ fn tick_corpse(e: &mut Mob, world: Option<&dyn BlockAccess>)
     // death sequence (duration::DRAGON_DEATH, ~10s) before
     // removal instead of the generic 1s corpse delay; every
     // other mob is unaffected.
-    let corpse_ticks = if e.short == "ender_dragon" {
-        crate::animations::duration::DRAGON_DEATH as u32
-    } else {
-        DEATH_TICKS
-    };
+    let corpse_ticks = e.corpse_ticks();
     if !e.dead || e.death_ticks >= corpse_ticks {
         return events;
     }
@@ -9766,7 +9784,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
                         | "pufferfish" | "axolotl" | "tadpole")
             {
                 e.dead = true;
-                e.death_ticks = DEATH_TICKS;
+                e.death_ticks = e.corpse_ticks();
                 events.push(EntityEvent::Message {
                     player_id: player.runtime_id,
                     text: format!("velors:replace_held:{}", filled),
@@ -10777,7 +10795,7 @@ pub fn apply_convert_mob(e: &mut Mob, new_short: &str) -> Vec<EntityEvent> {
         position: e.position, dimension: e.dimension,
     });
     e.dead = true;
-    e.death_ticks = DEATH_TICKS;
+    e.death_ticks = e.corpse_ticks();
     e.conversion_ticks = 0;
     events.push(EntityEvent::RemoveMob { id: e.runtime_id });
     events
@@ -13666,7 +13684,7 @@ fn silverfish_merge_tick(e: &mut Mob, world: &dyn BlockAccess,
         dimension: e.dimension,
     });
     e.dead = true;
-    e.death_ticks = DEATH_TICKS;
+    e.death_ticks = e.corpse_ticks();
     e.goal = Goal::Idle;
     e.velocity = [0.0; 3];
     events.push(EntityEvent::RemoveMob { id: e.runtime_id });
@@ -13936,6 +13954,21 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
     };
     let now = ctx.tick;
     let pos = e.position;
+    // Warden sonic charge stuck past its deadline (target
+    // lost mid-charge, so the combat branch never fired
+    // it): clear instead of booming instantly,
+    // telegraph-less, at the next target. Grace = one more
+    // charge duration, so a legit fire tick (the combat
+    // branch below runs the same tick the deadline passes
+    // while a target is resolved) is never cancelled here.
+    if e.short == "warden" && e.warden_sonic_charge_until != 0
+        && now > e.warden_sonic_charge_until
+            + crate::mob_hostile::WARDEN_SONIC_DURATION as u64
+    {
+        e.warden_sonic_charge_until = 0;
+        events.push(EntityEvent::MobMetadataDirty {
+            id: e.runtime_id });
+    }
     // Evoker pending spell + per-spell cooldowns tick
     // before every branch (a pending effect must fire
     // or abort even if the target was lost meanwhile;
@@ -14049,7 +14082,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
             action
         {
             e.dead = true;
-            e.death_ticks = DEATH_TICKS;
+            e.death_ticks = e.corpse_ticks();
             push_creeper_explosion(e, pos, spec, ctx, events);
         }
         return Desired::stop();
@@ -15929,7 +15962,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                     }
                     CA::Explode(spec) => {
                         e.dead = true;
-                        e.death_ticks = DEATH_TICKS;
+                        e.death_ticks = e.corpse_ticks();
                         push_creeper_explosion(
                             e, pos, spec, ctx, events);
                         return Desired::stop();
@@ -17394,9 +17427,19 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                         e.shoot_cooldown = decision.next_shoot_cooldown;
                         e.warden_sonic_charge_until = now
                             + crate::mob_hostile::WARDEN_SONIC_DURATION as u64;
+                        // Telegraph must reach clients already
+                        // seeing the warden: metadata is spawn
+                        // + dirty-edge only, no periodic resync.
+                        events.push(EntityEvent::MobMetadataDirty {
+                            id: e.runtime_id });
                     }
-                } else if now >= e.warden_sonic_charge_until {
+                } else if now >= e.warden_sonic_charge_until
+                    && crate::mob_hostile::warden_sonic_in_range(
+                        pos.into(), target.position.into())
+                {
                     e.warden_sonic_charge_until = 0;
+                    events.push(EntityEvent::MobMetadataDirty {
+                        id: e.runtime_id });
                     for pp in crate::mob_hostile::warden_sonic_particles(
                         pos.into(),
                         crate::mob_hostile::Vec3::new(
@@ -17429,6 +17472,13 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                 knockback: knockback_toward(
                                     pos, target.position, 0.6) }),
                     }
+                } else if now >= e.warden_sonic_charge_until {
+                    // Target left sonic range during the
+                    // charge (ran/teleported): the boom
+                    // cancels, no cross-map damage.
+                    e.warden_sonic_charge_until = 0;
+                    events.push(EntityEvent::MobMetadataDirty {
+                        id: e.runtime_id });
                 }
             }
             // melee family (zombie/spider/enderman/slime/hoglin/
@@ -18718,7 +18768,7 @@ fn tick_primed_tnt(e: &mut Mob, world: &dyn BlockAccess)
     }
     if e.fuse <= 0 {
         e.dead = true;
-        e.death_ticks = DEATH_TICKS;
+        e.death_ticks = e.corpse_ticks();
         let pos = [e.position[0],
                    e.position[1] + PrimedTnt::SIZE / 2.0,
                    e.position[2]];
@@ -19023,7 +19073,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
             id: e.runtime_id });
         if e.fuse >= 30 {
             e.dead = true;
-            e.death_ticks = DEATH_TICKS;
+            e.death_ticks = e.corpse_ticks();
             events.push(EntityEvent::RemoveMob { id: e.runtime_id });
             events.push(EntityEvent::Explode {
                 position: e.position,
@@ -19218,7 +19268,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
     }
     if d.remove_self {
         e.dead = true;
-        e.death_ticks = DEATH_TICKS;
+        e.death_ticks = e.corpse_ticks();
         events.push(EntityEvent::RemoveMob { id: e.runtime_id });
         return Desired::stop();
     }
@@ -20129,7 +20179,7 @@ fn tick_mobs_impl(entities: &mut [Mob], items: &mut [ItemEntity],
                     && !allowed_in_peaceful(&e.short)
                 {
                     e.dead = true;
-                    e.death_ticks = DEATH_TICKS;
+                    e.death_ticks = e.corpse_ticks();
                     all_events.push(EntityEvent::RemoveMob {
                         id: e.runtime_id,
                     });
@@ -33782,6 +33832,31 @@ mod tests {
         let ev = run_ticks(&mut mobs, &world, &[], 121, 5);
         assert!(!ev.iter().any(|e| matches!(e,
             EntityEvent::RemoveMob { .. })), "removal only once");
+    }
+
+    #[test]
+    fn dragon_corpse_200_ticks_and_despawn_instant() {
+        let ctx = night_ctx(100);
+        let mut dragon = spawn_mob(7, "ender_dragon",
+            [0.5, 80.0, 0.5], 2, false, false, None, None);
+        assert_eq!(dragon.corpse_ticks(),
+            crate::animations::duration::DRAGON_DEATH as u32);
+        let events = kill_mob(&mut dragon, None, "melee", &ctx);
+        assert_eq!(count_actor_event(&events, 37), 1,
+            "dragon death sequence event exactly once");
+        // Past the generic corpse delay the dragon corpse
+        // must still be present (server reap gate).
+        dragon.death_ticks = DEATH_TICKS;
+        assert!(dragon.is_corpse() && !dragon.is_removable());
+        dragon.death_ticks = dragon.corpse_ticks();
+        assert!(!dragon.is_corpse() && dragon.is_removable());
+        // A despawned dragon is an instant removal: no
+        // death-sequence event, removable immediately.
+        let mut gone = spawn_mob(8, "ender_dragon",
+            [0.5, 80.0, 0.5], 2, false, false, None, None);
+        let events = kill_mob(&mut gone, None, "despawn", &ctx);
+        assert_eq!(count_actor_event(&events, 37), 0);
+        assert!(gone.is_removable() && !gone.is_corpse());
     }
 
     #[test]
