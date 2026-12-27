@@ -519,9 +519,12 @@ pub fn level_settings_bytes_for(
     w.string("");
     w.varint(0);
     w.varint(if world.flat { 2 } else { 1 }); // generator
-    w.varint(velors_core::game_mode::GameMode::bedrock_id_from_raw_id(
-        world.gamemode,
-    ) as i64);
+    w.varint(game_type_for(
+        protocol,
+        velors_core::game_mode::GameMode::bedrock_id_from_raw_id(
+            world.gamemode,
+        ) as i64,
+    ));
     w.bool(world.hardcore);
     w.varint(world.difficulty as i64);
     // Default spawn block position; y encoding flips at 944.
@@ -617,9 +620,12 @@ pub fn start_game_packet_for(
     w.packet(PK_START_GAME);
     w.varint(player.runtime_id);
     w.varuint(player.runtime_id as u64);
-    w.varint(velors_core::game_mode::GameMode::bedrock_id_from_raw_id(
-        player.gamemode,
-    ) as i64);
+    w.varint(game_type_for(
+        protocol,
+        velors_core::game_mode::GameMode::bedrock_id_from_raw_id(
+            player.gamemode,
+        ) as i64,
+    ));
     let (x, y, z) = player.position;
     w.vec3(x, y + 1.621, z); // eye position, as native
     w.lef32(0.0); // pitch
@@ -669,6 +675,121 @@ pub fn start_game_packet_for(
     w.finish()
 }
 
+/// GameType wire value for `protocol`, from the native
+/// numbering (Survival 0, Creative 1, Adventure 2,
+/// Spectator 6). Protocols 2168..=2193 renumbered the enum
+/// (Undefined 0, Survival 1, Creative 2, Adventure 3,
+/// Default 4, Spectator 5, WorldDefault 6); 2225 restored
+/// the native values for the modes this server sends
+/// (Mojang bedrock-protocol-docs GameType, 1.26.50 vs
+/// 1.26.60). Sending the native value at 2168..=2193 put
+/// Survival clients in Undefined and Creative clients in
+/// Survival.
+pub fn game_type_for(protocol: u32, native: i64) -> i64 {
+    if (2168..=2193).contains(&protocol) {
+        match native {
+            0 => 1, // Survival
+            1 => 2, // Creative
+            2 => 3, // Adventure
+            6 => 5, // Spectator
+            other => other,
+        }
+    } else {
+        native
+    }
+}
+
+/// JigsawStructureData (id 313), required before StartGame
+/// from protocol 2193: a client that reaches StartGame
+/// without it disconnects (MissingStructureData). Payload
+/// is one network-NBT compound of jigsaw structure rules.
+/// This server generates structures itself and never asks
+/// the client to, so it sends the empty compound rather
+/// than embedding Mojang's rule data; whether a real
+/// 2193/2225 client accepts the empty compound (vs only
+/// checking the packet arrived) is a phone-test item.
+/// `None` below 2193, where the packet does not exist in
+/// the join sequence.
+pub fn jigsaw_structure_data_packet_for(protocol: u32) -> Option<Vec<u8>> {
+    if protocol < 2193 {
+        return None;
+    }
+    let mut w = Writer::new();
+    w.packet(PK_JIGSAW_STRUCTURE_DATA);
+    w.bytes(EMPTY_NBT);
+    Some(w.finish())
+}
+
+/// Normalise a ResourcePackClientResponse payload to the
+/// native shape `[status u8][pack count le16][pack id
+/// strings]`, returning `(status, native_payload)` with
+/// status 1=Cancel, 2=Downloading, 3=DownloadingFinished,
+/// 4=ResourcePackStackFinished.
+///
+/// Below 2168 the client already sends that shape. From
+/// 2168 (Cereal conversion) the response is a oneOf whose
+/// discriminator is the enum as a *string* ("Cancel",
+/// "Downloading", "DownloadingFinished",
+/// "ResourcePackStackFinished"); only Downloading carries
+/// a following `array<string>` of pack ids. Reading the
+/// first byte as the status there reads the string length
+/// (6/11/19/25), never 3 or 4, so the join stalled in the
+/// Packs phase. The numeric shape is still accepted at
+/// 2168+ as a fallback: its first byte (1..=4) cannot be a
+/// discriminator string length, so the two never collide.
+pub fn resource_pack_response_native(
+    protocol: u32,
+    payload: &[u8],
+) -> Option<(u8, Vec<u8>)> {
+    if protocol < 2168 {
+        let status = *payload.first()?;
+        return Some((status, payload.to_vec()));
+    }
+    // Numeric fallback (also covers synthetic clients).
+    if matches!(payload.first(), Some(1..=4))
+        && payload.len() >= 3
+        && (payload[0] == 2
+            || (payload[1] == 0 && payload[2] == 0))
+    {
+        return Some((payload[0], payload.to_vec()));
+    }
+    let mut pos = 0usize;
+    let len = read_varuint(payload, &mut pos)? as usize;
+    let tag = payload.get(pos..pos + len)?;
+    pos += len;
+    let status = match tag {
+        b"Cancel" => 1,
+        b"Downloading" => 2,
+        b"DownloadingFinished" => 3,
+        b"ResourcePackStackFinished" => 4,
+        _ => return None,
+    };
+    let mut native = vec![status];
+    if status == 2 {
+        let count = read_varuint(payload, &mut pos)? as usize;
+        if count > 64 {
+            return None;
+        }
+        native.extend_from_slice(&(count as u16).to_le_bytes());
+        for _ in 0..count {
+            let id_len = read_varuint(payload, &mut pos)? as usize;
+            if id_len > 512 {
+                return None;
+            }
+            let id = payload.get(pos..pos + id_len)?;
+            pos += id_len;
+            // Native pack ids are varuint-length strings too.
+            let mut w = Writer::new();
+            w.varuint(id_len as u64);
+            native.extend_from_slice(&w.finish());
+            native.extend_from_slice(id);
+        }
+    } else {
+        native.extend_from_slice(&[0, 0]);
+    }
+    Some((status, native))
+}
+
 include!("multiprotocol_gameplay.rs");
 
 #[cfg(test)]
@@ -690,6 +811,59 @@ mod tests {
         b.push(6); // frame length
         b.extend_from_slice(&rns_packet(protocol));
         b
+    }
+
+    #[test]
+    fn jigsaw_only_from_2193_and_game_type_renumbered_2168_2193() {
+        assert!(jigsaw_structure_data_packet_for(2169).is_none());
+        let pkt = jigsaw_structure_data_packet_for(2193).unwrap();
+        // Header varuint 313, then empty network-NBT compound.
+        assert_eq!(pkt, vec![0xB9, 0x02, 0x0A, 0x00, 0x00]);
+        assert!(jigsaw_structure_data_packet_for(2225).is_some());
+        // Native Survival/Creative/Adventure/Spectator.
+        for (native, renumbered) in [(0, 1), (1, 2), (2, 3), (6, 5)] {
+            assert_eq!(game_type_for(766, native), native);
+            assert_eq!(game_type_for(2168, native), renumbered);
+            assert_eq!(game_type_for(2193, native), renumbered);
+            assert_eq!(game_type_for(2225, native), native);
+        }
+    }
+
+    #[test]
+    fn resource_pack_response_string_discriminator_2168_plus() {
+        let string_form = |tag: &str| {
+            let mut v = vec![tag.len() as u8];
+            v.extend_from_slice(tag.as_bytes());
+            v
+        };
+        for (tag, status) in [
+            ("Cancel", 1),
+            ("DownloadingFinished", 3),
+            ("ResourcePackStackFinished", 4),
+        ] {
+            let (got, native) = resource_pack_response_native(
+                2225, &string_form(tag)).unwrap();
+            assert_eq!(got, status);
+            assert_eq!(native, vec![status, 0, 0]);
+        }
+        // Downloading carries array<string> pack ids.
+        let mut dl = string_form("Downloading");
+        dl.push(1); // one pack
+        dl.push(4);
+        dl.extend_from_slice(b"pack");
+        let (got, native) =
+            resource_pack_response_native(2168, &dl).unwrap();
+        assert_eq!(got, 2);
+        assert_eq!(native, vec![2, 1, 0, 4, b'p', b'a', b'c', b'k']);
+        // Numeric shape still accepted at 2168+ and below.
+        assert_eq!(
+            resource_pack_response_native(2193, &[4, 0, 0]).unwrap().0, 4);
+        assert_eq!(
+            resource_pack_response_native(766, &[3, 0, 0]).unwrap().0, 3);
+        // Garbage discriminator is refused, not guessed.
+        assert!(resource_pack_response_native(2225, &string_form("Nope"))
+            .is_none());
+        assert!(resource_pack_response_native(2225, &[]).is_none());
     }
 
     #[test]

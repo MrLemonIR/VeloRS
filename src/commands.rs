@@ -157,8 +157,8 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("weather", "Sets the weather", 1, &[], &[&[("weather", ParamKind::Enum("Weather"), false), ("duration", ParamKind::Type(1), true)]]),
     ("kill", "Kills entities", 1, &[], &[&[("target", ParamKind::Type(8), true)]]),
     ("clear", "Clears items from player inventory", 1, &[], &[&[("player", ParamKind::Type(8), true), ("itemName", ParamKind::SoftEnum("Item"), true), ("data", ParamKind::Type(1), true), ("maxCount", ParamKind::Type(1), true)]]),
-    ("say", "Sends a message in the chat to other players", 1, &[], &[&[("message", ParamKind::Type(68), false)]]),
-    ("me", "Displays a message about yourself", 0, &[], &[&[("action", ParamKind::Type(68), false)]]),
+    ("say", "Sends a message in the chat to other players", 1, &[], &[&[("message", ParamKind::Type(67), false)]]),
+    ("me", "Displays a message about yourself", 0, &[], &[&[("action", ParamKind::Type(67), false)]]),
     ("help", "Provides help/list of commands", 0, &["?"], &[&[("page", ParamKind::Type(1), true)], &[("command", ParamKind::Type(56), true)]]),
     ("spawnpoint", "Sets the spawn point for a player", 1, &[], &[&[("player", ParamKind::Type(8), true), ("spawnPos", ParamKind::Type(64), true)]]),
     ("setworldspawn", "Sets the world spawn", 1, &[], &[&[("spawnPos", ParamKind::Type(64), true)]]),
@@ -167,10 +167,10 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("list", "Lists players on the server", 0, &[], &[&[]]),
     ("advancement", "Grants, revokes or checks advancements", 1, &[], &[&[("action", ParamKind::Enum("AdvancementAction"), false), ("player", ParamKind::Type(8), false), ("advancement", ParamKind::Type(56), true)]]),
     ("attribute", "Queries or modifies entity attributes", 1, &[], &[&[("target", ParamKind::Type(8), false), ("attribute", ParamKind::Enum("Attribute"), false), ("action", ParamKind::Enum("AttributeAction"), true), ("value", ParamKind::Type(3), true)]]),
-    ("ban", "Bans a player", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false), ("reason", ParamKind::Type(68), true)]]),
-    ("ban-ip", "Bans an IP address", 1, &[], &[&[("address", ParamKind::Type(56), false), ("reason", ParamKind::Type(68), true)]]),
+    ("ban", "Bans a player", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false), ("reason", ParamKind::Type(67), true)]]),
+    ("ban-ip", "Bans an IP address", 1, &[], &[&[("address", ParamKind::Type(56), false), ("reason", ParamKind::Type(67), true)]]),
     ("banlist", "Displays the ban list", 1, &[], &[&[("type", ParamKind::Enum("BanlistType"), true)]]),
-    ("bossbar", "Creates and modifies boss bars", 1, &[], &[&[("action", ParamKind::Enum("BossbarAction"), false), ("id", ParamKind::Type(56), true), ("value", ParamKind::Type(68), true)]]),
+    ("bossbar", "Creates and modifies boss bars", 1, &[], &[&[("action", ParamKind::Enum("BossbarAction"), false), ("id", ParamKind::Type(56), true), ("value", ParamKind::Type(67), true)]]),
     ("clone", "Copies blocks from one place to another", 1, &[], &[&[("begin", ParamKind::Type(64), false), ("end", ParamKind::Type(64), false), ("destination", ParamKind::Type(64), false), ("mode", ParamKind::Enum("CloneMode"), true)]]),
     // Bedrock /damage <target> <amount:int> [cause:DamageCause]
     // and /damage <target> <amount:int> <cause> entity <damager>
@@ -178,7 +178,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     // Java float, and cause is the DamageCause enum below, not
     // a free-form damageType string).
     ("damage", "Applies damage to entities", 1, &[], &[&[("target", ParamKind::Type(8), false), ("amount", ParamKind::Type(1), false), ("cause", ParamKind::Enum("DamageCause"), true)], &[("target", ParamKind::Type(8), false), ("amount", ParamKind::Type(1), false), ("cause", ParamKind::Enum("DamageCause"), false), ("origin", ParamKind::Enum("DamageOrigin"), false), ("damager", ParamKind::Type(8), false)]]),
-    ("data", "Gets, merges, modifies or removes entity/block data", 1, &[], &[&[("action", ParamKind::Enum("DataAction"), false), ("target", ParamKind::Enum("DataTarget"), false), ("path", ParamKind::Type(68), true)]]),
+    ("data", "Gets, merges, modifies or removes entity/block data", 1, &[], &[&[("action", ParamKind::Enum("DataAction"), false), ("target", ParamKind::Enum("DataTarget"), false), ("path", ParamKind::Type(67), true)]]),
     ("datapack", "Controls loaded data packs", 1, &[], &[&[("action", ParamKind::Enum("DatapackAction"), false), ("name", ParamKind::Type(56), true)]]),
     ("debug", "Starts or stops a debug profiling session", 1, &[], &[&[("action", ParamKind::Enum("DebugAction"), false)]]),
     ("defaultgamemode", "Sets the default game mode", 1, &[], &[&[("gameMode", ParamKind::Enum("GameMode"), false)]]),
@@ -195,7 +195,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     // client offer/validate a shape vanilla does not have.
     ("effect", "Adds or removes status effects", 1, &[], &[&[("player", ParamKind::Type(8), false), ("effect", ParamKind::Enum("Effect"), false), ("seconds", ParamKind::Type(1), true), ("amplifier", ParamKind::Type(1), true), ("hideParticles", ParamKind::Enum("Boolean"), true)], &[("player", ParamKind::Type(8), false), ("mode", ParamKind::Enum("EffectClear"), false), ("effect", ParamKind::Enum("Effect"), true)], &[("action", ParamKind::Enum("EffectAction"), false), ("player", ParamKind::Type(8), false), ("effect", ParamKind::Enum("Effect"), true), ("seconds", ParamKind::Type(1), true), ("amplifier", ParamKind::Type(1), true), ("hideParticles", ParamKind::Enum("Boolean"), true)]]),
     ("enchant", "Enchants a player's held item", 1, &[], &[&[("player", ParamKind::Type(8), false), ("enchantment", ParamKind::Enum("Enchantment"), false), ("level", ParamKind::Type(1), true)]]),
-    ("execute", "Executes a command in a modified context", 1, &[], &[&[("command", ParamKind::Type(68), false)]]),
+    ("execute", "Executes a command in a modified context", 1, &[], &[&[("command", ParamKind::Type(67), false)]]),
     ("dimension", "Travels to another dimension", 1, &[], &[&[("dimension", ParamKind::Enum("Dimension"), false), ("player", ParamKind::Type(8), true)]]),
     ("fill", "Fills a region with a block", 1, &[], &[&[("from", ParamKind::Type(64), false), ("to", ParamKind::Type(64), false), ("block", ParamKind::SoftEnum("Block"), false), ("mode", ParamKind::Enum("FillMode"), true)]]),
     ("fillbiome", "Fills a region with a biome", 1, &[], &[&[("from", ParamKind::Type(64), false), ("to", ParamKind::Type(64), false), ("biome", ParamKind::SoftEnum("Biome"), false)]]),
@@ -203,10 +203,10 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("function", "Runs a datapack function", 1, &[], &[&[("name", ParamKind::Type(56), false)]]),
     ("item", "Manipulates items in inventories", 1, &[], &[&[("action", ParamKind::Enum("ItemAction"), false), ("target", ParamKind::Type(8), false), ("slot", ParamKind::Type(56), false), ("item", ParamKind::SoftEnum("Item"), true), ("count", ParamKind::Type(1), true)]]),
     ("jfr", "Starts or stops Java Flight Recorder profiling", 1, &[], &[&[("action", ParamKind::Enum("DebugAction"), false)]]),
-    ("kick", "Kicks a player from the server", 1, &[], &[&[("player", ParamKind::Type(8), false), ("reason", ParamKind::Type(68), true)]]),
+    ("kick", "Kicks a player from the server", 1, &[], &[&[("player", ParamKind::Type(8), false), ("reason", ParamKind::Type(67), true)]]),
     ("locate", "Locates the nearest structure or biome", 1, &[], &[&[("type", ParamKind::Enum("LocateType"), false), ("name", ParamKind::Type(56), false)]]),
     ("loot", "Drops items from a loot table", 1, &[], &[&[("action", ParamKind::Enum("LootAction"), false), ("target", ParamKind::Type(8), true), ("table", ParamKind::Type(56), true)]]),
-    ("msg", "Sends a private message to a player", 0, &["tell", "w"], &[&[("player", ParamKind::Type(8), false), ("message", ParamKind::Type(68), false)]]),
+    ("msg", "Sends a private message to a player", 0, &["tell", "w"], &[&[("player", ParamKind::Type(8), false), ("message", ParamKind::Type(67), false)]]),
     ("op", "Grants operator status", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false)]]),
     ("pardon", "Removes a player from the ban list", 1, &[], &[&[("player", ParamKind::SoftEnum("Player"), false)]]),
     ("pardon-ip", "Removes an IP from the ban list", 1, &[], &[&[("address", ParamKind::Type(56), false)]]),
@@ -244,12 +244,12 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("reload", "Reloads server configuration and plugins", 1, &["rl"], &[&[]]),
     ("return", "Returns a value from a function", 1, &[], &[&[("value", ParamKind::Type(1), true)]]),
     ("ride", "Makes entities ride other entities", 1, &[], &[&[("target", ParamKind::Type(8), false), ("action", ParamKind::Enum("RideAction"), false), ("vehicle", ParamKind::Type(8), true)]]),
-    ("rotate", "Rotates an entity", 1, &[], &[&[("target", ParamKind::Type(8), false), ("yaw", ParamKind::Type(56), false), ("pitch", ParamKind::Type(56), false)], &[("target", ParamKind::Type(8), false), ("facing", ParamKind::Type(56), false), ("destination", ParamKind::Type(68), false)]]),
+    ("rotate", "Rotates an entity", 1, &[], &[&[("target", ParamKind::Type(8), false), ("yaw", ParamKind::Type(56), false), ("pitch", ParamKind::Type(56), false)], &[("target", ParamKind::Type(8), false), ("facing", ParamKind::Type(56), false), ("destination", ParamKind::Type(67), false)]]),
     ("save-all", "Saves the world to disk", 1, &[], &[&[("flush", ParamKind::Enum("SaveFlush"), true)]]),
     ("save-off", "Disables automatic world saving", 1, &[], &[&[]]),
     ("save-on", "Enables automatic world saving", 1, &[], &[&[]]),
     ("schedule", "Schedules a function to run later", 1, &[], &[&[("action", ParamKind::Enum("ScheduleAction"), false), ("function", ParamKind::Type(56), true), ("time", ParamKind::Type(56), true)]]),
-    ("scoreboard", "Manages scoreboard objectives and scores", 1, &[], &[&[("section", ParamKind::Enum("ScoreboardSection"), false), ("args", ParamKind::Type(68), true)]]),
+    ("scoreboard", "Manages scoreboard objectives and scores", 1, &[], &[&[("section", ParamKind::Enum("ScoreboardSection"), false), ("args", ParamKind::Type(67), true)]]),
     ("seed", "Displays the world seed", 1, &[], &[&[]]),
     ("setblock", "Changes a block to another block", 1, &[], &[&[("pos", ParamKind::Type(64), false), ("block", ParamKind::SoftEnum("Block"), false), ("mode", ParamKind::Enum("SetblockMode"), true)]]),
     ("setidletimeout", "Sets the idle kick timeout in minutes", 1, &[], &[&[("minutes", ParamKind::Type(1), false)]]),
@@ -267,9 +267,9 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("summon", "Summons an entity", 1, &[], &[&[("entity", ParamKind::SoftEnum("Entity"), false), ("spawnPos", ParamKind::Type(65), true), ("spawnEvent", ParamKind::Type(56), true), ("nameTag", ParamKind::Type(56), true)], &[("entity", ParamKind::SoftEnum("Entity"), false), ("nameTag", ParamKind::Type(56), false), ("spawnPos", ParamKind::Type(65), true)]]),
     ("swing", "Makes entities swing an arm", 1, &[], &[&[("targets", ParamKind::Type(8), true), ("hand", ParamKind::Type(56), true)]]),
     ("tag", "Controls entity tags", 1, &[], &[&[("target", ParamKind::Type(8), false), ("action", ParamKind::Enum("TagAction"), false), ("name", ParamKind::Type(56), true)]]),
-    ("team", "Manages teams", 1, &[], &[&[("action", ParamKind::Enum("TeamAction"), false), ("team", ParamKind::Type(56), true), ("args", ParamKind::Type(68), true)]]),
-    ("teammsg", "Sends a message to your team", 0, &["tm"], &[&[("message", ParamKind::Type(68), false)]]),
-    ("tellraw", "Sends a JSON text message to players", 1, &[], &[&[("player", ParamKind::Type(8), false), ("message", ParamKind::Type(68), false)]]),
+    ("team", "Manages teams", 1, &[], &[&[("action", ParamKind::Enum("TeamAction"), false), ("team", ParamKind::Type(56), true), ("args", ParamKind::Type(67), true)]]),
+    ("teammsg", "Sends a message to your team", 0, &["tm"], &[&[("message", ParamKind::Type(67), false)]]),
+    ("tellraw", "Sends a JSON text message to players", 1, &[], &[&[("player", ParamKind::Type(8), false), ("message", ParamKind::Type(67), false)]]),
     ("tick", "Controls the tick rate", 1, &[], &[&[("action", ParamKind::Enum("TickAction"), false), ("value", ParamKind::Type(56), true)]]),
     // Bedrock /title <player> clear|reset,
     // /title <player> title|subtitle|actionbar
@@ -283,11 +283,11 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     // times and no int times at all, a shape vanilla does
     // not have; cmd_title already implements all three
     // forms. TitleAction stays for /titleraw only.
-    ("title", "Manages screen titles", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleClearReset"), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleSet"), false), ("titleText", ParamKind::Type(68), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleTimes"), false), ("fadeIn", ParamKind::Type(1), false), ("stay", ParamKind::Type(1), false), ("fadeOut", ParamKind::Type(1), false)]]),
+    ("title", "Manages screen titles", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleClearReset"), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleSet"), false), ("titleText", ParamKind::Type(67), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleTimes"), false), ("fadeIn", ParamKind::Type(1), false), ("stay", ParamKind::Type(1), false), ("fadeOut", ParamKind::Type(1), false)]]),
     ("transfer", "Transfers a player to another server", 1, &[], &[&[("address", ParamKind::Type(56), false), ("port", ParamKind::Type(1), true), ("player", ParamKind::Type(8), true)]]),
     ("trigger", "Sets a trigger scoreboard objective", 0, &[], &[&[("objective", ParamKind::Type(56), false), ("action", ParamKind::Enum("TriggerAction"), true), ("value", ParamKind::Type(1), true)]]),
     ("whitelist", "Manages the server whitelist", 1, &[], &[&[("action", ParamKind::Enum("WhitelistAction"), false), ("player", ParamKind::SoftEnum("Player"), true)]]),
-    ("worldborder", "Manages the world border", 1, &[], &[&[("action", ParamKind::Enum("WorldborderAction"), false), ("value", ParamKind::Type(68), true)]]),
+    ("worldborder", "Manages the world border", 1, &[], &[&[("action", ParamKind::Enum("WorldborderAction"), false), ("value", ParamKind::Type(67), true)]]),
     // Bedrock /xp <amount:int> [player:target] and
     // /xp <amount:int>L [player:target] are the advertised
     // overloads (Microsoft Learn "xp Command"; param types
@@ -311,8 +311,8 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("timings", "Manages performance profiling reports", 1, &[], &[&[("action", ParamKind::Enum("TimingsAction"), true)]]),
     ("tps", "Displays server ticks per second", 1, &[], &[&[]]),
     ("mspt", "Displays milliseconds per tick", 1, &[], &[&[]]),
-    ("spark", "Performance profiler", 1, &[], &[&[("action", ParamKind::Enum("SparkAction"), true), ("args", ParamKind::Type(68), true)]]),
-    ("paper", "Paper server commands", 1, &[], &[&[("action", ParamKind::Enum("PaperAction"), false), ("args", ParamKind::Type(68), true)]]),
+    ("spark", "Performance profiler", 1, &[], &[&[("action", ParamKind::Enum("SparkAction"), true), ("args", ParamKind::Type(67), true)]]),
+    ("paper", "Paper server commands", 1, &[], &[&[("action", ParamKind::Enum("PaperAction"), false), ("args", ParamKind::Type(67), true)]]),
     // Bedrock-only commands (BH-lane18 subset, then BH171 lane:
     // the rest of the Bedrock set below; packet-only ones are
     // advertised with Bedrock overloads and, since BH wave2,
@@ -320,7 +320,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     // reply, never faked client-visible success).
     ("clearspawnpoint", "Clears a player's spawn point", 1, &[], &[&[("player", ParamKind::Type(8), true)]]),
     ("daylock", "Locks or unlocks the day-night cycle", 1, &["alwaysday"], &[&[("lock", ParamKind::Enum("Boolean"), true)]]),
-    ("titleraw", "Controls screen titles with raw JSON text", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleAction"), false), ("rawtext", ParamKind::Type(68), true)]]),
+    ("titleraw", "Controls screen titles with raw JSON text", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("TitleAction"), false), ("rawtext", ParamKind::Type(67), true)]]),
     ("testfor", "Tests whether entities match a selector", 1, &[], &[&[("target", ParamKind::Type(8), false)]]),
     ("testforblock", "Tests whether a block is at a position", 1, &[], &[&[("position", ParamKind::Type(64), false), ("block", ParamKind::SoftEnum("Block"), false)]]),
     ("replaceitem", "Replaces an item in an inventory slot", 1, &[], &[&[("mode", ParamKind::Enum("ReplaceItemMode"), false), ("target", ParamKind::Type(8), false), ("slotType", ParamKind::Type(56), false), ("slotId", ParamKind::Type(1), false), ("itemName", ParamKind::SoftEnum("Item"), false), ("amount", ParamKind::Type(1), true), ("data", ParamKind::Type(1), true), ("components", ParamKind::Type(56), true)]]),
@@ -332,7 +332,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("mobevent", "Enables or disables mob events", 1, &[], &[&[("event", ParamKind::Enum("MobEvent"), false), ("value", ParamKind::Enum("Boolean"), true)]]),
     ("music", "Controls playing music tracks", 1, &[], &[&[("action", ParamKind::Enum("MusicPlay"), false), ("trackName", ParamKind::Type(56), false), ("player", ParamKind::Type(8), true), ("volume", ParamKind::Type(3), true), ("fadeSeconds", ParamKind::Type(3), true), ("repeatMode", ParamKind::Enum("MusicRepeatMode"), true)], &[("action", ParamKind::Enum("MusicQueue"), false), ("trackName", ParamKind::Type(56), false), ("player", ParamKind::Type(8), true), ("volume", ParamKind::Type(3), true), ("fadeSeconds", ParamKind::Type(3), true), ("repeatMode", ParamKind::Enum("MusicRepeatMode"), true)], &[("action", ParamKind::Enum("MusicStop"), false), ("player", ParamKind::Type(8), true), ("fadeSeconds", ParamKind::Type(3), true)], &[("action", ParamKind::Enum("MusicVolume"), false), ("volume", ParamKind::Type(3), false)]]),
     ("toggledownfall", "Toggles the weather", 1, &[], &[&[]]),
-    ("camera", "Controls the player's camera", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraClear"), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraFade"), false), ("time", ParamKind::Enum("CameraFadeTime"), false), ("fadeInSeconds", ParamKind::Type(3), false), ("holdSeconds", ParamKind::Type(3), false), ("fadeOutSeconds", ParamKind::Type(3), false), ("color", ParamKind::Enum("CameraFadeColor"), false), ("red", ParamKind::Type(1), false), ("green", ParamKind::Type(1), false), ("blue", ParamKind::Type(1), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraSet"), false), ("preset", ParamKind::Type(56), false), ("args", ParamKind::Type(68), true)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraTarget"), false), ("args", ParamKind::Type(68), true)]]),
+    ("camera", "Controls the player's camera", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraClear"), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraFade"), false), ("time", ParamKind::Enum("CameraFadeTime"), false), ("fadeInSeconds", ParamKind::Type(3), false), ("holdSeconds", ParamKind::Type(3), false), ("fadeOutSeconds", ParamKind::Type(3), false), ("color", ParamKind::Enum("CameraFadeColor"), false), ("red", ParamKind::Type(1), false), ("green", ParamKind::Type(1), false), ("blue", ParamKind::Type(1), false)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraSet"), false), ("preset", ParamKind::Type(56), false), ("args", ParamKind::Type(67), true)], &[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("CameraTarget"), false), ("args", ParamKind::Type(67), true)]]),
     ("camerashake", "Adds or stops camera shake", 1, &[], &[&[("action", ParamKind::Enum("CameraShakeAdd"), false), ("player", ParamKind::Type(8), false), ("intensity", ParamKind::Type(3), false), ("seconds", ParamKind::Type(3), false), ("shakeType", ParamKind::Enum("CameraShakeType"), true)], &[("action", ParamKind::Enum("CameraShakeStop"), false), ("player", ParamKind::Type(8), true)]]),
     ("fog", "Manages fog settings for a player", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("FogAction"), false), ("fogId", ParamKind::Type(56), true), ("userProvidedId", ParamKind::Type(56), true)]]),
     ("hud", "Controls HUD elements for a player", 1, &[], &[&[("player", ParamKind::Type(8), false), ("action", ParamKind::Enum("HudAction"), false), ("hudElement", ParamKind::Enum("HudElement"), true)]]),
@@ -340,7 +340,7 @@ pub static COMMAND_DEFS: &[StaticCommandDef] = &[
     ("dialogue", "Opens or changes NPC dialogue", 1, &[], &[&[("action", ParamKind::Enum("DialogueOpen"), false), ("npc", ParamKind::Type(8), false), ("player", ParamKind::Type(8), false), ("sceneName", ParamKind::Type(56), true)], &[("action", ParamKind::Enum("DialogueChange"), false), ("npc", ParamKind::Type(8), false), ("sceneName", ParamKind::Type(56), false), ("players", ParamKind::Type(8), true)]]),
     ("event", "Triggers an entity event", 1, &[], &[&[("mode", ParamKind::Enum("EventMode"), false), ("target", ParamKind::Type(8), false), ("eventName", ParamKind::Type(56), false)]]),
     ("playanimation", "Plays an animation on an entity", 1, &[], &[&[("entity", ParamKind::Type(8), false), ("animation", ParamKind::Type(56), false), ("nextState", ParamKind::Type(56), true), ("blendOutTime", ParamKind::Type(3), true), ("stopExpression", ParamKind::Type(56), true), ("controller", ParamKind::Type(56), true)]]),
-    ("scriptevent", "Triggers a script event", 1, &[], &[&[("messageId", ParamKind::Type(56), false), ("message", ParamKind::Type(68), true)]]),
+    ("scriptevent", "Triggers a script event", 1, &[], &[&[("messageId", ParamKind::Type(56), false), ("message", ParamKind::Type(67), true)]]),
     ("ability", "Grants or revokes a player ability", 1, &[], &[&[("player", ParamKind::Type(8), false), ("ability", ParamKind::Enum("Ability"), false), ("value", ParamKind::Enum("Boolean"), true)]]),
     ("changesetting", "Changes a server setting while it is running", 1, &[], &[&[("setting", ParamKind::Enum("ChangeSetting"), false), ("value", ParamKind::Enum("Boolean"), false)]]),
     ("setmaxplayers", "Sets the maximum number of players", 1, &[], &[&[("maxPlayers", ParamKind::Type(1), false)]]),
@@ -2630,6 +2630,22 @@ fn positive_nonplayer_type(sel: &Selector) -> bool {
     })
 }
 
+/// Dimension gate for entity selectors (P1-54): @e/@p/@n
+/// (and @r of a non-player type) only see the execution
+/// dimension, mirroring `Exec::exec_entities`; @a/@s and
+/// bare names stay dimension-blind, as in vanilla. The
+/// sender carries the execution dimension (`Exec::run`
+/// applies the /execute `in` override, `ctx_sender` the
+/// fork dimension), so filtering on it is the context dim.
+fn dim_limited_pool<'a>(
+    pool: Vec<&'a EntityRef>,
+    sender: &EntityRef,
+) -> Vec<&'a EntityRef> {
+    pool.into_iter()
+        .filter(|e| e.dimension == sender.dimension)
+        .collect()
+}
+
 fn resolve_targets_rng(
     snap: &ContextSnapshot,
     sender: &EntityRef,
@@ -2661,11 +2677,13 @@ fn resolve_targets_rng(
                 if sel.arg("sort").is_none() && sel.arg("c").is_none() {
                     sel.args.push(("sort".into(), "nearest".into()));
                 }
-                let pool: Vec<&EntityRef> = snap
-                    .players
-                    .iter()
-                    .chain(snap.entities.iter())
-                    .collect();
+                let pool: Vec<&EntityRef> = dim_limited_pool(
+                    snap.players
+                        .iter()
+                        .chain(snap.entities.iter())
+                        .collect(),
+                    sender,
+                );
                 // No truncate(1) here: selector_filter already
                 // truncates by the record limit (1 by default,
                 // replaced by an explicit c=/limit=), so
@@ -2680,7 +2698,16 @@ fn resolve_targets_rng(
                 // As @n: the record limit is the only truncation
                 // (bare @p = 1, @p[c=2]/@p[limit=2] = 2 nearest,
                 // @p[c=-2] = 2 furthest via the c= branch).
-                selector_filter(snap, origin, snap.players.iter().collect(), &sel, rng)
+                selector_filter(
+                    snap,
+                    origin,
+                    dim_limited_pool(
+                        snap.players.iter().collect(),
+                        sender,
+                    ),
+                    &sel,
+                    rng,
+                )
             }
             "@r" => {
                 // Bedrock @r[type=zombie] picks a random entity of
@@ -2689,10 +2716,13 @@ fn resolve_targets_rng(
                     if !positive_nonplayer_type(&sel) {
                         snap.players.iter().collect()
                     } else {
-                        snap.players
-                            .iter()
-                            .chain(snap.entities.iter())
-                            .collect()
+                        dim_limited_pool(
+                            snap.players
+                                .iter()
+                                .chain(snap.entities.iter())
+                                .collect(),
+                            sender,
+                        )
                     };
                 // selector_filter already applied sort+limit
                 // (bare @r = 1 random; explicit c=/limit= widens
@@ -2707,6 +2737,17 @@ fn resolve_targets_rng(
             "@a" | "@e" => {
                 if positive_nonplayer_type(&sel) {
                     Vec::new()
+                } else if sel.kind == "@e" {
+                    selector_filter(
+                        snap,
+                        origin,
+                        dim_limited_pool(
+                            snap.players.iter().collect(),
+                            sender,
+                        ),
+                        &sel,
+                        rng,
+                    )
                 } else {
                     selector_filter(snap, origin, snap.players.iter().collect(), &sel, rng)
                 }
@@ -2758,11 +2799,13 @@ fn resolve_entities_rng(
             // before selector_filter's family-table tag check ran).
             // selector_filter enforces every type= (positive,
             // negated and #tag) against the full @e pool.
-            let pool: Vec<&EntityRef> = snap
-                .players
-                .iter()
-                .chain(snap.entities.iter())
-                .collect();
+            let pool: Vec<&EntityRef> = dim_limited_pool(
+                snap.players
+                    .iter()
+                    .chain(snap.entities.iter())
+                    .collect(),
+                sender,
+            );
             return selector_filter(snap, origin, pool, &sel, rng);
         }
     }
@@ -2900,6 +2943,11 @@ impl Exec {
         }
         let args: Vec<String> = parts[1..].to_vec();
         let dim = dim_override.unwrap_or(sender.dimension);
+        // The sender carries the execution dimension so
+        // selector resolution (dim_limited_pool) and @s see
+        // the /execute `in` dimension, not the executor's
+        // home dimension.
+        sender.dimension = dim;
         let prev_sel_pos = std::mem::replace(&mut self.sel_pos, sel_pos);
         let result = self.dispatch(ctx, &name, &args, line, &sender, dim, dim_override, anchor_eyes, perm_op, depth);
         self.sel_pos = prev_sel_pos;
@@ -3601,7 +3649,7 @@ impl Exec {
                 _ => err("Usage: /teammsg <message>"),
             },
             "tellraw" => self.cmd_tellraw(ctx, &c),
-            "title" => self.cmd_title(ctx, &c),
+            "title" => self.cmd_title_raw(ctx, &c, false),
             // Syntax owner: velors-command tree_world (single
             // owner; cmd_playsound keeps only semantics).
             "playsound" => match velors_command::tree_world::command_id(line) {
@@ -3675,7 +3723,7 @@ impl Exec {
             "transfer" => self.cmd_transfer(ctx, &c),
             "clearspawnpoint" => self.cmd_clearspawnpoint(ctx, &c),
             "daylock" => self.cmd_daylock(ctx, &c),
-            "titleraw" => self.cmd_title(ctx, &c),
+            "titleraw" => self.cmd_title_raw(ctx, &c, true),
             "testfor" => self.cmd_testfor(ctx, &c),
             "testforblock" => self.cmd_testforblock(ctx, &c),
             "replaceitem" => self.cmd_replaceitem(ctx, &c),
@@ -4013,11 +4061,21 @@ impl Exec {
             Some(n) => n,
             None => return err(format!("Unknown item: {}", c.args[1])),
         };
-        let amount: i32 = c
-            .args
-            .get(2)
-            .and_then(|a| velors_command::args::bedrock_int(a, i32::MIN, i32::MAX))
-            .unwrap_or(1);
+        // Audit P0-8: a non-positive or non-numeric amount
+        // used to default/report success ("Gave -5 x
+        // stone"). Amounts above 127 stay legal (vanilla
+        // /give splits across slots and drops the rest);
+        // the server delivery chunks every resulting stack
+        // at 127, the signed-byte NBT Count limit.
+        let amount: i32 = match c.args.get(2) {
+            Some(a) => match velors_command::args::bedrock_int(
+                a, i32::MIN, i32::MAX)
+            {
+                Some(v) if v >= 1 => v,
+                _ => return err("Amount must be a positive number"),
+            },
+            None => 1,
+        };
         let data: u32 = match c.args.get(3) {
             Some(a) => match velors_command::args::bedrock_u32(a) {
                 Some(v) => v,
@@ -4039,28 +4097,22 @@ impl Exec {
         for target in &targets {
             let mut stack = ItemStack::new(&item_name, amount, data);
             stack.nbt = components_nbt.clone();
-            // Simulate the add against the snapshot inventory so the
-            // leftover drop matches Python.
+            // Simulate the add against the snapshot inventory
+            // so the snapshot stays current for later
+            // commands. No DropItem effect for the leftover:
+            // the server's Effect::Give arm re-adds against
+            // the live inventory and drops what does not fit
+            // (chunked at 127), so emitting the simulated
+            // leftover here as well dropped it twice whenever
+            // the inventory could not fit the whole give.
             let mut inv = Inventory::new(target.gamemode);
             inv.inventory = target.inventory.clone();
             inv.inventory.resize(36, None);
-            let leftover = inv.add_to_inventory(&stack);
+            let _leftover = inv.add_to_inventory(&stack);
             effects.push(Effect::Give {
                 target: target.id,
                 stack,
             });
-            if leftover > 0 {
-                let mut drop_stack = ItemStack::new(&item_name, leftover, data);
-                drop_stack.nbt = components_nbt.clone();
-                effects.push(Effect::DropItem {
-                    stack: drop_stack,
-                    position: (
-                        target.position.0,
-                        target.position.1 + 0.5,
-                        target.position.2,
-                    ),
-                });
-            }
             self.update_player(target.id, |p| p.inventory = inv.inventory.clone());
             messages.push((
                 true,
@@ -4909,10 +4961,13 @@ impl Exec {
                         ));
                     }
                 };
+                // Audit P0-8: one slot, so no splitting --
+                // reject above 127 (signed-byte NBT Count);
+                // 0 still clears the slot.
                 let amount: i32 = match c.args.get(5) {
                     Some(a) => match velors_command::args::bedrock_int(a, i32::MIN, i32::MAX) {
-                        Some(v) if v >= 0 => v,
-                        _ => return err("Amount must be a non-negative number"),
+                        Some(v) if (0..=127).contains(&v) => v,
+                        _ => return err("Amount must be between 0 and 127"),
                     },
                     None => 1,
                 };
@@ -6888,11 +6943,14 @@ impl Exec {
                 };
                 // A bogus count used to default to 1 and a
                 // non-positive one clamped to 1, while the
-                // reply claimed the typed count.
+                // reply claimed the typed count. Audit P0-8:
+                // one slot, so reject above 127 (signed-byte
+                // NBT Count) instead of storing a stack the
+                // wire/persistence path clamps.
                 let count: i32 = match tail.get(1) {
                     Some(a) => match velors_command::args::bedrock_int(a, i32::MIN, i32::MAX) {
-                        Some(v) if v >= 1 => v,
-                        _ => return err("Count must be a positive number"),
+                        Some(v) if (1..=127).contains(&v) => v,
+                        _ => return err("Count must be between 1 and 127"),
                     },
                     None => 1,
                 };
@@ -6989,6 +7047,16 @@ impl Exec {
                                 count = Some(v);
                                 break;
                             }
+                        }
+                    }
+                    // Audit P0-8: one slot, so a modified
+                    // count outside 0..=127 (signed-byte NBT
+                    // Count; 0 clears) is rejected whole --
+                    // no target's effect is emitted.
+                    if let Some(v) = count {
+                        if !(0..=127).contains(&v) {
+                            return err(
+                                "Count must be between 0 and 127");
                         }
                     }
                     if count.is_some() {
@@ -7336,7 +7404,12 @@ impl Exec {
         if targets.is_empty() {
             return err("No player was found");
         }
-        let text = velors_command::component::bedrock_plain_text(&c.args[1..].join(" "));
+        let Some(text) = velors_command::component::
+            bedrock_plain_text_checked(
+                &c.args[1..].join(" "), true)
+        else {
+            return err("Invalid JSON text");
+        };
         ok_fx(
             format!("Sent message to {} player(s)", targets.len()),
             vec![Effect::Message {
@@ -7346,7 +7419,7 @@ impl Exec {
         )
     }
 
-    fn cmd_title(&mut self, _ctx: &mut dyn CommandContext, c: &Call) -> CommandResult {
+    fn cmd_title_raw(&mut self, _ctx: &mut dyn CommandContext, c: &Call, raw_json: bool) -> CommandResult {
         // Shape owned by the vanilla gate in dispatch (title and
         // titleraw alike).
         let targets = self.targets(c.sender, Some(&c.args[0]));
@@ -7367,7 +7440,17 @@ impl Exec {
                 (String::new(), parsed)
             }
             "title" | "subtitle" | "actionbar" => {
-                (velors_command::component::bedrock_plain_text(&c.args[2..].join(" ")), None)
+                // /titleraw requires valid JSON (P1-61);
+                // /title plain text passes, but JSON-looking
+                // text that does not decode errors instead of
+                // showing the raw braces.
+                match velors_command::component::
+                    bedrock_plain_text_checked(
+                        &c.args[2..].join(" "), raw_json)
+                {
+                    Some(text) => (text, None),
+                    None => return err("Invalid JSON text"),
+                }
             }
             _ => unreachable!("vanilla gate owns title actions"),
         };
@@ -14279,6 +14362,63 @@ mod tests {
         assert_eq!(r.effects.len(), 1);
     }
 
+    // Audit P0-8: item counts above the signed-byte NBT
+    // Count limit (127) must not be stored in a single
+    // slot, /give must reject non-positive amounts, and a
+    // give that does not fit must not emit a second
+    // leftover drop (the server Give arm drops it once).
+    #[test]
+    fn item_counts_above_127_and_give_amounts() {
+        let mut mock = Mock::new();
+        for line in [
+            "/give Alice stone 0",
+            "/give Alice stone -5",
+            "/give Alice stone bogus",
+            "/replaceitem entity Alice slot.hotbar 0 stone 128",
+            "/replaceitem entity Alice slot.hotbar 0 stone 1000",
+            "/item replace entity Alice hotbar.0 with stone 128",
+            "/item modify entity Alice hotbar.0 count 200",
+            "/item modify entity Alice hotbar.0 count -1",
+            "/item modify entity Alice hotbar.0 {type:\"set_count\",count:200}",
+        ] {
+            let r = mock.run(line);
+            assert!(!r.success, "{} -> {:?}", line, r.messages);
+            assert!(r.effects.is_empty(),
+                "{} -> {:?}", line, r.effects);
+        }
+        // Boundary 127 is a legal single-slot count.
+        let r = mock.run(
+            "/replaceitem entity Alice slot.hotbar 0 stone 127");
+        assert!(r.success, "{:?}", r.messages);
+        assert!(r.effects.iter().any(|e| matches!(
+            e,
+            Effect::SetItemSlot { stack: Some(s), .. }
+                if s.count == 127
+        )));
+        let r = mock.run(
+            "/item replace entity Alice hotbar.0 with stone 127");
+        assert!(r.success, "{:?}", r.messages);
+        // A large /give stays legal: one Give effect, the
+        // server splits it across slots / chunked drops.
+        let r = mock.run("/give Alice stone 200");
+        assert!(r.success, "{:?}", r.messages);
+        assert_eq!(r.effects.len(), 1, "{:?}", r.effects);
+        assert!(matches!(
+            &r.effects[0],
+            Effect::Give { stack, .. } if stack.count == 200
+        ));
+        // Full inventory: still exactly one Give effect and
+        // no DropItem -- the leftover is dropped once, by
+        // the server arm, not also by the command.
+        for slot in mock.snap.players[0].inventory.iter_mut() {
+            *slot = Some(ItemStack::new("minecraft:dirt", 64, 0));
+        }
+        let r = mock.run("/give Alice diamond 10");
+        assert!(r.success, "{:?}", r.messages);
+        assert_eq!(r.effects.len(), 1, "{:?}", r.effects);
+        assert!(matches!(&r.effects[0], Effect::Give { .. }));
+    }
+
     #[test]
     fn core_commands_execute() {
         let mut mock = Mock::new();
@@ -14512,6 +14652,84 @@ mod tests {
         assert!(r.messages.iter().any(|(_, m)| m.starts_with("/help:")));
         // Page range follows the filtered list, not all defs.
         assert!(!mock.run(&format!("/help {}", pages + 1)).success);
+    }
+
+    #[test]
+    fn advertised_params_use_valid_message_type() {
+        // P1-59: type 68 is not a 766 command-argument type;
+        // message tails are ARG_MESSAGE = 67.
+        for def in COMMAND_DEFS {
+            for overload in def.4 {
+                for (_, kind, _) in *overload {
+                    assert_ne!(
+                        *kind,
+                        ParamKind::Type(68),
+                        "{} advertises invalid type 68",
+                        def.0
+                    );
+                }
+            }
+        }
+        let say = command_def("say").unwrap();
+        assert_eq!(say.4[0][0].1, ParamKind::Type(67));
+    }
+
+    #[test]
+    fn entity_selectors_are_dimension_limited() {
+        // P1-54: @e/@p in the overworld must not match
+        // nether entities/players; @a and bare names stay
+        // dimension-blind (vanilla).
+        let mut mock = Mock::new();
+        let mut nether_mob =
+            EntityRef::new_mob(6, "minecraft:zombie", (1.5, 64.0, 0.5));
+        nether_mob.dimension = 1;
+        mock.snap.entities.push(nether_mob);
+        let mut nether_player =
+            EntityRef::new_player(7, "Carol", (1.5, 64.0, 0.5));
+        nether_player.dimension = 1;
+        mock.snap.players.push(nether_player);
+        let sender = mock.snap.players[0].clone();
+        let entity_ids = |token: &str| {
+            resolve_entities(&mock.snap, &sender, token)
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(entity_ids("@e[type=zombie]"), vec![3]);
+        assert_eq!(entity_ids("@e"), vec![1, 2, 3]);
+        let player_ids = |token: &str| {
+            resolve_targets(&mock.snap, &sender, Some(token))
+                .iter()
+                .map(|e| e.id)
+                .collect::<Vec<_>>()
+        };
+        assert_eq!(player_ids("@p[c=9]"), vec![1, 2]);
+        assert_eq!(player_ids("@a"), vec![1, 2, 7]);
+        assert_eq!(player_ids("Carol"), vec![7]);
+        // From the nether, the same @e sees only nether.
+        let mut nether_sender = sender.clone();
+        nether_sender.dimension = 1;
+        let ids: Vec<u64> = resolve_entities(
+            &mock.snap, &nether_sender, "@e[type=zombie]")
+            .iter()
+            .map(|e| e.id)
+            .collect();
+        assert_eq!(ids, vec![6]);
+    }
+
+    #[test]
+    fn tellraw_and_titleraw_reject_invalid_json() {
+        // P1-61: invalid JSON used to be sent verbatim.
+        let mut mock = Mock::new();
+        assert!(!mock.run("/tellraw Alice {not json").success);
+        assert!(!mock.run("/tellraw Alice plain").success);
+        assert!(mock
+            .run("/tellraw Alice {\"rawtext\":[{\"text\":\"hi\"}]}")
+            .success);
+        assert!(!mock
+            .run("/titleraw Alice title {not json")
+            .success);
+        assert!(mock.run("/title Alice title plain text").success);
     }
 
 #[test]
