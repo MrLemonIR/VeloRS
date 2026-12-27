@@ -33,8 +33,18 @@ impl Rank {
 
     pub fn from_json(name: &str, data: &Json) -> Option<Self> {
         let obj = data.as_object()?;
-        let nametag = obj.get("nametag")?.as_object()?;
-        let chat = obj.get("chat")?.as_object()?;
+        // Missing/malformed sections default to empty
+        // strings; the rank itself is kept, not silently
+        // dropped (and then lost on the next save).
+        let empty = serde_json::Map::new();
+        let nametag = obj
+            .get("nametag")
+            .and_then(|v| v.as_object())
+            .unwrap_or(&empty);
+        let chat = obj
+            .get("chat")
+            .and_then(|v| v.as_object())
+            .unwrap_or(&empty);
         let text = |o: &serde_json::Map<String, Json>, k: &str| {
             o.get(k).and_then(|v| v.as_str()).unwrap_or("").to_string()
         };

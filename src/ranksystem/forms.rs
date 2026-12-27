@@ -3,7 +3,7 @@ use serde_json::json;
 
 use crate::ranksystem::rank::Rank;
 use crate::ranksystem::store::RankStore;
-use crate::ranksystem::utils::time_text;
+use crate::ranksystem::utils::{time_text, unix_now};
 
 #[derive(Clone, Debug, PartialEq)]
 pub enum FormRequest {
@@ -15,6 +15,7 @@ pub enum FormRequest {
     UserInput,
     UserMenu { user: String },
     SelectRank { user: String },
+    SelectRankDuration { user: String, rank: String },
     RemoveRank { user: String },
     SetPermission { user: String },
     RemovePermission { user: String },
@@ -50,7 +51,10 @@ fn input(text: &str, placeholder: &str, default: &str) -> Json {
 
 fn expiry_suffix(expires: Option<i64>) -> String {
     match expires {
-        Some(seconds) => format!(" §7(expires in {})", time_text(seconds.max(0))),
+        Some(seconds) => format!(
+            " §7(expires in {})",
+            time_text((seconds - unix_now()).max(0))
+        ),
         None => String::new(),
     }
 }
@@ -164,6 +168,17 @@ impl FormRequest {
                     simple("Set rank", "Select a rank", &refs)
                 }
             }
+            Self::SelectRankDuration { user, rank } => json!({
+                "type": "custom_form",
+                "title": "Set rank",
+                "elements": [
+                    label(&format!(
+                        "Duration for §b{} §r-> §e{} (y M w d h m units, empty for permanent)",
+                        rank, user
+                    )),
+                    input("Duration", "1d12h", ""),
+                ],
+            }),
             Self::RemoveRank { user } => {
                 let data = store.user(user);
                 let buttons: Vec<String> = data

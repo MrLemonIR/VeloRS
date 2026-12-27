@@ -1,6 +1,8 @@
 # RankSystem
 
-Native rank and permission management for VeloRS, ported from the Apache-2.0
+Native rank and permission management for VeloRS, **off by default**
+(`rank-system-enabled=false`): existing servers keep vanilla chat and
+nametag behaviour until an operator enables it. Ported from the Apache-2.0
 licensed [IvanCraft623/RankSystem](https://github.com/IvanCraft623/RankSystem)
 PocketMine-MP plugin into the crate itself under `src/ranksystem/` — not a
 plugin, not a script: the same feature set wired into the server's command,
@@ -17,8 +19,9 @@ chat and nametag pipelines.
 - Effective permissions = inherited rank permissions + personal permissions
   + global permissions, with `*` and `prefix.*` wildcards matching the
   plugin-command grant semantics of `src/plugins.rs`.
-- Rank-based permission checks feed the plugin-command gate, so a non-op
-  with `ranksystem.command.*` or any granted node can run plugin commands.
+- Rank-based permission checks feed the `/plugins` and plugin-command
+  gates only; they do not grant operator status or built-in OP commands.
+  The default Owner rank holds only `ranksystem.command.*`.
 - Chat formatting (`rank-chat-format`) and nametag formatting
   (`rank-nametag-format`) applied server-side through the same placeholder
   tag engine as the original plugin.
@@ -52,8 +55,10 @@ src/ranksystem/
 
 ## Data files
 
-Created on first start under the data dir (`ranksystem/` next to
-`players/`); safe to edit while the server is stopped:
+Under the data dir (`ranksystem/` next to `players/`), written on the
+first rank/user change (loading alone creates no files); safe to edit
+while the server is stopped. A file that fails to parse is never
+overwritten: saves are refused and logged until it is fixed by hand:
 
 - `ranksystem/ranks.json` — rank definitions, `default`, `hierarchy`,
   `global_permissions`.
@@ -85,7 +90,21 @@ Created on first start under the data dir (`ranksystem/` next to
 
 Durations use `[ny][nM][nw][nd][nh][nm]` (e.g. `1y3M`, `1w2d12h`); unlike
 PHP `strtotime` the arithmetic uses fixed unit lengths (365d years, 30d
-months).
+months). `edit` with no value clears a prefix/color/format field.
+
+## Security notes
+
+- Identity is the username, like the rest of this offline-mode server:
+  anyone who joins with a ranked name holds that rank's nodes. Do not
+  put powerful ranks on names you cannot keep others from using.
+- `ranksystem.command.setrank`, `.edit` and `.setpermission` are
+  effectively rank-admin: their holders can grant themselves Owner or
+  `*`. Grant them like operator status.
+- The manager form re-checks `ranksystem.command.manage` plus the
+  per-action node on every answer, so revoking a node (or disabling
+  the module) closes an already-open form's actions.
+- `register_custom_tag` is an in-tree Rust API only; no plugin surface
+  calls it yet.
 
 ## Server wiring
 
@@ -123,4 +142,4 @@ form bodies and persistence.
 
 Ported from [IvanCraft623/RankSystem](https://github.com/IvanCraft623/RankSystem)
 (Apache License 2.0) by IvanCraft623; format defaults and command semantics
-follow the original 1.2.3 plugin. See NOTICE.md.
+follow the original 1.2.3 plugin. See NOTICE.md and LICENSE-Apache-2.0.

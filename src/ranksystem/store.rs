@@ -22,6 +22,19 @@ pub enum RankError {
     AlreadyHasRank,
     MissingPermission,
     AlreadyHasPermission,
+    SaveFailed,
+}
+
+/// Input caps: names/nodes are single-line identifiers;
+/// prefix/color/format values may carry colour codes but
+/// never a newline (a newline in a prefix would forge
+/// extra chat/nametag lines).
+fn clean_name(s: &str, max: usize) -> bool {
+    !s.is_empty() && s.len() <= max && !s.chars().any(|c| c.is_control())
+}
+
+fn clean_value(s: &str) -> bool {
+    s.len() <= 256 && !s.contains('\n') && !s.contains('\r')
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -44,6 +57,11 @@ pub struct RankStore {
     pub default_rank: String,
     pub global_permissions: Vec<String>,
     pub custom_tags: Vec<CustomTag>,
+    /// Set when ranks.json existed but could not be
+    /// parsed; saves are then refused so the broken file
+    /// is never silently overwritten with defaults.
+    pub ranks_load_failed: bool,
+    pub users_load_failed: bool,
 }
 
 const RANKS_DIR: &str = "ranksystem";
@@ -60,34 +78,57 @@ impl RankStore {
             default_rank: String::new(),
             global_permissions: Vec::new(),
             custom_tags: Vec::new(),
+            ranks_load_failed: false,
+            users_load_failed: false,
         }
     }
 
     pub fn load(data_dir: &Path) -> Self {
         let dir = data_dir.join(RANKS_DIR);
         let mut store = Self::empty();
-        if let Ok(text) = std::fs::read_to_string(dir.join(RANKS_FILE)) {
-            if let Ok(doc) = serde_json::from_str::<Json>(&text) {
-                store.apply_ranks_doc(&doc);
-            }
-        }
-        if let Ok(text) = std::fs::read_to_string(dir.join(USERS_FILE)) {
-            if let Ok(Json::Object(map)) = serde_json::from_str::<Json>(&text) {
-                for (name, data) in map {
-                    store
-                        .users
-                        .insert(name.to_lowercase(), UserData::from_json(&data));
+        match std::fs::read_to_string(dir.join(RANKS_FILE)) {
+            Ok(text) => match serde_json::from_str::<Json>(&text) {
+                Ok(doc) => {
+                    if !store.apply_ranks_doc(&doc) {
+                        store.ranks_load_failed = true;
+                    }
                 }
+                Err(_) => store.ranks_load_failed = true,
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                store.ranks_load_failed = true;
             }
+            Err(_) => {}
+        }
+        match std::fs::read_to_string(dir.join(USERS_FILE)) {
+            Ok(text) => match serde_json::from_str::<Json>(&text) {
+                Ok(Json::Object(map)) => {
+                    for (name, data) in map {
+                        match UserData::from_json(&data) {
+                            Some(user) => {
+                                store.users.insert(name.to_lowercase(), user);
+                            }
+                            None => store.users_load_failed = true,
+                        }
+                    }
+                }
+                _ => store.users_load_failed = true,
+            },
+            Err(e) if e.kind() != std::io::ErrorKind::NotFound => {
+                store.users_load_failed = true;
+            }
+            Err(_) => {}
         }
         store.normalize();
         store
     }
 
-    fn apply_ranks_doc(&mut self, doc: &Json) {
+    /// False when the document (or a rank entry in it) is
+    /// malformed, so the loader refuses later saves.
+    fn apply_ranks_doc(&mut self, doc: &Json) -> bool {
         let obj = match doc.as_object() {
             Some(o) => o,
-            None => return,
+            None => return false,
         };
         self.default_rank = obj
             .get("default")
@@ -114,18 +155,32 @@ impl RankStore {
                     .collect()
             })
             .unwrap_or_default();
-        if let Some(Json::Object(ranks)) = obj.get("ranks") {
-            for (name, data) in ranks {
-                if let Some(rank) = Rank::from_json(name, data) {
-                    self.ranks.insert(Rank::key(name), rank);
+        let mut ok = true;
+        match obj.get("ranks") {
+            Some(Json::Object(ranks)) => {
+                for (name, data) in ranks {
+                    match Rank::from_json(name, data) {
+                        Some(rank) => {
+                            self.ranks.insert(Rank::key(name), rank);
+                        }
+                        None => ok = false,
+                    }
                 }
             }
+            Some(_) => ok = false,
+            None => {}
         }
+        ok
     }
 
-    pub fn save_ranks(&self, data_dir: &Path) {
+    pub fn save_ranks(&self, data_dir: &Path) -> bool {
+        if self.ranks_load_failed {
+            return false;
+        }
         let dir = data_dir.join(RANKS_DIR);
-        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
         let mut ranks = serde_json::Map::new();
         for rank in self.ranks.values() {
             ranks.insert(rank.name.clone(), rank.to_json());
@@ -136,27 +191,34 @@ impl RankStore {
             "global_permissions": self.global_permissions,
             "ranks": ranks,
         });
-        let _ = no_follow::write_in(
+        no_follow::write_in(
             &dir.join(RANKS_FILE),
             doc.to_string().as_bytes(),
             false,
             &dir,
-        );
+        )
+        .is_ok()
     }
 
-    pub fn save_users(&self, data_dir: &Path) {
+    pub fn save_users(&self, data_dir: &Path) -> bool {
+        if self.users_load_failed {
+            return false;
+        }
         let dir = data_dir.join(RANKS_DIR);
-        let _ = std::fs::create_dir_all(&dir);
+        if std::fs::create_dir_all(&dir).is_err() {
+            return false;
+        }
         let mut users = serde_json::Map::new();
         for (name, data) in &self.users {
             users.insert(name.clone(), data.to_json());
         }
-        let _ = no_follow::write_in(
+        no_follow::write_in(
             &dir.join(USERS_FILE),
             Json::Object(users).to_string().as_bytes(),
             false,
             &dir,
-        );
+        )
+        .is_ok()
     }
 
     pub fn normalize(&mut self) {
@@ -164,6 +226,14 @@ impl RankStore {
             self.insert_default_ranks();
         }
         self.hierarchy.retain(|h| self.ranks.contains_key(h));
+        // Deleted ranks stay deleted: drop inheritance
+        // references to them so recreating the name later
+        // does not resurrect the old inheritance.
+        let known: Vec<String> = self.ranks.keys().cloned().collect();
+        for rank in self.ranks.values_mut() {
+            rank.inheritance
+                .retain(|p| known.contains(&Rank::key(p)));
+        }
         if self.default_rank.is_empty() || !self.ranks.contains_key(&self.default_rank)
         {
             self.default_rank = "guest".to_string();
@@ -301,7 +371,7 @@ impl RankStore {
             return Err(RankError::IsDefault);
         }
         let user = user.trim();
-        if user.is_empty() {
+        if !clean_name(user, 64) {
             return Err(RankError::InvalidInput);
         }
         let entry = self.ensure_user(user);
@@ -349,11 +419,11 @@ impl RankStore {
         expires: Option<i64>,
     ) -> Result<(), RankError> {
         let node = node.trim();
-        if node.is_empty() {
+        if !clean_name(node, 64) {
             return Err(RankError::InvalidInput);
         }
         let user = user.trim();
-        if user.is_empty() {
+        if !clean_name(user, 64) {
             return Err(RankError::InvalidInput);
         }
         let entry = self.ensure_user(user);
@@ -396,7 +466,9 @@ impl RankStore {
                     .collect()
             })
             .unwrap_or_default();
-        if queue.is_empty() {
+        // The default rank is granted to everyone
+        // automatically, ranked users included.
+        if !queue.contains(&self.default_rank) {
             queue.push(self.default_rank.clone());
         }
         let mut seen: Vec<String> = Vec::new();
@@ -540,11 +612,28 @@ impl RankStore {
         inheritance: &[String],
     ) -> Result<(), RankError> {
         let key = Rank::key(name);
-        if key.is_empty() {
+        if !clean_name(name.trim(), 64)
+            || ![
+                nametag_prefix,
+                nametag_name_color,
+                chat_prefix,
+                chat_name_color,
+                chat_format,
+            ]
+            .iter()
+            .all(|v| clean_value(v))
+            || !permissions.iter().all(|p| clean_name(p.trim(), 64))
+        {
             return Err(RankError::InvalidInput);
         }
         if self.ranks.contains_key(&key) {
             return Err(RankError::AlreadyExists);
+        }
+        for parent in inheritance {
+            let parent = Rank::key(parent);
+            if parent != key && !self.ranks.contains_key(&parent) {
+                return Err(RankError::NotFound);
+            }
         }
         let mut rank = Rank::new(name.trim());
         rank.nametag_prefix = nametag_prefix.to_string();
@@ -588,6 +677,51 @@ impl RankStore {
         value: &str,
     ) -> Result<(), RankError> {
         let key = Rank::key(name);
+        if !self.ranks.contains_key(&key) {
+            return Err(RankError::NotFound);
+        }
+        match field {
+            "nametag-prefix" | "nametag-color" | "chat-prefix"
+            | "chat-color" | "chat-format" => {
+                if !clean_value(value) {
+                    return Err(RankError::InvalidInput);
+                }
+            }
+            "add-permission" | "remove-permission" => {
+                if !clean_name(value.trim(), 64) {
+                    return Err(RankError::InvalidInput);
+                }
+            }
+            "add-inheritance" => {
+                let parent = Rank::key(value);
+                if parent.is_empty() || parent == key {
+                    return Err(RankError::InvalidInput);
+                }
+                if !self.ranks.contains_key(&parent) {
+                    return Err(RankError::NotFound);
+                }
+                // Refuse cycles: the parent must not already
+                // inherit (transitively) from this rank.
+                let mut stack = vec![parent.clone()];
+                let mut seen: Vec<String> = Vec::new();
+                while let Some(cur) = stack.pop() {
+                    if cur == key {
+                        return Err(RankError::InvalidInput);
+                    }
+                    if seen.contains(&cur) {
+                        continue;
+                    }
+                    seen.push(cur.clone());
+                    if let Some(r) = self.ranks.get(&cur) {
+                        for p in &r.inheritance {
+                            stack.push(Rank::key(p));
+                        }
+                    }
+                }
+            }
+            "remove-inheritance" => {}
+            _ => return Err(RankError::UnknownField),
+        }
         let rank = match self.ranks.get_mut(&key) {
             Some(r) => r,
             None => return Err(RankError::NotFound),
@@ -650,22 +784,35 @@ impl RankStore {
                 .filter(|r| r.expires.map(|e| e <= now).unwrap_or(false))
                 .map(|r| r.name.clone())
                 .collect();
+            let mut reported: Vec<&String> = Vec::new();
             for name in &expired_ranks {
+                if reported.contains(&name) {
+                    continue;
+                }
+                reported.push(name);
                 events.push(ExpiryEvent {
                     user: user.clone(),
                     kind: ExpiryKind::Rank,
                     name: name.clone(),
                 });
             }
+            // Remove by expiry predicate, not by name: a
+            // permanent entry sharing the expired entry's
+            // name must survive.
             data.ranks
-                .retain(|r| !expired_ranks.contains(&r.name));
+                .retain(|r| !r.expires.map(|e| e <= now).unwrap_or(false));
             let expired_perms: Vec<String> = data
                 .permissions
                 .iter()
                 .filter(|p| p.expires.map(|e| e <= now).unwrap_or(false))
                 .map(|p| p.node.clone())
                 .collect();
+            let mut reported: Vec<&String> = Vec::new();
             for node in &expired_perms {
+                if reported.contains(&node) {
+                    continue;
+                }
+                reported.push(node);
                 events.push(ExpiryEvent {
                     user: user.clone(),
                     kind: ExpiryKind::Permission,
@@ -673,7 +820,7 @@ impl RankStore {
                 });
             }
             data.permissions
-                .retain(|p| !expired_perms.contains(&p.node));
+                .retain(|p| !p.expires.map(|e| e <= now).unwrap_or(false));
         }
         events
     }

@@ -20,10 +20,27 @@ pub struct UserData {
 }
 
 impl UserData {
-    pub fn from_json(data: &Json) -> Self {
-        let obj = match data.as_object() {
-            Some(o) => o,
-            None => return Self::default(),
+    /// `None` when the entry is not an object or its
+    /// `ranks`/`permissions` sections are not objects, so
+    /// the loader can refuse to overwrite the file instead
+    /// of silently dropping the entry on the next save.
+    pub fn from_json(data: &Json) -> Option<Self> {
+        let obj = data.as_object()?;
+        for section in ["ranks", "permissions"] {
+            if let Some(v) = obj.get(section) {
+                if !v.is_object() {
+                    return None;
+                }
+            }
+        }
+        // A malformed expiry (string, float, ...) must
+        // expire immediately, never become permanent.
+        let expiry = |v: &Json| -> Option<i64> {
+            if v.is_null() {
+                None
+            } else {
+                Some(v.as_i64().unwrap_or(0))
+            }
         };
         let ranks = obj
             .get("ranks")
@@ -32,7 +49,7 @@ impl UserData {
                 map.iter()
                     .map(|(name, exp)| RankEntry {
                         name: name.to_lowercase(),
-                        expires: exp.as_i64(),
+                        expires: expiry(exp),
                     })
                     .collect()
             })
@@ -44,12 +61,12 @@ impl UserData {
                 map.iter()
                     .map(|(node, exp)| PermEntry {
                         node: node.clone(),
-                        expires: exp.as_i64(),
+                        expires: expiry(exp),
                     })
                     .collect()
             })
             .unwrap_or_default();
-        Self { ranks, permissions }
+        Some(Self { ranks, permissions })
     }
 
     pub fn to_json(&self) -> Json {

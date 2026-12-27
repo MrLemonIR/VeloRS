@@ -339,7 +339,7 @@ fn user_data_json_roundtrip() {
     store.set_permission("Steve", "example.node", None).unwrap();
     let data = store.user("Steve").unwrap();
     let json = data.to_json();
-    let parsed = crate::ranksystem::users::UserData::from_json(&json);
+    let parsed = crate::ranksystem::users::UserData::from_json(&json).unwrap();
     assert_eq!(parsed, *data);
 }
 
@@ -357,8 +357,8 @@ fn store_load_save_roundtrip() {
             .as_nanos()
     ));
     std::fs::create_dir_all(&dir).unwrap();
-    store.save_ranks(&dir);
-    store.save_users(&dir);
+    assert!(store.save_ranks(&dir));
+    assert!(store.save_users(&dir));
     let loaded = RankStore::load(&dir);
     assert!(loaded.rank_exists("Owner"));
     assert!(loaded.has_rank("Steve", "Owner"));
@@ -395,12 +395,25 @@ fn load_with_broken_files_uses_defaults() {
             .unwrap()
             .as_nanos()
     ));
-    std::fs::create_dir_all(&dir).unwrap();
-    std::fs::write(dir.join("ranks.json"), "{not json").unwrap();
-    std::fs::write(dir.join("users.json"), "[1,2").unwrap();
+    let sub = dir.join("ranksystem");
+    std::fs::create_dir_all(&sub).unwrap();
+    std::fs::write(sub.join("ranks.json"), "{not json").unwrap();
+    std::fs::write(sub.join("users.json"), "[1,2").unwrap();
     let store = RankStore::load(&dir);
     assert_eq!(store.ranks.len(), 3);
     assert!(store.users.is_empty());
+    // A broken file is never overwritten with defaults.
+    assert!(store.ranks_load_failed && store.users_load_failed);
+    assert!(!store.save_ranks(&dir));
+    assert!(!store.save_users(&dir));
+    assert_eq!(
+        std::fs::read_to_string(sub.join("ranks.json")).unwrap(),
+        "{not json"
+    );
+    assert_eq!(
+        std::fs::read_to_string(sub.join("users.json")).unwrap(),
+        "[1,2"
+    );
     let _ = std::fs::remove_dir_all(&dir);
 }
 
@@ -428,4 +441,152 @@ fn form_bodies_are_well_formed() {
     assert_eq!(confirm["type"], "modal");
     let info = FormRequest::UserInfo { user: "Steve".into() }.body(&store);
     assert!(info["content"].as_str().unwrap().contains("Admin"));
+}
+
+#[test]
+fn module_is_off_by_default() {
+    // Existing servers must keep vanilla chat/nametag
+    // behaviour until an operator enables the module.
+    assert!(!crate::config::Config::default().rank_system_enabled);
+}
+
+#[test]
+fn default_rank_permissions_reach_ranked_users() {
+    let mut store = fresh_store();
+    store
+        .edit_rank("Guest", "add-permission", "guest.node")
+        .unwrap();
+    assert!(store.has_permission("Nobody", "guest.node", false));
+    store.set_rank("Steve", "Admin", None).unwrap();
+    assert!(store.has_permission("Steve", "guest.node", false));
+}
+
+#[test]
+fn malformed_expiry_expires_never_permanent() {
+    let data = serde_json::json!({
+        "ranks": {"admin": "forever", "owner": 1.5},
+        "permissions": {"a.b": "never", "c.d": null}
+    });
+    let user = crate::ranksystem::users::UserData::from_json(&data).unwrap();
+    assert_eq!(user.ranks[0].expires, Some(0));
+    assert_eq!(user.ranks[1].expires, Some(0));
+    assert_eq!(user.permissions[0].expires, Some(0));
+    assert_eq!(user.permissions[1].expires, None);
+    assert!(crate::ranksystem::users::UserData::from_json(
+        &serde_json::json!(42)
+    )
+    .is_none());
+}
+
+#[test]
+fn rank_missing_sections_is_kept() {
+    let rank = Rank::from_json(
+        "Partial",
+        &serde_json::json!({"permissions": ["a.b"]}),
+    )
+    .unwrap();
+    assert_eq!(rank.name, "Partial");
+    assert_eq!(rank.permissions, vec!["a.b".to_string()]);
+    assert!(rank.nametag_prefix.is_empty());
+}
+
+#[test]
+fn deleted_rank_inheritance_does_not_resurrect() {
+    let mut store = fresh_store();
+    store
+        .create_rank("VIP", "", "", "", "", "", &["vip.node".into()], &[])
+        .unwrap();
+    store
+        .edit_rank("Admin", "add-inheritance", "VIP")
+        .unwrap();
+    store.delete_rank("VIP").unwrap();
+    assert!(store.get_rank("Admin").unwrap().inheritance
+        .iter()
+        .all(|p| p != "vip"));
+    store
+        .create_rank("VIP", "", "", "", "", "", &["vip.node".into()], &[])
+        .unwrap();
+    store.set_rank("Steve", "Admin", None).unwrap();
+    assert!(!store.has_permission("Steve", "vip.node", false));
+}
+
+#[test]
+fn add_inheritance_requires_existing_acyclic_parent() {
+    let mut store = fresh_store();
+    assert_eq!(
+        store.edit_rank("Admin", "add-inheritance", "Missing"),
+        Err(RankError::NotFound)
+    );
+    // Owner already inherits Admin; Admin -> Owner is a cycle.
+    assert_eq!(
+        store.edit_rank("Admin", "add-inheritance", "Owner"),
+        Err(RankError::InvalidInput)
+    );
+    assert_eq!(
+        store.create_rank("New", "", "", "", "", "", &[], &["Missing".into()]),
+        Err(RankError::NotFound)
+    );
+}
+
+#[test]
+fn tick_expiry_keeps_permanent_twin() {
+    let mut store = fresh_store();
+    store.set_rank("Steve", "Admin", Some(100)).unwrap();
+    store
+        .users
+        .get_mut("steve")
+        .unwrap()
+        .ranks
+        .push(crate::ranksystem::users::RankEntry {
+            name: "admin".into(),
+            expires: None,
+        });
+    let events = store.tick_expiry(150);
+    assert_eq!(events.len(), 1);
+    assert!(store.has_rank("Steve", "Admin"));
+    assert_eq!(store.rank_expiry("Steve", "Admin"), None);
+}
+
+#[test]
+fn input_caps_reject_control_and_newlines() {
+    let mut store = fresh_store();
+    assert_eq!(
+        store.set_permission("Steve", "bad\nnode", None),
+        Err(RankError::InvalidInput)
+    );
+    assert_eq!(
+        store.set_rank("bad\nname", "Admin", None),
+        Err(RankError::InvalidInput)
+    );
+    assert_eq!(
+        store.edit_rank("Admin", "chat-prefix", "x\n[Server] forged"),
+        Err(RankError::InvalidInput)
+    );
+    assert_eq!(
+        store.create_rank("bad\nrank", "", "", "", "", "", &[], &[]),
+        Err(RankError::InvalidInput)
+    );
+    let long = "x".repeat(300);
+    assert_eq!(
+        store.edit_rank("Admin", "chat-prefix", &long),
+        Err(RankError::InvalidInput)
+    );
+}
+
+#[test]
+fn form_expiry_shows_remaining_time() {
+    let mut store = fresh_store();
+    let soon = crate::ranksystem::utils::unix_now() + 3600;
+    store.set_rank("Steve", "Admin", Some(soon)).unwrap();
+    let info = FormRequest::UserInfo { user: "Steve".into() }.body(&store);
+    let content = info["content"].as_str().unwrap();
+    assert!(content.contains("expires in 1 hours"), "{content}");
+    assert!(!content.contains("years"), "{content}");
+    let duration = FormRequest::SelectRankDuration {
+        user: "Steve".into(),
+        rank: "Owner".into(),
+    }
+    .body(&store);
+    assert_eq!(duration["type"], "custom_form");
+    assert_eq!(duration["elements"].as_array().unwrap().len(), 2);
 }
