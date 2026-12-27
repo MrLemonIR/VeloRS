@@ -388,6 +388,61 @@ fn showcase_plugin_packets_reach_simulated_client() {
     for f in ["main.py", "velors.py", "velors-plugin.toml"] {
         std::fs::copy(src.join(f), dst.join(f)).unwrap();
     }
+    // Exercise the real before hook and the next player snapshot.
+    // The test world has the same dimension number as the lobby.
+    let probe = config.data_dir.join("plugins/cancel_hop");
+    std::fs::create_dir_all(&probe).unwrap();
+    std::fs::copy(root.join("sdk/python/velors.py"),
+                  probe.join("velors.py")).unwrap();
+    std::fs::write(probe.join("velors-plugin.toml"), r#"
+id = "cancel_hop"
+name = "Cancel Hop"
+version = "1.0.0"
+api = "0.1"
+[runtime]
+kind = "subprocess"
+entry = "main.py"
+[capabilities]
+player_read = true
+player_write = true
+world_write = true
+scheduler = true
+chat_send = true
+"#).unwrap();
+    std::fs::write(probe.join("main.py"), r#"
+from velors import Plugin, on
+
+class CancelHop(Plugin):
+    def on_enable(self):
+        self.host_call("worlds.create", name="arena", generator="void")
+        self.before = None
+        self.after = False
+
+    @on("player.join", phase="after")
+    def joined(self, e):
+        self.source = e.player.data["world"]
+        self.host_call("worlds.teleport", player=e.player.name, world="arena")
+        self.scheduler.run_later(self.check, delay_ticks=5)
+
+    @on("player.dimension_change", phase="before")
+    def stop(self, e):
+        self.before = (e.from_world, e.to_world, e.player.data["world"])
+        e.cancel()
+
+    @on("player.dimension_change", phase="after")
+    def changed(self, e):
+        self.after = True
+
+    def check(self):
+        player = self.players()[0]
+        if (self.before == (self.source, "arena", self.source)
+                and not self.after and player.data["world"] == self.source):
+            player.send_message("cancelled-hop-ok")
+        else:
+            player.send_message("cancelled-hop-failed")
+
+CancelHop().run()
+"#).unwrap();
     config.seed_specified = true;
     // Flat world: no terrain bundle needed to start.
     config.world_type = "flat".to_string();
@@ -505,6 +560,12 @@ fn showcase_plugin_packets_reach_simulated_client() {
     c.wait_until_timeout(
         "toast", Duration::from_secs(30),
         |c| contains(c, 0xBA, b"Try /showcase"));
+
+    c.wait_until_timeout(
+        "cancelled world transfer result", Duration::from_secs(30),
+        |c| contains(c, 0x09, b"cancelled-hop-"));
+    assert!(contains(&c, 0x09, b"cancelled-hop-ok"),
+            "cancelling a world change must preserve the source world");
 
     // /showcase -> modal form request + bossbar.
     send_command(&mut c, "/showcase");
