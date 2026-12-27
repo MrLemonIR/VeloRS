@@ -10388,6 +10388,20 @@ struct Game {
     /// Delayed block-state resets (button un-press): (due tick, pos,
     /// dimension, state key). 0.6.1 item-interaction wiring.
     pending_block_resets: Vec<(u64, BlockPos, i32, String)>,
+    /// Central command-block scheduler state, keyed by
+    /// (dimension, pos): Always Active driving, repeating
+    /// intervals and first-tick activation live here, not
+    /// in the redstone engine (which only reports power
+    /// edges / powered ticks via COMMAND_BLOCK_TRIGGER).
+    command_block_sched: HashMap<(i32, BlockPos),
+        CommandBlockSched>,
+    /// Delayed command-block runs (Tick Delay on an
+    /// impulse/chain trigger): (due tick, dimension, pos,
+    /// predecessor success captured for a chain link;
+    /// `None` = evaluate Conditional against the block
+    /// behind at the due tick).
+    command_block_pending: Vec<(u64, i32, BlockPos,
+        Option<bool>)>,
     /// Coalesced block updates awaiting the per-tick flush:
     /// (dim, pos) -> latest runtime id. Interior mutability
     /// because broadcast_block_update is &self (called from
@@ -12479,6 +12493,8 @@ impl Game {
             forceload_chunks: HashSet::new(),
             scheduled: Vec::new(),
             pending_block_resets: Vec::new(),
+            command_block_sched: HashMap::new(),
+            command_block_pending: Vec::new(),
             pending_block_updates:
                 std::cell::RefCell::new(HashMap::new()),
             block_updates_flushed: std::cell::Cell::new(0),
@@ -20126,6 +20142,17 @@ impl Game {
                 last_interacted_slot: e.last_interacted_slot,
                 crafting_ticks: e.crafting_ticks,
                 crafter_triggered: e.crafter_triggered,
+                command_text: e.command_text.clone(),
+                command_block_mode: e.command_block_mode,
+                command_last_output: e.command_last_output.clone(),
+                command_track_output: e.command_track_output,
+                command_conditional: e.command_conditional,
+                command_needs_redstone: e.command_needs_redstone,
+                command_execute_on_first_tick:
+                    e.command_execute_on_first_tick,
+                command_tick_delay: e.command_tick_delay,
+                command_success_count: e.command_success_count,
+                command_last_success: e.command_last_success,
                 extra: Vec::new(),
             }).collect();
         let ender = self.containers.ender_chests.iter()
@@ -20215,6 +20242,7 @@ impl Game {
                 "ChestMinecart" => ChestMinecart,
                 "HopperMinecart" => HopperMinecart,
                 "ChestBoat" => ChestBoat,
+                "CommandBlock" => CommandBlock,
                 _ => Chest,
             }
         }
@@ -20271,6 +20299,17 @@ impl Game {
             e.last_interacted_slot = rec.last_interacted_slot;
             e.crafting_ticks = rec.crafting_ticks;
             e.crafter_triggered = rec.crafter_triggered;
+            e.command_text = rec.command_text;
+            e.command_block_mode = rec.command_block_mode;
+            e.command_last_output = rec.command_last_output;
+            e.command_track_output = rec.command_track_output;
+            e.command_conditional = rec.command_conditional;
+            e.command_needs_redstone = rec.command_needs_redstone;
+            e.command_execute_on_first_tick =
+                rec.command_execute_on_first_tick;
+            e.command_tick_delay = rec.command_tick_delay;
+            e.command_success_count = rec.command_success_count;
+            e.command_last_success = rec.command_last_success;
             // Load is a join: record order is the order
             // these tickers rejoin in (ticker_seq).
             e.join_ticker_seq();
@@ -24233,13 +24272,13 @@ mod chunk_stream_tests {
             "stale handshake is a new connection");
         // P1-3 budget: burst admitted, flood refused,
         // refill over time readmits.
-        let mut budget = InboundBudget::new(0.0);
+        let mut budget = super::InboundBudget::new(0.0);
         assert!(budget.admit(2000, 1024, 0.0));
         assert!(!budget.admit(1, 1, 0.0),
             "packet burst exhausted");
         assert!(budget.admit(500, 1, 1.0),
             "1s refill readmits 500 packets");
-        let mut bytes = InboundBudget::new(0.0);
+        let mut bytes = super::InboundBudget::new(0.0);
         assert!(!bytes.admit(1, 9 * 1024 * 1024, 0.0),
             "byte burst exceeded");
         // server.ping admission: fixed 1s window, hard cap,
@@ -38106,11 +38145,17 @@ impl Game {
                 return false;
             }
         }
-        // Command blocks: operators only, and only when enabled.
+        // Command blocks: operators only, and only while
+        // the LIVE `commandblocksenabled` gamerule allows
+        // it (config only seeds the gamerule; a runtime
+        // /gamerule change must take effect at once).
         let block = world.block_name(
             pos.0, pos.1, pos.2, player.dimension);
         if block.contains("command_block")
-            && (!cfg.command_blocks_enabled || !player.state.op) {
+            && (!self.gamerule_bool(
+                    "commandblocksenabled",
+                    cfg.command_blocks_enabled)
+                || !player.state.op) {
             return false;
         }
         let reach = inventory::gameplay::block_reach_tolerance(player.state.gamemode) as f32;
@@ -53535,10 +53580,12 @@ impl Game {
                     } else if payload == crate::redstone::COMMAND_BLOCK_TRIGGER {
                         // Impulse rising edge / repeating-while-
                         // powered (see redstone.rs's "command_block"
-                        // / "repeating_command_block" arms); chain
-                        // propagation is driven by run_command_block
-                        // itself, not by this redstone payload.
-                        self.run_command_block(pos, dim);
+                        // / "repeating_command_block" arms). The
+                        // redstone engine knows nothing of Needs
+                        // Redstone / Always Active, Tick Delay or
+                        // Conditional: the central scheduler
+                        // applies all three before anything runs.
+                        self.trigger_command_block(pos, dim);
                     }
                 }
             }
@@ -55009,11 +55056,13 @@ impl Game {
     /// closed a command block's edit GUI and submitted its new
     /// state. Mirrors `handle_sign_edit`'s shape -- parse, gate,
     /// verify the block is still the right kind, write the
-    /// BlockEntity, resync. `can_interact` is reused verbatim for
-    /// the permission gate: it already enforces operator status,
-    /// the `commandblocksenabled` gamerule, spawn protection and
-    /// reach distance for a `command_block` name, so this does not
-    /// re-derive any of that.
+    /// BlockEntity, resync. `can_interact` is the permission
+    /// gate: operator status, the LIVE `commandblocksenabled`
+    /// gamerule, spawn protection and reach distance. A mode
+    /// change in the GUI also swaps the physical block
+    /// (impulse/repeating/chain) and the `conditional_bit`
+    /// state, and the block is (re-)armed with the central
+    /// scheduler so Always Active takes effect on close.
     fn handle_command_block_update(&mut self, addr: SocketAddr,
                                    payload: &[u8]) {
         let Some(update) = parse_command_block_update_packet(payload)
@@ -55029,6 +55078,7 @@ impl Game {
         let Some(pos) = update.position else { return; };
         let Some(player) = self.players.get(&addr) else { return; };
         let dim = player.dimension;
+        let world_name = player.world.clone();
         if !self.can_interact(addr, pos) {
             self.send_block_actor_data_to(addr, dim, pos);
             return;
@@ -55058,21 +55108,31 @@ impl Game {
                 return;
             };
         }
+        let mode = update.mode.min(2);
         let cpos = containers::BlockPos::new(dim, pos.0, pos.1, pos.2);
         {
             let entity = self.containers.get_or_create(
                 ContainerKind::CommandBlock, cpos);
             entity.command_text = command.clone();
-            entity.command_block_mode = update.mode.min(2);
-            entity.command_last_output = last_output;
+            entity.command_block_mode = mode;
+            // Track Output off keeps no output box at all.
+            entity.command_last_output =
+                if update.should_track_output {
+                    last_output
+                } else {
+                    String::new()
+                };
             entity.command_track_output = update.should_track_output;
             entity.command_conditional = update.conditional;
             entity.command_needs_redstone = update.needs_redstone;
             entity.command_execute_on_first_tick =
                 update.execute_on_first_tick;
-            // A repeating block cannot be throttled to run more
-            // than once per tick by a modified client.
-            entity.command_tick_delay = update.tick_delay.max(1);
+            // Tick Delay is stored verbatim (0 is a real
+            // value: impulse/chain run at once, repeating
+            // 0 and 1 both mean every tick), capped only
+            // against a modified client's absurd value.
+            entity.command_tick_delay =
+                update.tick_delay.min(1_000_000);
             entity.custom_name = if name_text.is_empty() {
                 None
             } else {
@@ -55080,6 +55140,35 @@ impl Game {
             };
             entity.dirty = true;
         }
+        // GUI mode/condition changes are physical: swap
+        // the block kind and the conditional_bit state
+        // (facing_direction rides along in the preserved
+        // states), so every client sees the new type.
+        let new_name = match mode {
+            COMMAND_BLOCK_REPEATING => {
+                "minecraft:repeating_command_block"
+            }
+            COMMAND_BLOCK_CHAIN => "minecraft:chain_command_block",
+            _ => "minecraft:command_block",
+        };
+        if name != new_name {
+            self.set_block_named_in(
+                &world_name, &world, pos, dim, new_name);
+        }
+        if self.state_int_at_in(
+                &world, pos, dim, "conditional_bit")
+            != i64::from(update.conditional)
+        {
+            self.set_block_state_int_in(
+                &world_name, &world, pos, dim,
+                "conditional_bit", i64::from(update.conditional));
+        }
+        // (Re-)arm with the central scheduler: closing
+        // the GUI is the activation edge for Always
+        // Active impulse/repeating blocks, and a fresh
+        // first-tick window for repeating ones.
+        self.command_block_sched.insert(
+            (dim, pos), CommandBlockSched::armed());
         self.send_block_actor_data(dim, pos);
         if self.plugins.has_listeners("block.command_block_edit", "after") {
             self.fire_next_wave_after("block.command_block_edit", json!({
@@ -58085,6 +58174,11 @@ impl Game {
         self.tick_block_engines();
         self.profiler.record(
             crate::perf::Phase::BlockEngines, phase_start);
+        // Central command-block scheduler: Always Active
+        // blocks, Tick Delay due runs and repeating
+        // intervals (needs-redstone triggers arrive via
+        // the redstone effect path above).
+        self.tick_command_blocks();
         self.tick_spawners();
         self.tick_trial_spawners();
         self.tick_wandering_trader_spawner();
@@ -68071,157 +68165,508 @@ impl CommandContext for CmdBlockCtx<'_> {
     }
 }
 
+/// Central command-block scheduler state for one block.
+/// The redstone engine only reports power (impulse rising
+/// edge, repeating powered ticks); Needs Redstone vs
+/// Always Active, Tick Delay, Execute on First Tick and
+/// Conditional are all applied here in the server.
+#[derive(Clone, Copy, Debug, Default)]
+struct CommandBlockSched {
+    /// Always Active activation not yet consumed (GUI
+    /// close, placement, load): impulse fires once,
+    /// repeating starts its interval from here.
+    armed: bool,
+    /// Next repeating run tick (interval throttle for
+    /// both Always Active and Needs Redstone repeats).
+    next_due: Option<u64>,
+    /// Last powered tick reported for a Needs Redstone
+    /// repeating block; a gap means power was lost, so
+    /// the next trigger is a fresh activation (first
+    /// tick rules apply again).
+    last_trigger_tick: Option<u64>,
+}
+
+impl CommandBlockSched {
+    fn armed() -> Self {
+        Self { armed: true, ..Self::default() }
+    }
+}
+
 impl Game {
-    /// Run a command block's stored command as its always-operator
-    /// executor (see `CmdBlockCtx`), then write the vanilla
-    /// LastOutput/SuccessCount feedback NBT back into the block
-    /// entity and resync it, exactly like a player submitting the
-    /// edit GUI. Called from `apply_block_effects_depth`'s
-    /// `BlockEffect::Custom` arm on `COMMAND_BLOCK_TRIGGER`: the
-    /// redstone engine's impulse rising-edge / repeating-while-
-    /// powered edge detection (see redstone.rs) drives WHEN the
-    /// first (triggered) block in a chain runs.
-    ///
-    /// After that block executes, this walks the `chain_command_
-    /// block`s standing in front of it (vanilla: a chain block only
-    /// ever looks at the single neighbour its own `facing_direction`
-    /// arrow points at, read fresh off each link so a mid-walk GUI
-    /// edit takes effect immediately rather than next trigger),
-    /// running each link in turn for as long as it keeps passing
-    /// its own gate:
-    /// - `command_conditional`: a conditional link only runs if the
-    ///   PREVIOUS link in the chain last succeeded (ignored by the
-    ///   first, triggered block -- it has no upstream chain link to
-    ///   gate on, matching vanilla and the field's own doc comment).
-    /// - `command_needs_redstone`: only runs while currently
-    ///   powered; "Always Active" (`!command_needs_redstone`)
-    ///   ignores power entirely.
-    /// A link that fails either gate does not execute, and the walk
-    /// stops there -- a gated-out link cannot forward the signal,
-    /// so neither can anything behind it. A position revisited
-    /// within one trigger (the chain folded back on itself) also
-    /// stops the walk rather than looping forever; an empty
-    /// `command_text` on any link is a silent no-op for its own
-    /// output (vanilla: unconfigured does nothing, not an error)
-    /// but still counts as a failed link for a conditional neighbour
-    /// behind it.
-    fn run_command_block(&mut self, pos: BlockPos, dimension: i32) {
-        let mut visited: HashSet<(i32, i32, i32)> = HashSet::new();
-        let mut current = pos;
-        let mut predecessor_success = true;
-        loop {
-            if !visited.insert((current.0, current.1, current.2)) {
-                break;
+    fn command_blocks_enabled(&self) -> bool {
+        self.gamerule_bool(
+            "commandblocksenabled",
+            self.config().command_blocks_enabled)
+    }
+
+    /// Mode (impulse/repeating/chain) of the physical
+    /// block at `pos`, syncing the block entity to it.
+    /// The block name is authoritative: a GUI mode change
+    /// swaps the block, and a setblock/structure swap
+    /// must not leave a stale mode behind. A still-
+    /// unconfigured entity first seen as a chain block
+    /// takes the vanilla chain default (Always Active);
+    /// impulse/repeating defaults (Needs Redstone, Track
+    /// Output on, Unconditional) are the entity defaults.
+    /// `None` when the cell is not a command block.
+    fn sync_command_block(&mut self, pos: BlockPos, dim: i32)
+        -> Option<u32>
+    {
+        let name = self.world.block_name(pos.0, pos.1, pos.2, dim);
+        let mode = match name.as_str() {
+            "minecraft:command_block" => COMMAND_BLOCK_IMPULSE,
+            "minecraft:repeating_command_block" => {
+                COMMAND_BLOCK_REPEATING
+            }
+            "minecraft:chain_command_block" => COMMAND_BLOCK_CHAIN,
+            _ => return None,
+        };
+        let cpos = containers::BlockPos::new(dim, pos.0, pos.1, pos.2);
+        let entity = self.containers.get_or_create(
+            ContainerKind::CommandBlock, cpos);
+        if entity.kind != ContainerKind::CommandBlock {
+            return None;
+        }
+        if entity.command_block_mode != mode {
+            let unconfigured = entity.command_text.is_empty()
+                && entity.command_last_output.is_empty()
+                && entity.command_success_count == 0
+                && !entity.command_last_success
+                && entity.command_tick_delay == 0
+                && !entity.command_conditional
+                && entity.command_track_output
+                && entity.command_needs_redstone
+                && !entity.command_execute_on_first_tick;
+            if unconfigured && mode == COMMAND_BLOCK_CHAIN {
+                entity.command_needs_redstone = false;
+            }
+            entity.command_block_mode = mode;
+            entity.dirty = true;
+        }
+        Some(mode)
+    }
+
+    /// Whether the command block behind this block's
+    /// arrow last succeeded (the Conditional gate for
+    /// impulse/repeating blocks and for a delayed chain
+    /// link whose predecessor was not captured).
+    fn command_block_behind_success(
+        &self, pos: BlockPos, dim: i32,
+    ) -> bool {
+        let facing = self.state_int_at(pos, dim, "facing_direction");
+        let (dx, dy, dz) = dir_from_facing_int(facing);
+        let behind = containers::BlockPos::new(
+            dim, pos.0 - dx, pos.1 - dy, pos.2 - dz);
+        self.containers.get(&behind)
+            .map(|e| e.kind == ContainerKind::CommandBlock
+                && e.command_last_success)
+            .unwrap_or(false)
+    }
+
+    /// Redstone trigger entry (COMMAND_BLOCK_TRIGGER):
+    /// impulse rising edge or one powered tick of a
+    /// repeating block. Always Active blocks ignore it
+    /// (the scheduler drives them; power is irrelevant),
+    /// chain blocks ignore it (predecessor-driven), and
+    /// the `commandblocksenabled` gamerule gates all.
+    fn trigger_command_block(&mut self, pos: BlockPos, dim: i32) {
+        let Some(mode) = self.sync_command_block(pos, dim)
+        else {
+            return;
+        };
+        if mode == COMMAND_BLOCK_CHAIN
+            || !self.command_blocks_enabled()
+        {
+            return;
+        }
+        let cpos = containers::BlockPos::new(dim, pos.0, pos.1, pos.2);
+        let (needs_redstone, tick_delay, first_tick) =
+            match self.containers.get(&cpos) {
+                Some(e) => (
+                    e.command_needs_redstone,
+                    e.command_tick_delay,
+                    e.command_execute_on_first_tick,
+                ),
+                None => return,
+            };
+        if !needs_redstone {
+            return;
+        }
+        let now = self.total_ticks;
+        if mode == COMMAND_BLOCK_IMPULSE {
+            if tick_delay == 0 {
+                self.execute_command_block_chain(pos, dim, None, true);
+            } else {
+                // Re-triggering during the delay restarts
+                // it; one pending run per block.
+                self.command_block_pending.retain(
+                    |(_, d, p, _)| !(*d == dim && *p == pos));
+                self.command_block_pending.push((
+                    now.saturating_add(u64::from(tick_delay)),
+                    dim, pos, None));
+            }
+            return;
+        }
+        // Repeating, powered this tick: throttle to the
+        // Tick Delay interval (0 and 1 both mean every
+        // tick). A fresh activation runs at once only
+        // with Execute on First Tick (or a 0/1 delay);
+        // otherwise the first run waits one delay.
+        let interval = u64::from(tick_delay.max(1));
+        let entry = self.command_block_sched
+            .entry((dim, pos)).or_default();
+        let fresh = entry.armed
+            || entry.next_due.is_none()
+            || entry.last_trigger_tick
+                .map(|last| now.saturating_sub(last) > 1)
+                .unwrap_or(true);
+        entry.armed = false;
+        entry.last_trigger_tick = Some(now);
+        let run = if fresh {
+            if first_tick || tick_delay <= 1 {
+                entry.next_due = Some(now.saturating_add(interval));
+                true
+            } else {
+                entry.next_due =
+                    Some(now.saturating_add(u64::from(tick_delay)));
+                false
+            }
+        } else if entry.next_due.map(|due| now >= due)
+            .unwrap_or(false)
+        {
+            entry.next_due = Some(now.saturating_add(interval));
+            true
+        } else {
+            false
+        };
+        if run {
+            self.execute_command_block_chain(pos, dim, None, true);
+        }
+    }
+
+    /// Per-tick central scheduler: delayed runs come due,
+    /// Always Active impulse/repeating blocks are driven,
+    /// and the registry is re-synced from the container
+    /// store once a second (placement, setblock,
+    /// structure and load discovery; GUI edits register
+    /// immediately in the update handler).
+    fn tick_command_blocks(&mut self) {
+        let now = self.total_ticks;
+        if now % 20 == 0 {
+            let discovered: Vec<(i32, BlockPos)> = self.containers
+                .entities.values()
+                .filter(|e| e.kind == ContainerKind::CommandBlock)
+                .map(|e| (e.pos.dimension, (e.pos.x, e.pos.y, e.pos.z)))
+                .collect();
+            for key in discovered {
+                self.command_block_sched
+                    .entry(key).or_insert_with(CommandBlockSched::armed);
+            }
+        }
+        if !self.command_block_pending.is_empty() {
+            let (due, pending): (Vec<_>, Vec<_>) =
+                std::mem::take(&mut self.command_block_pending)
+                    .into_iter()
+                    .partition(|(t, _, _, _)| *t <= now);
+            self.command_block_pending = pending;
+            for (_, dim, pos, predecessor) in due {
+                self.execute_command_block_chain(
+                    pos, dim, predecessor, true);
+            }
+        }
+        if self.command_block_sched.is_empty()
+            || !self.command_blocks_enabled()
+        {
+            return;
+        }
+        let mut keys: Vec<(i32, BlockPos)> =
+            self.command_block_sched.keys().copied().collect();
+        keys.sort_unstable();
+        for (dim, pos) in keys {
+            let Some(mode) = self.sync_command_block(pos, dim)
+            else {
+                self.command_block_sched.remove(&(dim, pos));
+                self.command_block_pending.retain(
+                    |(_, d, p, _)| !(*d == dim && *p == pos));
+                continue;
+            };
+            if mode == COMMAND_BLOCK_CHAIN {
+                continue; // predecessor-driven, never polled
             }
             let cpos = containers::BlockPos::new(
-                dimension, current.0, current.1, current.2);
-            let (command, display_name, is_chain) = {
-                let Some(entity) = self.containers.get(&cpos) else { break; };
-                if entity.kind != ContainerKind::CommandBlock {
-                    break;
-                }
-                let is_chain = entity.command_block_mode == COMMAND_BLOCK_CHAIN;
-                // The originally triggered block (impulse/repeating)
-                // has no upstream chain link, so it always proceeds --
-                // its own trigger already implied "go". Only chain
-                // links gate on the previous link's result and on
-                // current power.
-                if is_chain {
-                    if entity.command_conditional && !predecessor_success {
-                        break;
-                    }
-                    if entity.command_needs_redstone
-                        && self.redstone.input_power(
-                            dimension, (current.0, current.1, current.2)) == 0
-                    {
-                        break;
-                    }
-                }
-                let command = entity.command_text.trim().to_string();
-                let display_name = entity.custom_name.clone()
-                    .unwrap_or_else(|| "@".to_string());
-                (command, display_name, is_chain)
-            };
-            let _ = is_chain;
-            let success = if command.is_empty() {
-                false
-            } else {
-                // Unused by CmdBlockCtx::snapshot (sender_id/op are
-                // overridden there), but CmdCtx's field is a
-                // SocketAddr; any value works since nothing keys
-                // off it for a block.
-                let dummy_addr: SocketAddr = ([0, 0, 0, 0], 0).into();
-                let mut ctx = CmdBlockCtx {
-                    inner: CmdCtx { game: self, sender: dummy_addr },
-                    pos: current,
-                    dimension,
-                    display_name,
+                dim, pos.0, pos.1, pos.2);
+            let (needs_redstone, tick_delay, first_tick) =
+                match self.containers.get(&cpos) {
+                    Some(e) => (
+                        e.command_needs_redstone,
+                        e.command_tick_delay,
+                        e.command_execute_on_first_tick,
+                    ),
+                    None => continue,
                 };
-                let result = commands::execute_command(&mut ctx, &command);
-                for effect in &result.effects {
-                    // DropItem/Particle fall back to the ISSUING
-                    // PLAYER's dimension when none is implied by the
-                    // effect itself (see `apply_command_effect`); a
-                    // command block has no player to fall back to,
-                    // so that lookup would default to overworld and
-                    // misplace the effect for a Nether/End block.
-                    // Handle these two with the block's own known-
-                    // correct dimension; everything else is
-                    // dimension-agnostic (keyed by a real target id)
-                    // or has no player fallback, so it is unaffected
-                    // and can go through the normal path unchanged.
-                    match effect {
-                        Effect::DropItem { stack, position } => {
-                            self.spawn_item_entity(
-                                stack.clone(),
-                                [position.0 as f64, position.1 as f64,
-                                 position.2 as f64],
-                                [0.0, 0.0, 0.0],
-                                10,
-                                dimension,
-                            );
-                        }
-                        Effect::Particle { name, position, .. } => {
-                            self.broadcast(
-                                spawn_particle_effect_packet(name, *position),
-                                None,
-                                Some(dimension),
-                            );
-                        }
-                        _ => {
-                            self.apply_command_effect(dummy_addr, effect.clone());
-                        }
-                    }
-                }
-                let last_output = result.messages.iter()
-                    .map(|(_, text)| text.as_str())
-                    .collect::<Vec<_>>()
-                    .join("\n");
-                if let Some(entity) = self.containers.get_mut(&cpos) {
-                    if entity.kind == ContainerKind::CommandBlock {
-                        entity.command_last_output = last_output;
-                        entity.command_success_count =
-                            if result.success { 1 } else { 0 };
-                        entity.dirty = true;
-                    }
-                }
-                self.send_block_actor_data(dimension, current);
-                result.success
+            if needs_redstone {
+                continue; // redstone trigger path drives it
+            }
+            // Always Active.
+            let Some(entry) =
+                self.command_block_sched.get_mut(&(dim, pos))
+            else {
+                continue;
             };
-            let facing = self.state_int_at(current, dimension, "facing_direction");
-            let (dx, dy, dz) = dir_from_facing_int(facing);
-            let next: BlockPos =
-                (current.0 + dx, current.1 + dy, current.2 + dz);
-            let next_cpos = containers::BlockPos::new(
-                dimension, next.0, next.1, next.2);
-            let next_is_chain = self.containers.get(&next_cpos)
-                .map(|e| e.kind == ContainerKind::CommandBlock
-                    && e.command_block_mode == COMMAND_BLOCK_CHAIN)
-                .unwrap_or(false);
-            if !next_is_chain {
+            if mode == COMMAND_BLOCK_IMPULSE {
+                if !entry.armed {
+                    continue;
+                }
+                entry.armed = false;
+                if tick_delay == 0 {
+                    self.execute_command_block_chain(
+                        pos, dim, None, true);
+                } else {
+                    self.command_block_pending.retain(
+                        |(_, d, p, _)| !(*d == dim && *p == pos));
+                    self.command_block_pending.push((
+                        now.saturating_add(u64::from(tick_delay)),
+                        dim, pos, None));
+                }
+            } else {
+                // Repeating Always Active: same interval
+                // and first-tick rules as the powered path.
+                let interval = u64::from(tick_delay.max(1));
+                let run = if entry.armed || entry.next_due.is_none() {
+                    entry.armed = false;
+                    if first_tick || tick_delay <= 1 {
+                        entry.next_due =
+                            Some(now.saturating_add(interval));
+                        true
+                    } else {
+                        entry.next_due = Some(
+                            now.saturating_add(u64::from(tick_delay)));
+                        false
+                    }
+                } else if entry.next_due
+                    .map(|due| now >= due).unwrap_or(false)
+                {
+                    entry.next_due =
+                        Some(now.saturating_add(interval));
+                    true
+                } else {
+                    false
+                };
+                if run {
+                    self.execute_command_block_chain(
+                        pos, dim, None, true);
+                }
+            }
+        }
+    }
+
+    /// Execute one command block (no chain walk): the
+    /// stored command runs as the always-operator
+    /// executor (see `CmdBlockCtx`), then LastOutput /
+    /// SuccessCount / last-success are written back and
+    /// resynced. Track Output off keeps no output;
+    /// `commandblockoutput` controls the operator chat
+    /// notification. Returns the execution success (an
+    /// empty command is a silent failure, as vanilla).
+    fn execute_single_command_block(
+        &mut self, pos: BlockPos, dim: i32,
+    ) -> bool {
+        if !self.command_blocks_enabled() {
+            return false;
+        }
+        let cpos = containers::BlockPos::new(dim, pos.0, pos.1, pos.2);
+        let (command, display_name, track_output, old_count) =
+            match self.containers.get(&cpos) {
+                Some(e) if e.kind == ContainerKind::CommandBlock => (
+                    e.command_text.trim().to_string(),
+                    e.custom_name.clone()
+                        .unwrap_or_else(|| "@".to_string()),
+                    e.command_track_output,
+                    e.command_success_count,
+                ),
+                _ => return false,
+            };
+        let (success, messages) = if command.is_empty() {
+            (false, Vec::new())
+        } else {
+            // Unused by CmdBlockCtx::snapshot (sender_id/op
+            // are overridden there), but CmdCtx's field is
+            // a SocketAddr; any value works since nothing
+            // keys off it for a block.
+            let dummy_addr: SocketAddr = ([0, 0, 0, 0], 0).into();
+            let mut ctx = CmdBlockCtx {
+                inner: CmdCtx { game: self, sender: dummy_addr },
+                pos,
+                dimension: dim,
+                display_name: display_name.clone(),
+            };
+            let result = commands::execute_command(&mut ctx, &command);
+            for effect in &result.effects {
+                // DropItem/Particle fall back to the issuing
+                // player's dimension when none is implied;
+                // a command block has no player, so handle
+                // these two with the block's own dimension.
+                match effect {
+                    Effect::DropItem { stack, position } => {
+                        self.spawn_item_entity(
+                            stack.clone(),
+                            [position.0 as f64, position.1 as f64,
+                             position.2 as f64],
+                            [0.0, 0.0, 0.0],
+                            10,
+                            dim,
+                        );
+                    }
+                    Effect::Particle { name, position, .. } => {
+                        self.broadcast(
+                            spawn_particle_effect_packet(name, *position),
+                            None,
+                            Some(dim),
+                        );
+                    }
+                    _ => {
+                        self.apply_command_effect(
+                            dummy_addr, effect.clone());
+                    }
+                }
+            }
+            (result.success, result.messages)
+        };
+        let success_count = if success { 1 } else { 0 };
+        if let Some(entity) = self.containers.get_mut(&cpos) {
+            if entity.kind == ContainerKind::CommandBlock {
+                entity.command_last_output = if track_output {
+                    messages.iter()
+                        .map(|(_, text)| text.as_str())
+                        .collect::<Vec<_>>()
+                        .join("\n")
+                } else {
+                    String::new()
+                };
+                entity.command_success_count = success_count;
+                entity.command_last_success = success;
+                entity.dirty = true;
+            }
+        }
+        self.send_block_actor_data(dim, pos);
+        // Operator notification, gated by the live
+        // `commandblockoutput` gamerule (config seeds it).
+        if !messages.is_empty()
+            && self.gamerule_bool(
+                "commandblockoutput",
+                self.config().command_block_output)
+        {
+            for (_, text) in &messages {
+                let pkt = text_packet(
+                    &format!("[{display_name}: {text}]"), None);
+                for player in self.players.values() {
+                    if player.state.op {
+                        player.send_packet(pkt.clone());
+                    }
+                }
+            }
+        }
+        // A comparator reading this block must see the new
+        // SuccessCount without waiting for a neighbour
+        // change of its own.
+        if success_count != old_count {
+            self.notify_block_changed(dim, pos);
+        }
+        success
+    }
+
+    /// Run a command block and walk the chain blocks in
+    /// front of it. `predecessor` is the captured success
+    /// of the block that triggered this one when it is a
+    /// chain link (delayed or walked); `None` evaluates
+    /// Conditional against the block behind the arrow.
+    /// Conditional applies to all three modes. A chain
+    /// link with Tick Delay is scheduled instead of run
+    /// inline (`delay_consumed` marks that wait as done
+    /// for the first block). The walk stops at a gated
+    /// link, a revisited cell, or the
+    /// `maxcommandchainlength` gamerule.
+    fn execute_command_block_chain(
+        &mut self,
+        pos: BlockPos,
+        dim: i32,
+        predecessor: Option<bool>,
+        delay_consumed: bool,
+    ) {
+        if !self.command_blocks_enabled() {
+            return;
+        }
+        let limit = self.gamerule_int("maxcommandchainlength", 65536);
+        if limit <= 0 {
+            return;
+        }
+        let mut visited: HashSet<BlockPos> = HashSet::new();
+        let mut current = pos;
+        let mut predecessor_success = predecessor;
+        let mut first = true;
+        let mut executed: i64 = 0;
+        loop {
+            if executed >= limit || !visited.insert(current) {
                 break;
             }
-            predecessor_success = success;
+            let Some(mode) = self.sync_command_block(current, dim)
+            else {
+                break;
+            };
+            let cpos = containers::BlockPos::new(
+                dim, current.0, current.1, current.2);
+            let (conditional, needs_redstone, tick_delay) =
+                match self.containers.get(&cpos) {
+                    Some(e) => (
+                        e.command_conditional,
+                        e.command_needs_redstone,
+                        e.command_tick_delay,
+                    ),
+                    None => break,
+                };
+            let pred = match predecessor_success {
+                Some(v) => v,
+                None => self.command_block_behind_success(current, dim),
+            };
+            if conditional && !pred {
+                break;
+            }
+            if mode == COMMAND_BLOCK_CHAIN
+                && needs_redstone
+                && self.redstone.input_power(
+                    dim, (current.0, current.1, current.2)) == 0
+            {
+                break;
+            }
+            if mode == COMMAND_BLOCK_CHAIN
+                && tick_delay > 0
+                && !(first && delay_consumed)
+            {
+                self.command_block_pending.retain(
+                    |(_, d, p, _)| !(*d == dim && *p == current));
+                self.command_block_pending.push((
+                    self.total_ticks
+                        .saturating_add(u64::from(tick_delay)),
+                    dim, current, Some(pred)));
+                break;
+            }
+            first = false;
+            executed += 1;
+            let success =
+                self.execute_single_command_block(current, dim);
+            // Next link: the chain block in front of the
+            // arrow, if any (read fresh so a command that
+            // replaced it takes effect at once).
+            let facing =
+                self.state_int_at(current, dim, "facing_direction");
+            let (dx, dy, dz) = dir_from_facing_int(facing);
+            let next = (current.0 + dx, current.1 + dy, current.2 + dz);
+            let next_name =
+                self.world.block_name(next.0, next.1, next.2, dim);
+            if next_name != "minecraft:chain_command_block" {
+                break;
+            }
+            predecessor_success = Some(success);
             current = next;
         }
     }
