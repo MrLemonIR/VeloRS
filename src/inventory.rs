@@ -270,7 +270,7 @@ pub fn clone_stack(stack: &ItemStack, count: Option<i32>) -> ItemStack {
 /// `Some(items=[])` at every level, nesting past the depth
 /// cap compares unequal) with `stack_id` and bundle
 /// `selected` excluded at every depth. NBT of the outer
-/// stack is not identity here; merge callers gate it.
+/// stack is identity too (P1-48, empty carrier = plain).
 pub fn same_item(a: &ItemStack, b: &ItemStack) -> bool {
     a.same_item(b)
 }
@@ -3585,6 +3585,51 @@ impl Inventory {
         self.insert_side_data(to_id, side);
     }
 
+    /// Copy side-tables from one stack to another (partial
+    /// split: the split-off part gets a fresh id from
+    /// `split_clone_count`, so without this copy its
+    /// enchantments/damage stay only on the remainder --
+    /// P1-46). Whole-stack splits keep the id and no-op.
+    pub fn copy_stack_side_data(
+        &mut self,
+        from: &ItemStack,
+        to: &ItemStack,
+    ) {
+        self.copy_side_data(from.stack_id, to.stack_id);
+    }
+
+    /// Would moving the stack in `slot` be refused by curse
+    /// of binding or item_lock? For the container stack
+    /// path in the server, which bypassed both gates
+    /// (P1-49); mirrors the checks in `apply_stack_actions`.
+    pub fn slot_move_blocked(
+        &self,
+        slot: SlotRef,
+        leaves_inventory: bool,
+    ) -> bool {
+        self.binding_locked(slot)
+            || self.item_lock_blocks(slot, leaves_inventory)
+    }
+
+    /// True when two stacks carry equal enchantment/damage
+    /// side-tables (merge identity for the container path,
+    /// P1-48: merging stacks with different side data kept
+    /// the destination's and deleted the source's).
+    pub fn side_data_equal(
+        &self,
+        a: &ItemStack,
+        b: &ItemStack,
+    ) -> bool {
+        self.enchantments_of(a) == self.enchantments_of(b)
+            && self.damage_of(a) == self.damage_of(b)
+    }
+
+    /// Is `slot` inside the player's own inventory for
+    /// lock_in_inventory purposes?
+    pub fn slot_in_player_inventory(slot: Option<SlotRef>) -> bool {
+        Self::slot_is_player_inventory(slot)
+    }
+
     /// Bundle contents rewritten by a stack-request insert /
     /// pickup: `try_insert` merging keeps the EXISTING inner
     /// stack's identity, so merging into a grandfathered
@@ -6506,10 +6551,18 @@ impl Inventory {
                     if dst_stack.is_none() {
                         // BH-lane16: preserve nbt/block form; if the
                         // set still fails, do not remove the source.
+                        // P1-46: a partial split's fresh id must
+                        // carry a copy of the side-tables, or the
+                        // moved part loses enchants/damage to the
+                        // remainder. set_ref then moves them to
+                        // the destination cell's fresh id.
+                        let part =
+                            split_clone_count(&src_stack, moved);
+                        self.copy_stack_side_data(&src_stack, &part);
                         if !self.set_slot(
                             dst.container_id,
                             dst.slot,
-                            Some(split_clone_count(&src_stack, moved)),
+                            Some(part),
                         ) {
                             notes.push("move dst set failed, source kept".into());
                             continue;
@@ -6830,7 +6883,12 @@ impl Inventory {
                     else {
                         continue;
                     };
-                    drops.push((split_clone_count(&src_stack, dropped_count), *randomly));
+                    // P1-46: partial drop carries a copy of
+                    // the side-tables under its fresh id.
+                    let part = split_clone_count(
+                        &src_stack, dropped_count);
+                    self.copy_stack_side_data(&src_stack, &part);
+                    drops.push((part, *randomly));
                     if from_created {
                         self.created_item = None;
                         if dropped_count < src_stack.count {
@@ -10434,11 +10492,16 @@ mod tests_inventory_bundle {
         let mut reordered = nested(0, 3);
         reordered.bundle.as_mut().unwrap().items.reverse();
         assert!(!same_item(&a, &reordered));
-        // Outer NBT is not same_item identity (callers gate it).
+        // Outer NBT is same_item identity (P1-48): a stack
+        // carrying NBT must never merge onto a plain one.
         let mut nbt = nested(0, 3);
         nbt.nbt = Some(vec![1]);
-        assert!(same_item(&a, &nbt));
+        assert!(!same_item(&a, &nbt));
         assert!(!stacks_mergeable(&a, &nbt));
+        // Empty-carrier NBT is the plain stack.
+        let mut empty_nbt = nested(0, 3);
+        empty_nbt.nbt = Some(Vec::new());
+        assert!(same_item(&a, &empty_nbt));
     }
     #[test]
     fn filled_bundle_split_and_partial_clone_never_duplicate() {
