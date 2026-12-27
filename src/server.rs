@@ -67,7 +67,9 @@ use rayon::prelude::*;
 use std::borrow::Cow;
 use std::collections::{HashMap, HashSet, VecDeque};
 use std::net::SocketAddr;
-use std::sync::atomic::{AtomicBool, AtomicU32, AtomicU64, Ordering};
+use std::sync::atomic::{
+    AtomicBool, AtomicU32, AtomicU64, AtomicUsize, Ordering,
+};
 use std::sync::{Arc, Mutex, OnceLock, RwLock};
 use std::time::{Duration, Instant};
 
@@ -200,6 +202,21 @@ pub fn log_line(msg: impl Into<String>) {
     let msg = msg.into();
     let (level, _) = crate::console::classify(&msg);
     crate::console::log(level, msg);
+}
+
+/// Best-effort message from a caught panic payload
+/// (fatal-generation / tick-thread recovery logging).
+fn panic_payload_message(
+    payload: &Box<dyn std::any::Any + Send>,
+) -> String {
+    payload
+        .downcast_ref::<String>()
+        .cloned()
+        .or_else(|| {
+            payload.downcast_ref::<&str>()
+                .map(|s| s.to_string())
+        })
+        .unwrap_or_else(|| "non-string panic payload".into())
 }
 
 /// BH-laneE timing diagnostics, env-gated (BH_DEBUG_TIMING=1):
@@ -957,6 +974,39 @@ pub struct World {
     /// library worlds only, where the local pipeline
     /// remains the test fixture.
     strict_engines: AtomicBool,
+    /// P0 reliability: production handler invoked (once,
+    /// with the refusal/panic message) when chunk
+    /// generation panics -- a strict-engine refusal, a
+    /// flat-biome/checkerboard refusal, an imported-chunk
+    /// read failure, or an internal worldgen panic.
+    /// `start_server` installs a handler that requests a
+    /// graceful shutdown (snapshot save + disconnects on
+    /// the tick thread) instead of the old release-build
+    /// behaviour, where `panic = "abort"` killed the
+    /// process mid-whatever with no save. The panic still
+    /// resumes after the handler runs: `chunk()` never
+    /// returns a substitute chunk and never falls back
+    /// to another engine. `None` in unit-test/library
+    /// worlds, where the panic simply propagates to the
+    /// test's `catch_unwind`.
+    fatal_generation_handler:
+        RwLock<Option<Arc<dyn Fn(String) + Send + Sync>>>,
+    /// First fatal generation message, recorded before
+    /// the handler runs (also when no handler is
+    /// installed) so the tick-thread panic recovery and
+    /// tests can name the cause. Later failures do not
+    /// overwrite it: the first refusal is the reason the
+    /// server is shutting down.
+    fatal_generation_error: Mutex<Option<String>>,
+    /// Scoped suppression depth for callers that
+    /// deliberately recover from a generation panic
+    /// themselves (multiworld spawn search: default
+    /// spawn, logged, chunk streaming still exact).
+    /// While > 0 the handler is not invoked and no fatal
+    /// error is recorded; the panic still propagates to
+    /// that caller's `catch_unwind`. See
+    /// `with_fatal_generation_suppressed`.
+    fatal_generation_suppressed: AtomicUsize,
     /// The bedrock -> java fallback is logged once per
     /// failure episode, not once per chunk; reset on the
     /// next Bedrock success (or when the retry cooldown
@@ -1298,6 +1348,9 @@ impl World {
             worldgenerator: RwLock::new(
                 resolve_worldgenerator(config)),
             strict_engines: AtomicBool::new(false),
+            fatal_generation_handler: RwLock::new(None),
+            fatal_generation_error: Mutex::new(None),
+            fatal_generation_suppressed: AtomicUsize::new(0),
             bedrock_fallback_logged: AtomicBool::new(false),
             bedrock_chunks: DashMap::new(),
             bedrock_retry_after: Mutex::new(None),
@@ -1369,6 +1422,97 @@ impl World {
 
     pub fn strict_engines(&self) -> bool {
         self.strict_engines.load(Ordering::SeqCst)
+    }
+
+    /// Install the fatal-generation handler (production
+    /// `start_server`; multiworld extra worlds inherit
+    /// the main world's handler). See the field doc.
+    pub fn set_fatal_generation_handler(
+        &self,
+        handler: Arc<dyn Fn(String) + Send + Sync>,
+    ) {
+        *self.fatal_generation_handler.write()
+            .unwrap_or_else(|e| e.into_inner()) = Some(handler);
+    }
+
+    /// The installed handler, for multiworld inheritance.
+    pub fn fatal_generation_handler(
+        &self,
+    ) -> Option<Arc<dyn Fn(String) + Send + Sync>> {
+        self.fatal_generation_handler.read()
+            .unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// First fatal generation message, if generation has
+    /// refused/panicked on this world.
+    pub fn fatal_generation_error(&self) -> Option<String> {
+        self.fatal_generation_error.lock()
+            .unwrap_or_else(|e| e.into_inner()).clone()
+    }
+
+    /// Run `f` with the fatal-generation handler
+    /// suppressed: a generation panic inside still
+    /// propagates to the caller's `catch_unwind`, but it
+    /// neither records a fatal error nor requests
+    /// shutdown. Only for callers that recover
+    /// deliberately and loudly (multiworld spawn
+    /// search); chunk streaming itself is never
+    /// suppressed, so exact engine selection is intact.
+    pub fn with_fatal_generation_suppressed<T>(
+        &self,
+        f: impl FnOnce() -> T,
+    ) -> T {
+        self.fatal_generation_suppressed
+            .fetch_add(1, Ordering::SeqCst);
+        let result = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(f));
+        self.fatal_generation_suppressed
+            .fetch_sub(1, Ordering::SeqCst);
+        match result {
+            Ok(v) => v,
+            Err(payload) => std::panic::resume_unwind(payload),
+        }
+    }
+
+    /// Record a fatal generation failure and invoke the
+    /// handler once (first failure only). A panicking
+    /// handler is caught and logged: it must never mask
+    /// the original generation panic, which the caller
+    /// resumes right after this returns.
+    fn report_fatal_generation(&self, msg: String) {
+        if self.fatal_generation_suppressed
+            .load(Ordering::SeqCst) > 0
+        {
+            return;
+        }
+        let first = {
+            let mut slot = self.fatal_generation_error.lock()
+                .unwrap_or_else(|e| e.into_inner());
+            if slot.is_none() {
+                *slot = Some(msg.clone());
+                true
+            } else {
+                false
+            }
+        };
+        if !first {
+            return;
+        }
+        log_line(format!(
+            "[worldgen] [!] fatal generation failure: {msg}; \
+             no fallback engine or substitute chunk will be \
+             served -- requesting graceful shutdown"));
+        let handler = self.fatal_generation_handler();
+        if let Some(handler) = handler {
+            let result = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| handler(msg)));
+            if result.is_err() {
+                log_line(
+                    "[worldgen] [!] fatal-generation handler \
+                     panicked; original generation panic \
+                     still propagates".to_string());
+            }
+        }
     }
 
     /// The selected engine cannot produce this chunk:
@@ -2126,23 +2270,69 @@ impl World {
             .entry(key)
             .or_insert_with(|| Arc::new(Mutex::new(())))
             .clone();
-        let chunk = {
+        // P0 reliability containment: generation runs
+        // under catch_unwind (release is panic="unwind";
+        // see Cargo.toml). A strict-engine refusal or an
+        // internal worldgen panic must not abort the
+        // process or leave partial per-chunk carry
+        // describing a chunk that was never cached, and
+        // must never be papered over with a fallback
+        // engine/substitute chunk. So: drop any partial
+        // carry for this key while still holding the
+        // single-flight lock, report the fatal failure
+        // (production handler requests graceful shutdown
+        // with snapshot save), then resume the original
+        // panic so this caller gets no chunk at all.
+        let generated = {
             let _guard = lock.lock()
                 .unwrap_or_else(|e| e.into_inner());
             if let Some(c) = self.chunks.get(&key) {
-                c.clone()
+                Ok(c.clone())
             } else {
                 let clock = self.chunk_access_clock
                     .fetch_add(1, Ordering::Relaxed);
                 self.chunk_last_used.insert(key, clock);
-                self.generate_chunk_uncached(dim, cx, cz)
+                let result = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        self.generate_chunk_uncached(dim, cx, cz)
+                    }));
+                if result.is_err() {
+                    // Partial carry installed before the
+                    // panic (imported/bedrock/velors extras,
+                    // aquifer updates) describes terrain
+                    // that does not exist; a later retry
+                    // must regenerate it, not materialise
+                    // it over a different chunk.
+                    self.chunks.remove(&key);
+                    self.chunk_packets.remove(&key);
+                    self.bedrock_chunks.remove(&key);
+                    self.velors_chunks.remove(&key);
+                    self.aquifer_fluid_updates.remove(&key);
+                    self.chunk_last_used.remove(&key);
+                }
+                result
             }
         };
         self.chunk_gen_locks.remove_if(&key, |_, v| {
             Arc::ptr_eq(v, &lock) && Arc::strong_count(v) == 2
         });
         drop(lock);
-        chunk
+        match generated {
+            Ok(chunk) => chunk,
+            Err(payload) => {
+                let detail = payload
+                    .downcast_ref::<String>()
+                    .map(String::as_str)
+                    .or_else(|| {
+                        payload.downcast_ref::<&str>().copied()
+                    })
+                    .unwrap_or("non-string panic payload");
+                self.report_fatal_generation(format!(
+                    "generating chunk dim={dim} {cx},{cz}: \
+                     {detail}"));
+                std::panic::resume_unwind(payload)
+            }
+        }
     }
 
     /// The cache-miss half of `chunk`, run under the
@@ -3556,6 +3746,142 @@ mod chunk_unload_tests {
             assert!(src.contains(seam), "missing {seam}");
         }
     }
+
+    #[test]
+    fn fatal_generation_reports_once_and_serves_no_fallback() {
+        // P0-9: strict java with no bundle refuses the
+        // chunk; the fatal handler fires exactly once
+        // (production: graceful shutdown request), the
+        // panic still propagates, and no fallback/local
+        // chunk is cached or served.
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!(
+            "velors-fatal-gen-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            world_seed: 20261227,
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let mut w = World::from_config(&config, None);
+        w.velors_bundle_dir = dir.join(".velors/java-bundle");
+        w.velors_resources_dir =
+            dir.join(".velors/java-resources");
+        w.set_worldgenerator(super::WorldGenerator::Java);
+        w.set_strict_engines(true);
+        let seen: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        w.set_fatal_generation_handler(Arc::new(move |msg| {
+            sink.lock().unwrap().push(msg);
+        }));
+        for _ in 0..2 {
+            let result = std::panic::catch_unwind(
+                std::panic::AssertUnwindSafe(|| w.chunk(0, 0, 0)));
+            assert!(result.is_err(),
+                "refused chunk must panic, never fall back");
+            assert!(w.chunk_if_cached(0, 0, 0).is_none(),
+                "refused chunk must not be cached");
+            assert!(w.bedrock_state(0, 0, 0).is_none());
+            assert!(w.velors_state(0, 0, 0).is_none());
+        }
+        let seen = seen.lock().unwrap();
+        assert_eq!(seen.len(), 1,
+            "handler fires once, first failure only: {seen:?}");
+        assert!(seen[0].contains("worldgenerator=java"),
+            "handler message names the engine: {}", seen[0]);
+        assert_eq!(w.fatal_generation_error().as_deref(),
+            Some(seen[0].as_str()));
+        drop(seen);
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn fatal_generation_suppression_is_scoped() {
+        // Multiworld spawn search recovers deliberately:
+        // inside suppression no handler/record, outside
+        // it the same failure is fatal again.
+        use std::sync::{Arc, Mutex};
+        let dir = std::env::temp_dir().join(format!(
+            "velors-fatal-gen-suppress-{}",
+            std::process::id()
+        ));
+        let _ = std::fs::remove_dir_all(&dir);
+        std::fs::create_dir_all(&dir).unwrap();
+        let config = Config {
+            world_seed: 20261227,
+            data_dir: dir.clone(),
+            ..Config::default()
+        };
+        let mut w = World::from_config(&config, None);
+        w.velors_bundle_dir = dir.join(".velors/java-bundle");
+        w.velors_resources_dir =
+            dir.join(".velors/java-resources");
+        w.set_worldgenerator(super::WorldGenerator::Java);
+        w.set_strict_engines(true);
+        let seen: Arc<Mutex<Vec<String>>> =
+            Arc::new(Mutex::new(Vec::new()));
+        let sink = seen.clone();
+        w.set_fatal_generation_handler(Arc::new(move |msg| {
+            sink.lock().unwrap().push(msg);
+        }));
+        let suppressed = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                w.with_fatal_generation_suppressed(
+                    || w.chunk(0, 0, 0))
+            }));
+        assert!(suppressed.is_err());
+        assert!(seen.lock().unwrap().is_empty(),
+            "suppressed failure must not invoke handler");
+        assert!(w.fatal_generation_error().is_none(),
+            "suppressed failure must not record fatal");
+        let unsuppressed = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| w.chunk(0, 0, 0)));
+        assert!(unsuppressed.is_err());
+        assert_eq!(seen.lock().unwrap().len(), 1,
+            "unsuppressed failure is fatal again");
+        let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn release_profile_unwinds_and_shutdown_wiring_present() {
+        // P0-9 pins: release must unwind (abort makes
+        // every catch_unwind guard dead and kills the
+        // process with no save), and the production
+        // wiring (handler install, multiworld
+        // inheritance, tick recovery) must stay present.
+        let cargo = include_str!("../Cargo.toml");
+        let profile = cargo
+            .split("[profile.release]")
+            .nth(1)
+            .expect("release profile present");
+        let setting = |want: &str| {
+            profile.lines().any(|l| l.trim() == want)
+        };
+        assert!(setting("panic = \"unwind\""),
+            "release profile must unwind");
+        assert!(!setting("panic = \"abort\""),
+            "release profile must not abort");
+        let src = include_str!("server.rs");
+        for seam in [
+            "world.set_fatal_generation_handler(Arc::new(",
+            "fn shutdown_after_fatal_panic(&mut self",
+            "game.shutdown_after_fatal_panic(",
+            "self.report_fatal_generation(format!(",
+        ] {
+            assert!(src.contains(seam), "missing {seam}");
+        }
+        let mw = include_str!("multiworld.rs");
+        for seam in [
+            "self.main_world.fatal_generation_handler()",
+            "with_fatal_generation_suppressed(",
+        ] {
+            assert!(mw.contains(seam), "missing {seam}");
+        }
+    }
 }
 
 #[cfg(all(test, feature = "core-tests"))]
@@ -4704,7 +5030,15 @@ struct Shared {
     /// Connected per-peer sockets (also used for ping/OCR replies
     /// before a session exists); a receiver task per socket forwards
     /// datagrams back into the demux loop.
-    peers: DashMap<SocketAddr, PeerSocket>,
+    /// Value: socket + last-use millis, so idle
+    /// shared-socket entries (no receiver task to
+    /// expire them) can be swept; see
+    /// `sweep_stale_peers`. Bounded by `peer_cap`.
+    peers: DashMap<SocketAddr, (PeerSocket, u64)>,
+    /// Serialises OCR2 session admission (cap check
+    /// + session insert) across the v4/v6 demux
+    /// loops, so the session caps hold exactly.
+    admission_lock: Mutex<()>,
     online: AtomicU32,
     /// `server.ping` gate for socket_task: true while any
     /// enabled plugin listens (before or after). Refreshed
@@ -6501,6 +6835,7 @@ pub fn start_server(mut config: Config) -> std::io::Result<ServerHandle> {
         sessions: DashMap::new(),
         next_session_gen: AtomicU64::new(1),
         peers: DashMap::new(),
+        admission_lock: Mutex::new(()),
         online: AtomicU32::new(0),
         ping_listeners: AtomicBool::new(false),
         ping_inflight: std::sync::atomic::AtomicUsize::new(0),
@@ -6514,6 +6849,34 @@ pub fn start_server(mut config: Config) -> std::io::Result<ServerHandle> {
         game_tx: game_tx.clone(),
         _instance_lock: instance_lock,
     });
+    // P0 reliability: a fatal generation failure (strict
+    // engine refusal / worldgen panic on any generation
+    // thread) requests graceful shutdown -- the tick
+    // loop's stopping path saves the snapshot and
+    // disconnects players -- instead of aborting the
+    // process with no save. Installed before the tick,
+    // warmup and network threads spawn; multiworld
+    // extra worlds inherit this handler from the main
+    // world. First reason wins; an operator stop already
+    // in flight is never overwritten.
+    {
+        let stop_shared = shared.clone();
+        world.set_fatal_generation_handler(Arc::new(
+            move |msg: String| {
+                if let Ok(mut slot) =
+                    stop_shared.shutdown_reason.lock()
+                {
+                    if slot.is_none() {
+                        *slot = Some(format!(
+                            "fatal world generation failure: \
+                             {msg}"));
+                    }
+                }
+                stop_shared.stopping
+                    .store(true, Ordering::SeqCst);
+            },
+        ));
+    }
 
     // Bind synchronously so callers learn the real port (0 = ephemeral).
     let std_sock = bind_main_socket(&bind_ip, bind_port)?;
@@ -6548,8 +6911,37 @@ pub fn start_server(mut config: Config) -> std::io::Result<ServerHandle> {
         std::thread::Builder::new()
             .name("velors-tick".into())
             .spawn(move || {
-                let mut game = Game::new(shared.clone(), world, entity_pool);
-                game.run(game_rx);
+                // P0 reliability: a panic on the tick thread
+                // (e.g. a fatal generation refusal while
+                // materialising/streaming) must not leave a
+                // zombie process -- net thread up, tick
+                // dead, stopping never set, no save. Catch
+                // it, run the minimal shutdown (snapshot +
+                // disconnects, itself panic-guarded), and
+                // flip stopping so run_server returns.
+                let mut game = match std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        Game::new(shared.clone(), world, entity_pool)
+                    })) {
+                    Ok(game) => game,
+                    Err(payload) => {
+                        log_line(format!(
+                            "[!] tick thread panicked during \
+                             startup: {}; shutting down",
+                            panic_payload_message(&payload)));
+                        shared.stopping
+                            .store(true, Ordering::SeqCst);
+                        return;
+                    }
+                };
+                let result = std::panic::catch_unwind(
+                    std::panic::AssertUnwindSafe(|| {
+                        game.run(game_rx)
+                    }));
+                if let Err(payload) = result {
+                    game.shutdown_after_fatal_panic(
+                        &panic_payload_message(&payload));
+                }
             })
             .expect("spawn tick thread");
     }
@@ -6732,6 +7124,71 @@ fn make_peer_socket(
 }
 
 
+/// Hard cap on live sessions (authenticated or not).
+/// Every OCR2 used to spawn a session task, a
+/// Connection, a Player and (on Unix) a connected
+/// UDP socket with no bound at all, so a spoofed-
+/// source flood exhausted FDs/memory long before
+/// max-players (checked only at Login) mattered.
+/// The cap scales with max-players (joining players
+/// in flight plus the online set) with a floor for
+/// small servers and a ceiling so a large
+/// max-players cannot promise unbounded FDs.
+fn session_cap(max_players: u32) -> usize {
+    (max_players as usize)
+        .saturating_mul(4)
+        .clamp(64, 2048)
+}
+
+/// Per-source-IP session cap. Generous enough for
+/// an authenticating proxy, behind which every
+/// online player legitimately shares one address
+/// (max-players of them, plus joiners in flight),
+/// while still bounding a single-source flood.
+fn per_ip_session_cap(max_players: u32) -> usize {
+    (max_players as usize)
+        .saturating_add(32)
+        .clamp(32, 1024)
+}
+
+/// Cap on cached per-peer sockets. Ping/OCR1 from a
+/// stranger creates one before any session exists;
+/// past the cap replies go out on the shared socket
+/// uncached instead of allocating another FD/task.
+fn peer_cap(max_players: u32) -> usize {
+    session_cap(max_players).saturating_mul(2)
+}
+
+/// May a new session for this address be admitted?
+/// A rejoin from an address that already holds a
+/// session always may (it supersedes, net zero);
+/// otherwise both caps must have room.
+fn session_admission_allowed(
+    existing_same_addr: bool,
+    total_sessions: usize,
+    same_ip_sessions: usize,
+    max_players: u32,
+) -> bool {
+    existing_same_addr
+        || (total_sessions < session_cap(max_players)
+            && same_ip_sessions
+                < per_ip_session_cap(max_players))
+}
+
+/// Drop cached peer entries that have no session
+/// and have been idle past the receiver-task
+/// lifetime. Connected peers expire through their
+/// receiver task; this sweep is what bounds the
+/// shared-socket entries (Windows/IPv6/bind
+/// failure), which previously leaked forever.
+fn sweep_stale_peers(shared: &Shared, now_ms: u64) {
+    shared.peers.retain(|addr, (peer, last_used_ms)| {
+        shared.sessions.contains_key(addr)
+            || matches!(peer, PeerSocket::Connected(_))
+            || now_ms.saturating_sub(*last_used_ms) <= 60_000
+    });
+}
+
 /// Cached per-peer socket + receiver task forwarding its datagrams
 /// to the demux loop. Receiver exits after 60s idle with no session.
 fn get_or_create_peer(
@@ -6740,11 +7197,23 @@ fn get_or_create_peer(
     peer_tx: &flume::Sender<(SocketAddr, Vec<u8>)>,
     addr: SocketAddr,
 ) -> PeerSocket {
-    if let Some(peer) = shared.peers.get(&addr) {
-        return peer.clone();
+    let now_ms = (monotonic_now() * 1000.0) as u64;
+    if let Some(mut peer) = shared.peers.get_mut(&addr) {
+        peer.1 = now_ms;
+        return peer.0.clone();
+    }
+    let max_players =
+        shared.config.read().unwrap().max_players;
+    if shared.peers.len() >= peer_cap(max_players) {
+        // Bounded: answer on the shared socket
+        // without caching (no new FD, no receiver
+        // task, no table entry to leak). A session
+        // admitted later still works through the
+        // main-socket demux by address.
+        return PeerSocket::Shared(main.clone(), addr);
     }
     let peer = make_peer_socket(main, addr);
-    shared.peers.insert(addr, peer.clone());
+    shared.peers.insert(addr, (peer.clone(), now_ms));
     if let PeerSocket::Connected(sock) = &peer {
         let sock = sock.clone();
         let shared = shared.clone();
@@ -6956,6 +7425,10 @@ async fn socket_task(
     // socket buffer instead of growing memory.
     let (peer_tx, peer_rx) =
         flume::bounded::<(SocketAddr, Vec<u8>)>(4096);
+    // Bounds the shared-socket peer entries, which
+    // have no receiver task to expire them.
+    let mut peer_sweep =
+        tokio::time::interval(Duration::from_secs(30));
     let mut buf = vec![0u8; 65535];
     loop {
         if shared.stopping.load(Ordering::SeqCst) {
@@ -6969,6 +7442,12 @@ async fn socket_task(
             r = peer_rx.recv_async() => match r {
                 Ok(v) => (v.1, v.0),
                 Err(_) => return,
+            },
+            _ = peer_sweep.tick() => {
+                sweep_stale_peers(
+                    &shared,
+                    (monotonic_now() * 1000.0) as u64);
+                continue;
             },
         };
         if data_owned.is_empty() {
@@ -7062,6 +7541,20 @@ async fn socket_task(
             continue;
         }
         if let Some(outcome) = shared.raknet.handle_offline_outcome(data, addr, &motd) {
+            // P1-1: bound pre-login sessions. max-players is
+            // only checked at Login, so without this a flood
+            // of OCR2 from spoofed addresses spawned a task,
+            // a peer socket and a Player per address until
+            // the session timeout. A known address (rejoin /
+            // retransmit) is never refused by the cap.
+            if outcome.new_connection.is_some()
+                && !shared.sessions.contains_key(&addr)
+                && shared.sessions.len()
+                    >= session_cap(
+                        shared.config.read().unwrap().max_players)
+            {
+                continue;
+            }
             let peer = if let Some(new) = outcome.new_connection {
                 // Duplicate OCR2: reuse the existing session
                 // ONLY for a retransmit of the same handshake
@@ -7088,21 +7581,49 @@ async fn socket_task(
                     ))
                     .unwrap_or(false);
                 if reuse {
-                    shared.sessions.get(&addr)
+                    Some(shared.sessions.get(&addr)
                         .map(|handle| handle.peer.clone())
                         .unwrap_or_else(|| get_or_create_peer(
-                            &sock, &shared, &peer_tx, addr))
+                            &sock, &shared, &peer_tx, addr)))
                 } else {
-                    spawn_session(&sock, &shared, &game_tx, &peer_tx, new.addr, new.mtu, new.client_guid)
+                    // Session admission caps (global +
+                    // per-IP): checked and inserted
+                    // under one lock so the v4/v6 demux
+                    // loops cannot both take the last
+                    // slot. Refusal drops the OCR2
+                    // reply entirely -- no session, no
+                    // peer socket, no Player -- and the
+                    // client retries its handshake.
+                    let _admission = shared
+                        .admission_lock.lock().unwrap();
+                    let max_players = shared.config
+                        .read().unwrap().max_players;
+                    let same_ip = shared.sessions.iter()
+                        .filter(|entry| {
+                            entry.key().ip() == addr.ip()
+                        })
+                        .count();
+                    if session_admission_allowed(
+                        shared.sessions.contains_key(&addr),
+                        shared.sessions.len(),
+                        same_ip,
+                        max_players,
+                    ) {
+                        Some(spawn_session(&sock, &shared, &game_tx, &peer_tx, new.addr, new.mtu, new.client_guid))
+                    } else {
+                        None
+                    }
                 }
             } else if let Some(handle) = shared.sessions.get(&addr) {
-                handle.peer.clone()
+                Some(handle.peer.clone())
             } else {
                 // Ping / OCR1 from a stranger: cached connected
                 // socket (reused when the session spawns).
-                get_or_create_peer(&sock, &shared, &peer_tx, addr)
+                Some(get_or_create_peer(&sock, &shared, &peer_tx, addr))
             };
-            peer.send(&outcome.response).await;
+            if let Some(peer) = peer {
+                peer.send(&outcome.response).await;
+            }
         }
     }
 }
@@ -7178,6 +7699,55 @@ fn spawn_session(
 /// retransmits the handshake within seconds; past this
 /// the handshake is stale and starts a new session.
 const OCR2_REUSE_WINDOW_MS: u64 = 15_000;
+
+/// P1-6: inbound chat / player-command length bounds
+/// (chars). Console/RCON/plugin dispatch are operator
+/// paths and keep their own limits.
+const MAX_CHAT_CHARS: usize = 512;
+const MAX_COMMAND_CHARS: usize = 4096;
+
+/// P1-3 token bucket (packets + bytes) for one session's
+/// inbound game packets; see `session_task`.
+struct InboundBudget {
+    packets: f64,
+    bytes: f64,
+    last: f64,
+}
+
+impl InboundBudget {
+    const PACKET_BURST: f64 = 2_000.0;
+    const PACKETS_PER_SEC: f64 = 500.0;
+    const BYTE_BURST: f64 = 8.0 * 1024.0 * 1024.0;
+    const BYTES_PER_SEC: f64 = 2.0 * 1024.0 * 1024.0;
+
+    fn new(now: f64) -> Self {
+        Self {
+            packets: Self::PACKET_BURST,
+            bytes: Self::BYTE_BURST,
+            last: now,
+        }
+    }
+
+    /// Charge one datagram's released packets; false =
+    /// over budget (caller disconnects the session).
+    fn admit(&mut self, packets: usize, bytes: usize, now: f64) -> bool {
+        let elapsed = (now - self.last).max(0.0);
+        self.last = now;
+        self.packets = (self.packets
+            + elapsed * Self::PACKETS_PER_SEC)
+            .min(Self::PACKET_BURST);
+        self.bytes = (self.bytes + elapsed * Self::BYTES_PER_SEC)
+            .min(Self::BYTE_BURST);
+        if packets as f64 > self.packets
+            || bytes as f64 > self.bytes
+        {
+            return false;
+        }
+        self.packets -= packets as f64;
+        self.bytes -= bytes as f64;
+        true
+    }
+}
 
 /// May a duplicate OCR2 reuse the existing session instead
 /// of spawning a new Connection? Only a retransmit of the
@@ -8061,6 +8631,88 @@ fn login_allowed(phase: PlayerStateKind) -> bool {
     phase == PlayerStateKind::Login
 }
 
+/// Central per-phase packet allowlist, enforced in
+/// `handle_game_packet_inner` before dispatch.
+/// Only RequestNetworkSettings/Login and the
+/// resource-pack/chunk-radius arms used to check
+/// the phase; every gameplay handler (chat, move,
+/// auth input, block actions, inventory, commands,
+/// forms) ran for a session that had merely
+/// completed the RakNet handshake and never sent
+/// Login -- bypassing bans, whitelist, max-players
+/// and identity entirely. Now a packet is only
+/// dispatched in a phase where a real client may
+/// send it; everything else is dropped before any
+/// handler (or plugin raw-packet event) sees it.
+/// Play is reached only through Login -> Packs ->
+/// Spawn -> SetLocalPlayerAsInitialized with
+/// `spawned` set, so Play-only gameplay also
+/// implies an identified, spawned player. The
+/// three post-handshake exceptions are inert:
+/// ClientCacheStatus is parse-and-drop,
+/// NetworkStackLatency only echoes its timestamp,
+/// and ServerboundLoadingScreen only touches
+/// dimension-change state that is unset before
+/// Spawn.
+fn packet_allowed_in_phase(
+    phase: PlayerStateKind,
+    pid: u64,
+) -> bool {
+    match phase {
+        PlayerStateKind::Raknet => {
+            pid == PK_REQUEST_NETWORK_SETTINGS
+        }
+        PlayerStateKind::Login => matches!(
+            pid,
+            PK_LOGIN
+                | PK_CLIENT_CACHE_STATUS
+                | PK_NETWORK_STACK_LATENCY
+        ),
+        PlayerStateKind::Packs => matches!(
+            pid,
+            PK_RESOURCE_PACK_CHUNK_REQUEST
+                | PK_RESOURCE_PACK_CLIENT_RESPONSE
+                | PK_CLIENT_CACHE_STATUS
+                | PK_NETWORK_STACK_LATENCY
+        ),
+        PlayerStateKind::Spawn => matches!(
+            pid,
+            PK_REQUEST_CHUNK_RADIUS
+                | PK_SET_LOCAL_PLAYER_AS_INITIALIZED
+                | PK_CLIENT_CACHE_STATUS
+                | PK_NETWORK_STACK_LATENCY
+                | PK_SERVERBOUND_LOADING_SCREEN
+        ),
+        // Play: gameplay plus the join tail, but
+        // never a second handshake -- a duplicate
+        // Login/RequestNetworkSettings/resource-pack
+        // response mid-game is dropped here as well
+        // as by the per-arm guards.
+        PlayerStateKind::Play => !matches!(
+            pid,
+            PK_REQUEST_NETWORK_SETTINGS
+                | PK_LOGIN
+                | PK_RESOURCE_PACK_CHUNK_REQUEST
+                | PK_RESOURCE_PACK_CLIENT_RESPONSE
+        ),
+    }
+}
+
+/// Login names are claimed, not verified (offline
+/// mode), but they are broadcast, logged and used
+/// as record/ops keys, so bound them: 1-32 chars,
+/// no control/format characters, no surrounding
+/// whitespace. Real gamertags and offline names
+/// pass unchanged.
+fn valid_login_username(name: &str) -> bool {
+    !name.is_empty()
+        && name.chars().count() <= 32
+        && name.trim() == name
+        && !name.chars().any(|c| {
+            c.is_control() || c == '\u{00a7}'
+        })
+}
+
 /// BH-laneE/H/G2: next outbound to send. A gate-ready heavy
 /// batch jumps ahead of queued chunk-stream batches only
 /// (never past a critical batch or a control entry,
@@ -8393,6 +9045,18 @@ async fn session_task(
     // service inbound/tick before sending more.
     let mut outbound_streak: u32 = 0;
     const MAX_OUTBOUND_STREAK: u32 = 8;
+    // P1-3: per-session inbound game-packet budget. The
+    // game channel is unbounded and one datagram may
+    // release up to raknet's 65_536-packet cap, so a
+    // flooding client could bury the tick thread (and
+    // memory) with queued packets. A real client sends
+    // ~20 auth-input/s plus sparse interactions; this
+    // bucket (burst 2_000, refill 500/s, bytes burst
+    // 8 MiB refill 2 MiB/s for a skin-heavy login) is
+    // far above legitimate play. Exhaustion disconnects
+    // the session instead of silently dropping reliable
+    // packets, which would desync inventory/state.
+    let mut inbound_budget = InboundBudget::new(monotonic_now());
     macro_rules! send_paced {
         ($datagrams:expr) => {
             for d in $datagrams {
@@ -8597,6 +9261,21 @@ async fn session_task(
                 transport.sample(
                     now, conn.unacked_bytes(), 0);
                 send_paced!(conn.take_outgoing());
+                if !inbound_budget.admit(
+                    packets.len(),
+                    packets.iter().map(|p| p.len()).sum(),
+                    now,
+                ) {
+                    log_line(format!(
+                        "[!] {addr} disconnected: inbound \
+                         packet rate over budget"));
+                    let _ = game_tx.try_send(
+                        GameMsg::Disconnected {
+                            addr, session_gen });
+                    remove_session_if_current(
+                        &shared, addr, session_gen);
+                    return;
+                }
                 for pkt in packets {
                     let _ = game_tx.try_send(GameMsg::Packet {
                         addr, packet: pkt, session_gen });
@@ -20026,6 +20705,64 @@ impl Game {
         }
     }
 
+    /// Minimal shutdown after a tick-thread panic (P0
+    /// reliability): the normal stopping path in `run`
+    /// never gets another iteration, so save the
+    /// snapshot and disconnect players here, each step
+    /// panic-guarded (state may be mid-tick; a poisoned
+    /// lock must not turn recovery into a second fatal
+    /// panic), then flip `stopping` so `run_server`
+    /// returns instead of leaving a zombie process.
+    /// Plugin shutdown events are deliberately not
+    /// fired: plugin state is exactly what may be
+    /// inconsistent, and the snapshot/disconnect are
+    /// the parts that protect player data.
+    fn shutdown_after_fatal_panic(&mut self, cause: &str) {
+        log_line(format!(
+            "[!] tick thread panicked: {cause}; saving \
+             snapshot and shutting down (no fallback \
+             generation was served)"));
+        if let Ok(mut slot) =
+            self.shared.shutdown_reason.lock()
+        {
+            if slot.is_none() {
+                *slot = Some(format!(
+                    "fatal tick-thread panic: {cause}"));
+            }
+        }
+        // Set stopping first: generation threads that
+        // are still running see the shutdown request
+        // even if the save below hangs or panics.
+        self.shared.stopping.store(true, Ordering::SeqCst);
+        let save = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                if self.config().save_on_shutdown {
+                    self.write_snapshot("shutdown");
+                }
+            }));
+        if save.is_err() {
+            log_line(
+                "[!] snapshot save panicked during fatal \
+                 shutdown; world state may be at the last \
+                 autosave".to_string());
+        }
+        let disconnect = std::panic::catch_unwind(
+            std::panic::AssertUnwindSafe(|| {
+                crate::player::clear_packet_send_intercepts();
+                for player in self.players.values() {
+                    player.send_packet(disconnect_packet(
+                        "Server closed"));
+                    let _ = player.outbound
+                        .try_send(Outbound::Close);
+                }
+            }));
+        if disconnect.is_err() {
+            log_line(
+                "[!] player disconnect panicked during \
+                 fatal shutdown".to_string());
+        }
+    }
+
     fn run(&mut self, game_rx: flume::Receiver<GameMsg>) {
         // Multiworld autoload: build autoload worlds now
         // (before plugins load, so worlds.list is complete
@@ -20922,6 +21659,19 @@ impl Game {
                 return;
             }
         }
+        // Phase gate: drop anything a client may not
+        // send yet (see packet_allowed_in_phase).
+        // A packet for an unknown session is dropped
+        // too instead of reaching handlers that
+        // assume a Player exists.
+        let Some(phase) =
+            self.players.get(&addr).map(|p| p.phase)
+        else {
+            return;
+        };
+        if !packet_allowed_in_phase(phase, pid) {
+            return;
+        }
         // Raw-packet receive event (DataPacketReceiveEvent):
         // native-shaped bytes only (after multi-version
         // translation above), Play phase only (login /
@@ -21083,11 +21833,22 @@ impl Game {
                 }
             }
             PK_RESOURCE_PACK_CLIENT_RESPONSE => {
-                let Some(&status) = payload.first() else { return };
                 // A duplicate COMPLETED must never resend StartGame.
                 let Some(player) = self.players.get(&addr)
                     .filter(|p| p.phase == PlayerStateKind::Packs)
                 else { return };
+                // 2168+ sends the status as a string
+                // discriminator, not a byte; normalise to the
+                // native shape before any status check (the
+                // first byte there is a string length, never
+                // 3/4, so the join stalled in Packs).
+                let protocol = player.adapter.as_ref()
+                    .map(|a| a.protocol()).unwrap_or(PROTOCOL_VERSION);
+                let Some((status, native_payload)) =
+                    multiprotocol::resource_pack_response_native(
+                        protocol, payload)
+                else { return };
+                let payload = &native_payload[..];
                 let pack_id = self.resource_pack.as_ref()
                     .filter(|_| self.pack_transfers.contains_key(&addr))
                     .map(|p| p.id.clone());
@@ -21177,8 +21938,10 @@ impl Game {
                 self.send_chunks(addr, stream_radius as i32);
             }
             PK_SET_LOCAL_PLAYER_AS_INITIALIZED => self.handle_initialized(addr),
-            PK_TEXT => self.handle_chat(addr, payload),
-            PK_MOVE_PLAYER => self.handle_move(addr, payload),
+            PK_TEXT if self.in_play(addr) =>
+                self.handle_chat(addr, payload),
+            PK_MOVE_PLAYER if self.in_play(addr) =>
+                self.handle_move(addr, payload),
             PK_PLAYER_AUTH_INPUT => self.handle_auth_input(addr, payload),
             // Lane 34: RiderJump (charged horse jump release,
             // legacy packet; LE f32 strength 0..1).
@@ -21193,7 +21956,8 @@ impl Game {
                 }
             }
             PK_REQUEST_ABILITY => self.handle_request_ability(addr, payload),
-            PK_COMMAND_REQUEST => self.handle_command_request(addr, payload),
+            PK_COMMAND_REQUEST if self.in_play(addr) =>
+                self.handle_command_request(addr, payload),
             PK_MODAL_FORM_RESPONSE => {
                 // Plugin form answer (gated: no pending forms =
                 // no parse cost / no snapshot).
@@ -21211,9 +21975,11 @@ impl Game {
                     }
                 }
             }
-            PK_ITEM_STACK_REQUEST => self.handle_item_stack_request(addr, payload),
+            PK_ITEM_STACK_REQUEST if self.in_play(addr) =>
+                self.handle_item_stack_request(addr, payload),
             PK_BOOK_EDIT => self.handle_book_edit(addr, payload),
-            PK_INVENTORY_TRANSACTION => self.handle_inventory_transaction(addr, payload),
+            PK_INVENTORY_TRANSACTION if self.in_play(addr) =>
+                self.handle_inventory_transaction(addr, payload),
             PK_PLAYER_HOTBAR => {
                 if let Ok(hotbar) = parse_player_hotbar(payload) {
                     if hotbar.selected_slot <= 8 {
@@ -21497,8 +22263,25 @@ impl Game {
                 .str_or("display_name", &info.username)
                 .to_string();
             if !name.trim().is_empty() {
-                info.username = name;
+                info.username = crate::packets::sanitize_username(&name);
             }
+        }
+        // Trusted-proxy mode (opt-in): when the
+        // operator lists proxy addresses, only those
+        // may log players in, so the forwarded
+        // identity cannot be spoofed by connecting
+        // directly. Empty list = plain offline mode,
+        // unchanged.
+        if !self.config().proxy_login_allowed(addr.ip()) {
+            log_line(format!(
+                "[!] login refused from {addr}: not a trusted proxy address"));
+            self.disconnect(addr,
+                "This server only accepts connections through its proxy");
+            return;
+        }
+        if !valid_login_username(&info.username) {
+            self.disconnect(addr, "Invalid username");
+            return;
         }
         let uname = info.username.to_lowercase();
         if let Some(reason) = self.bans.get(&uname).cloned() {
@@ -21532,9 +22315,18 @@ impl Game {
         // session immediately. Otherwise the ghost counts for
         // max-players, night-skip and teleport selectors until
         // its socket timeout.
+        // Identity is assigned at the end of Login
+        // (phase Packs on), so a same-name session
+        // still joining counts too: two concurrent
+        // sessions must never both load/save the
+        // same player record.
         let duplicates: Vec<SocketAddr> = self.players.iter()
             .filter(|(a, p)| **a != addr
-                && (p.initialized || p.spawned)
+                && matches!(
+                    p.phase,
+                    PlayerStateKind::Packs
+                        | PlayerStateKind::Spawn
+                        | PlayerStateKind::Play)
                 && p.username().eq_ignore_ascii_case(&info.username))
             .map(|(a, _)| *a)
             .collect();
@@ -21782,7 +22574,16 @@ impl Game {
         };
         // PocketMine PreSpawn order: StartGame, then
         // ItemRegistry (>=776), then actor identifiers.
-        let mut packets: Vec<Vec<u8>> = vec![start_game];
+        // Exception from 2193: JigsawStructureData must
+        // arrive before StartGame or the client disconnects
+        // (MissingStructureData) before spawning.
+        let mut packets: Vec<Vec<u8>> = Vec::new();
+        if let Some(jigsaw) =
+            multiprotocol::jigsaw_structure_data_packet_for(protocol)
+        {
+            packets.push(jigsaw);
+        }
+        packets.push(start_game);
         if let Some(registry_packet) =
             multiprotocol::item_registry_packet_for(protocol)
         {
@@ -22426,6 +23227,9 @@ mod chunk_stream_tests {
         is_heavy_join_batch, purge_heavy_outbound,
         queue_outbound, queue_session_close,
         login_allowed, ocr2_reuse_allowed,
+        packet_allowed_in_phase, valid_login_username,
+        session_cap, per_ip_session_cap, peer_cap,
+        session_admission_allowed,
         ping_rate_decision, sanitize_ping_motd,
         PING_DISPATCH_PER_SEC,
         request_network_settings_allowed, session_gen_is_current,
@@ -23323,6 +24127,95 @@ mod chunk_stream_tests {
         ] {
             assert!(!login_allowed(phase));
         }
+        // Phase gate: gameplay is Play-only. A
+        // session that never sent Login (Raknet) or
+        // is still joining (Login/Packs/Spawn) cannot
+        // chat, move, use items or run commands.
+        use PlayerStateKind::*;
+        for pid in [
+            super::PK_TEXT,
+            super::PK_MOVE_PLAYER,
+            super::PK_PLAYER_AUTH_INPUT,
+            super::PK_COMMAND_REQUEST,
+            super::PK_ITEM_STACK_REQUEST,
+            super::PK_INVENTORY_TRANSACTION,
+            super::PK_PLAYER_ACTION,
+            super::PK_INTERACT,
+            super::PK_MODAL_FORM_RESPONSE,
+            super::PK_EMOTE,
+        ] {
+            for phase in [Raknet, Login, Packs, Spawn] {
+                assert!(
+                    !packet_allowed_in_phase(phase, pid),
+                    "pid {pid} allowed in {phase:?}");
+            }
+            assert!(packet_allowed_in_phase(Play, pid));
+        }
+        // Handshake packets only in their own phase.
+        assert!(packet_allowed_in_phase(
+            Raknet, super::PK_REQUEST_NETWORK_SETTINGS));
+        assert!(!packet_allowed_in_phase(
+            Login, super::PK_REQUEST_NETWORK_SETTINGS));
+        assert!(packet_allowed_in_phase(
+            Login, super::PK_LOGIN));
+        assert!(!packet_allowed_in_phase(
+            Raknet, super::PK_LOGIN));
+        assert!(!packet_allowed_in_phase(
+            Play, super::PK_LOGIN));
+        assert!(packet_allowed_in_phase(
+            Packs, super::PK_RESOURCE_PACK_CLIENT_RESPONSE));
+        assert!(!packet_allowed_in_phase(
+            Spawn, super::PK_RESOURCE_PACK_CLIENT_RESPONSE));
+        assert!(packet_allowed_in_phase(
+            Spawn, super::PK_REQUEST_CHUNK_RADIUS));
+        assert!(packet_allowed_in_phase(
+            Spawn,
+            super::PK_SET_LOCAL_PLAYER_AS_INITIALIZED));
+        assert!(!packet_allowed_in_phase(
+            Packs, super::PK_REQUEST_CHUNK_RADIUS));
+        // Inert post-handshake packets stay allowed
+        // so a real client is never desynced by them.
+        assert!(packet_allowed_in_phase(
+            Login, super::PK_CLIENT_CACHE_STATUS));
+        assert!(packet_allowed_in_phase(
+            Spawn, super::PK_SERVERBOUND_LOADING_SCREEN));
+        assert!(!packet_allowed_in_phase(
+            Raknet, super::PK_CLIENT_CACHE_STATUS));
+        // Unknown ids are dropped pre-Play, ignored
+        // in Play exactly as before.
+        assert!(!packet_allowed_in_phase(Raknet, 0x3ff));
+        assert!(packet_allowed_in_phase(Play, 0x3ff));
+        // Username bounds: real names pass, control /
+        // format / overlong / padded names do not.
+        assert!(valid_login_username("EXBYPIXEL"));
+        assert!(valid_login_username("Zuri"));
+        assert!(valid_login_username("a b_c-1"));
+        assert!(!valid_login_username(""));
+        assert!(!valid_login_username(" padded"));
+        assert!(!valid_login_username("bad\nname"));
+        assert!(!valid_login_username("\u{00a7}cRed"));
+        assert!(!valid_login_username(&"x".repeat(33)));
+        assert!(valid_login_username(&"x".repeat(32)));
+        // Session/peer caps: bounded at every
+        // max-players, proxy-friendly per-IP room.
+        assert_eq!(session_cap(10), 64);
+        assert_eq!(session_cap(100), 400);
+        assert_eq!(session_cap(1000), 2048);
+        assert_eq!(per_ip_session_cap(10), 42);
+        assert_eq!(per_ip_session_cap(1000), 1024);
+        assert_eq!(peer_cap(10), 128);
+        assert!(session_admission_allowed(
+            false, 0, 0, 10));
+        assert!(!session_admission_allowed(
+            false, session_cap(10), 0, 10),
+            "global cap refuses new sessions");
+        assert!(!session_admission_allowed(
+            false, 0, per_ip_session_cap(10), 10),
+            "per-IP cap refuses new sessions");
+        assert!(session_admission_allowed(
+            true, session_cap(10),
+            per_ip_session_cap(10), 10),
+            "same-addr rejoin supersedes at the cap");
         // OCR2 reuse: only pre-established, fresh, same
         // guid/mtu retransmits.
         assert!(ocr2_reuse_allowed(7, 1400, 1000, false, 7, 1400, 2000));
@@ -23335,6 +24228,17 @@ mod chunk_stream_tests {
         assert!(!ocr2_reuse_allowed(
             7, 1400, 1000, false, 7, 1400, 1000 + 15_001),
             "stale handshake is a new connection");
+        // P1-3 budget: burst admitted, flood refused,
+        // refill over time readmits.
+        let mut budget = InboundBudget::new(0.0);
+        assert!(budget.admit(2000, 1024, 0.0));
+        assert!(!budget.admit(1, 1, 0.0),
+            "packet burst exhausted");
+        assert!(budget.admit(500, 1, 1.0),
+            "1s refill readmits 500 packets");
+        let mut bytes = InboundBudget::new(0.0);
+        assert!(!bytes.admit(1, 9 * 1024 * 1024, 0.0),
+            "byte burst exceeded");
         // server.ping admission: fixed 1s window, hard cap,
         // rollover resets (flood excess answers vanilla in
         // socket_task, never queues on the game thread).
@@ -24269,9 +25173,41 @@ fn dist3(a: Vec3, b: Vec3) -> f32 {
 // ---------------------------------------------------------------------------
 
 impl Game {
+    /// P1-5: gameplay packets (chat, commands, legacy
+    /// movement, inventory) only in Play phase. Before
+    /// this gate a session that had not even logged in
+    /// could broadcast chat under an empty name and run
+    /// non-op commands, because the Player row exists
+    /// from NewSession. Join-phase packets keep their
+    /// own phase guards above.
+    fn in_play(&self, addr: SocketAddr) -> bool {
+        self.players.get(&addr)
+            .map(|p| p.phase == PlayerStateKind::Play)
+            .unwrap_or(false)
+    }
+
     fn handle_chat(&mut self, addr: SocketAddr, payload: &[u8]) {
         let Ok(msg) = parse_text(payload) else { return };
-        let message = msg.message;
+        // P1-6: bound chat/command length and strip
+        // control characters. The string was bounded
+        // only by the 16 MiB batch cap and then
+        // broadcast to every player and written to the
+        // log verbatim (amplification + log injection
+        // via embedded newlines). Vanilla chat is far
+        // under 512 chars; slash commands get the wider
+        // command bound. Overlong input is dropped, not
+        // truncated into a different command.
+        let message: String = msg.message.chars()
+            .filter(|c| !c.is_control())
+            .collect();
+        let limit = if message.trim_start().starts_with('/') {
+            MAX_COMMAND_CHARS
+        } else {
+            MAX_CHAT_CHARS
+        };
+        if message.chars().count() > limit {
+            return;
+        }
         if message.trim().is_empty() {
             return;
         }
@@ -24340,11 +25276,26 @@ impl Game {
         ) else {
             return;
         };
+        // P1-4: legacy MovePlayer took the client position
+        // verbatim -- NaN/Inf poisoned physics, chunk
+        // streaming and the saved record, and any finite
+        // value was an unbounded teleport. Same finite +
+        // world-bound rule PlayerAuthInput / player.rs
+        // already apply; rotation wrapped/clamped alike.
+        if ![x, y, z, pitch, yaw, head_yaw]
+            .iter()
+            .all(|v| v.is_finite() && v.abs() <= 30_000_000.0)
+        {
+            return;
+        }
         if let Some(player) = self.players.get_mut(&addr) {
+            if player.dead {
+                return;
+            }
             player.state.position = (x, y - EYE_HEIGHT, z);
-            player.state.pitch = pitch;
-            player.state.yaw = yaw;
-            player.state.head_yaw = head_yaw;
+            player.state.pitch = pitch.clamp(-90.0, 90.0);
+            player.state.yaw = yaw.rem_euclid(360.0);
+            player.state.head_yaw = head_yaw.rem_euclid(360.0);
         }
         self.broadcast_movement(addr, false);
     }
@@ -25282,6 +26233,18 @@ impl Game {
         self.handle_auth_tail(addr, &inp);
     }
 
+    /// May this player modify inventory/container contents?
+    /// False for spectators (and unknown players). Every
+    /// stack-request entry point gates on this: standalone
+    /// ItemStackRequest, the PlayerAuthInput-embedded form,
+    /// and (defense in depth) apply_stack_requests /
+    /// handle_station_request themselves, so no present or
+    /// future caller can move items for a spectator.
+    fn player_can_modify_inventory(&self, addr: SocketAddr) -> bool {
+        stack_request_allowed(
+            self.players.get(&addr).map(|p| p.state.gamemode))
+    }
+
     /// Interactions packed into PlayerAuthInput, PocketMine order:
     /// use-item, item stack request, block actions last.
     fn handle_auth_tail(&mut self, addr: SocketAddr, inp: &PlayerAuthInput) {
@@ -25299,20 +26262,34 @@ impl Game {
             }
         }
         if let Some(request) = &inp.item_stack_request {
-            let request = request.clone();
-            // Station actions embedded in auth input: packets.rs
-            // collapsed them to Noop (recipe id / loom pattern
-            // lost), but rename filter strings survive, and
-            // grindstone/loom need no id. Enchant option choice
-            // needs the recipe id, which only the standalone
-            // ItemStackRequest packet path preserves.
-            let raw = raw_from_parsed(&request);
-            if raw.special().is_some()
-                && self.handle_station_request(addr, &raw)
-            {
-                // handled
+            // Spectator gate (audit P0-5): the standalone
+            // ItemStackRequest handler refuses spectators,
+            // but a stack/station request embedded in
+            // PlayerAuthInput reached apply_stack_requests /
+            // handle_station_request ungated, so a spectator
+            // with a container/station open could move items
+            // out or take station outputs. Same refusal as
+            // the standalone path, plus container resync.
+            if !self.player_can_modify_inventory(addr) {
+                self.sync_inventory(addr);
+                self.sync_container(addr);
             } else {
-                self.apply_stack_requests(addr, &[request]);
+                let request = request.clone();
+                // Station actions embedded in auth input:
+                // packets.rs collapsed them to Noop (recipe
+                // id / loom pattern lost), but rename filter
+                // strings survive, and grindstone/loom need
+                // no id. Enchant option choice needs the
+                // recipe id, which only the standalone
+                // ItemStackRequest packet path preserves.
+                let raw = raw_from_parsed(&request);
+                if raw.special().is_some()
+                    && self.handle_station_request(addr, &raw)
+                {
+                    // handled
+                } else {
+                    self.apply_stack_requests(addr, &[request]);
+                }
             }
         }
         for action in &inp.block_actions {
@@ -26094,6 +27071,15 @@ impl Game {
     }
 
     fn apply_stack_requests(&mut self, addr: SocketAddr, requests: &[StackRequest]) {
+        // Spectator gate (audit P0-5), defense in depth:
+        // both packet entry points already refuse, but this
+        // funnel must never move items for a spectator even
+        // if a future caller forgets the check.
+        if !self.player_can_modify_inventory(addr) {
+            self.sync_inventory(addr);
+            self.sync_container(addr);
+            return;
+        }
         // inventory.drag gate (lane 9): a drag/distribute
         // request (cursor stack split over >=2 slots in one
         // ItemStackRequest, inventory::drag_distribution) is
@@ -29235,6 +30221,88 @@ impl Game {
         }
     }
 
+    /// P1-49: curse-of-binding / item_lock gate for the
+    /// container stack path. `info` on the container side
+    /// (or the output preview) is never locked; a player
+    /// slot is judged by the inventory rules, with
+    /// `other` deciding lock_in_inventory's
+    /// leaves-the-inventory test (`None` = drop/destroy,
+    /// always leaves).
+    fn container_move_blocked(
+        &self,
+        addr: SocketAddr,
+        info: SlotInfo,
+        other: Option<SlotInfo>,
+    ) -> bool {
+        if self.is_container_side(addr, info) {
+            return false;
+        }
+        let Some(slot) =
+            inventory::resolve_slot(info.container_id, info.slot)
+        else {
+            return false;
+        };
+        let leaves = match other {
+            None => true,
+            Some(other) => self.is_container_side(addr, other)
+                || !inventory::Inventory::slot_in_player_inventory(
+                    inventory::resolve_slot(
+                        other.container_id, other.slot)),
+        };
+        self.players.get(&addr).is_some_and(|player| {
+            player.inv.slot_move_blocked(slot, leaves)
+        })
+    }
+
+    /// Copy the Game-level side maps (custom name, banner
+    /// patterns, stew flower, shulker contents) from one
+    /// stack id to another: a partial split's fresh id
+    /// otherwise orphans them (P1-46/P1-47).
+    fn copy_item_side_maps(&mut self, from_id: i64, to_id: i64) {
+        if from_id == to_id || from_id == 0 || to_id == 0 {
+            return;
+        }
+        if let Some(v) = self.item_names.get(&from_id).cloned() {
+            self.item_names.insert(to_id, v);
+        }
+        if let Some(v) =
+            self.banner_patterns.get(&from_id).cloned()
+        {
+            self.banner_patterns.insert(to_id, v);
+        }
+        if let Some(v) = self.stew_flowers.get(&from_id).cloned() {
+            self.stew_flowers.insert(to_id, v);
+        }
+        if let Some(v) =
+            self.shulker_contents.get(&from_id).cloned()
+        {
+            self.shulker_contents.insert(to_id, v);
+        }
+    }
+
+    /// Merge identity beyond `same_item` (P1-48): enchant/
+    /// damage side-tables and the Game side maps must match,
+    /// or merging keeps the destination's identity and
+    /// deletes the source's.
+    fn stack_side_equal(
+        &self,
+        addr: SocketAddr,
+        a: &ItemStack,
+        b: &ItemStack,
+    ) -> bool {
+        self.item_names.get(&a.stack_id)
+            == self.item_names.get(&b.stack_id)
+            && self.banner_patterns.get(&a.stack_id)
+                == self.banner_patterns.get(&b.stack_id)
+            && self.stew_flowers.get(&a.stack_id)
+                == self.stew_flowers.get(&b.stack_id)
+            && self.shulker_contents.get(&a.stack_id)
+                == self.shulker_contents.get(&b.stack_id)
+            && self.players.get(&addr).is_some_and(|player| {
+                player.inv.side_data_equal(a, b)
+            })
+    }
+
     fn unified_get(
         &mut self,
         addr: SocketAddr,
@@ -29820,6 +30888,16 @@ impl Game {
                             addr, open.as_ref(), src, dst, count);
                         continue;
                     }
+                    // P1-49: binding/item_lock on either
+                    // player-side end refuses the move
+                    // (mirrors apply_stack_actions).
+                    if self.container_move_blocked(
+                            addr, src, Some(dst))
+                        || self.container_move_blocked(
+                            addr, dst, Some(src))
+                    {
+                        continue;
+                    }
                     let Some(src_stack) =
                         self.unified_get(addr, open.as_ref(), src)
                     else { continue };
@@ -29829,7 +30907,10 @@ impl Game {
                     let dst_stack =
                         self.unified_get(addr, open.as_ref(), dst);
                     if let Some(d) = &dst_stack {
-                        if !d.same_item(&src_stack) {
+                        if !d.same_item(&src_stack)
+                            || !self.stack_side_equal(
+                                addr, d, &src_stack)
+                        {
                             if !is_drag && count >= src_stack.count
                                 && self.unified_can_set(
                                     open.as_ref(), src, Some(d))
@@ -29870,7 +30951,32 @@ impl Game {
                             d.count += moved;
                             d
                         }
-                        None => src_stack.clone_count(moved),
+                        // P1-46: partial split gets a fresh
+                        // id plus copies of the side-tables/
+                        // maps; clone_count kept the source
+                        // id, so the dst write stole the
+                        // remainder's side data (or vice
+                        // versa). Whole moves keep the id.
+                        None => {
+                            let part = inventory::
+                                split_clone_count(
+                                    &src_stack, moved);
+                            if part.stack_id
+                                != src_stack.stack_id
+                            {
+                                if let Some(player) =
+                                    self.players.get_mut(&addr)
+                                {
+                                    player.inv
+                                        .copy_stack_side_data(
+                                            &src_stack, &part);
+                                }
+                                self.copy_item_side_maps(
+                                    src_stack.stack_id,
+                                    part.stack_id);
+                            }
+                            part
+                        }
                     };
                     let mut new_src = src_stack.clone();
                     new_src.count -= moved;
@@ -29953,6 +31059,13 @@ impl Game {
                     let (a, b) = (*src, *dst);
                     touch(&mut touched, a);
                     touch(&mut touched, b);
+                    if self.container_move_blocked(
+                            addr, a, Some(b))
+                        || self.container_move_blocked(
+                            addr, b, Some(a))
+                    {
+                        continue;
+                    }
                     let stack_a =
                         self.unified_get(addr, open.as_ref(), a);
                     let stack_b =
@@ -30031,6 +31144,11 @@ impl Game {
                 }
                 StackAction::Drop { count, src, randomly } => {
                     touch(&mut touched, *src);
+                    if self.container_move_blocked(
+                        addr, *src, None)
+                    {
+                        continue;
+                    }
                     if let Some(stack) =
                         self.unified_get(addr, open.as_ref(), *src)
                     {
@@ -30074,9 +31192,29 @@ impl Game {
                                     addr, open.as_ref(), *src,
                                     rest)
                             {
-                                drops.push((
-                                    stack.clone_count(dropped),
-                                    *randomly));
+                                // P1-46: partial drop gets a
+                                // fresh id + side copies;
+                                // clone_count aliased the
+                                // remainder's id/tables.
+                                let part = inventory::
+                                    split_clone_count(
+                                        &stack, dropped);
+                                if part.stack_id
+                                    != stack.stack_id
+                                {
+                                    if let Some(player) =
+                                        self.players
+                                            .get_mut(&addr)
+                                    {
+                                        player.inv
+                                            .copy_stack_side_data(
+                                                &stack, &part);
+                                    }
+                                    self.copy_item_side_maps(
+                                        stack.stack_id,
+                                        part.stack_id);
+                                }
+                                drops.push((part, *randomly));
                                 if let (Some(xp),
                                         Some(open_ref)) =
                                     (extract_xp, open.as_ref())
@@ -30092,6 +31230,11 @@ impl Game {
                 }
                 StackAction::Destroy { count, src, .. } => {
                     touch(&mut touched, *src);
+                    if self.container_move_blocked(
+                        addr, *src, None)
+                    {
+                        continue;
+                    }
                     if let Some(mut stack) =
                         self.unified_get(addr, open.as_ref(), *src)
                     {
@@ -33266,25 +34409,40 @@ impl Game {
         let Some(plan) = plan else {
             return fail(self);
         };
-        // Return current grid to inventory, then consume plan.
-        let grid_now = self.craft_grid(addr, open.as_ref());
+        // Consume the plan atomically from inventory + grid
+        // BEFORE returning leftover grid items or delivering
+        // output (audit P0-4). The old order returned grid
+        // items with give_or_drop first: with a full
+        // inventory they dropped on the ground, the
+        // inventory-only remove then took nothing, and the
+        // output was still delivered -- a duplication.
+        // Insufficient exact counts consume nothing and
+        // answer with the failure entry.
+        let mut grid_now = self.craft_grid(addr, open.as_ref());
+        let consumed = match self.players.get_mut(&addr) {
+            Some(player) => consume_recipe_book_ingredients(
+                &mut player.inv.inventory,
+                &mut grid_now,
+                &plan.consume),
+            None => false,
+        };
+        if !consumed {
+            return fail(self);
+        }
+        // Leftover grid items (not consumed) go back to the
+        // inventory, dropping only what still does not fit;
+        // craft_stack_to_item keeps bundle/NBT identity the
+        // old name/count/meta reconstruction dropped.
         for (i, cell) in grid_now.iter().enumerate() {
             if let Some(stack) = cell {
-                self.give_or_drop(addr, ItemStack::new(
-                    stack.name.clone(), stack.count, stack.meta));
+                self.give_or_drop(
+                    addr, Self::craft_stack_to_item(stack));
             }
             self.set_craft_grid_cell(addr, open.as_ref(), i, None);
         }
-        for (name, count) in &plan.consume {
-            if let Some(player) = self.players.get_mut(&addr) {
-                remove_item_count(
-                    &mut player.inv.inventory, name, *count);
-            }
-        }
         if auto {
-            let out_stack = ItemStack::new(
-                plan.output.name.clone(), plan.output.count,
-                plan.output.meta);
+            let out_stack =
+                Self::craft_stack_to_item(&plan.output);
             // Suspicious stew via recipe book: flower is
             // the consumed ingredient with a stew effect;
             // register under the output id before giving
@@ -33304,9 +34462,9 @@ impl Game {
             }
             self.give_or_drop(addr, out_stack);
             for remainder in &plan.remainders {
-                self.give_or_drop(addr, ItemStack::new(
-                    remainder.name.clone(), remainder.count,
-                    remainder.meta));
+                self.give_or_drop(
+                    addr,
+                    Self::craft_stack_to_item(remainder));
             }
         } else {
             for (i, cell) in plan.grid_cells.iter().enumerate() {
@@ -33385,6 +34543,17 @@ impl Game {
         addr: SocketAddr,
         request: &RawStackRequest,
     ) -> bool {
+        // Spectator gate (audit P0-5), defense in depth:
+        // station outputs (anvil/grindstone/loom/cartography
+        // /recipe book/...) must never be taken by a
+        // spectator. Returning true = handled (refused), so
+        // the auth-input caller does not fall through to
+        // apply_stack_requests with the same request.
+        if !self.player_can_modify_inventory(addr) {
+            self.sync_inventory(addr);
+            self.sync_container(addr);
+            return true;
+        }
         let Some(special) = request.special().cloned() else {
             return false;
         };
@@ -33842,6 +35011,212 @@ impl Game {
 }
 
 impl Game {
+    /// Piston container follow-through (P0-6/P0-7):
+    /// claim the redstone engine's piston-broken
+    /// container blocks and container relocates and
+    /// apply them to the container store. Broken
+    /// first: a moved container may land in the
+    /// destroyed cell, and its insert must not
+    /// displace the broken block's entity. A
+    /// captured shulker/banner spawns its own
+    /// identity-carrying item here, so the plain
+    /// `Drop` effect the piston emitted for that
+    /// block is removed from `effects` (no dupe);
+    /// other broken kinds keep their block drop and
+    /// spill their contents beside it. Relocates
+    /// apply batch-whole (chain-safe); viewers of a
+    /// moved/broken container are closed, and the
+    /// per-position side maps follow the entity.
+    fn apply_piston_container_moves(
+        &mut self,
+        effects: &mut Vec<BlockEffect>,
+    ) {
+        let broken = self.redstone.take_piston_broken_blocks();
+        let relocates =
+            self.redstone.take_piston_container_relocates();
+        if broken.is_empty() && relocates.is_empty() {
+            return;
+        }
+        let close_viewers = |game: &mut Self,
+                             cpos: containers::BlockPos| {
+            let viewers: Vec<SocketAddr> =
+                game.open_containers.iter()
+                    .filter(|(_, o)| o.pos == cpos)
+                    .map(|(a, _)| *a)
+                    .collect();
+            for viewer in viewers {
+                game.close_current_window(viewer);
+            }
+        };
+        for rec in &broken {
+            let cpos = containers::BlockPos::new(
+                rec.dim, rec.pos.0, rec.pos.1, rec.pos.2);
+            close_viewers(self, cpos);
+            let Some((entity, drops, shulker)) = self.containers
+                .break_block_capture(&cpos, Some(&rec.block))
+            else {
+                continue;
+            };
+            self.container_side
+                .retain(|(_, p, _), _| *p != cpos);
+            self.loot_provenance.remove(&cpos);
+            let centre = [rec.pos.0 as f64 + 0.5,
+                          rec.pos.1 as f64 + 0.5,
+                          rec.pos.2 as f64 + 0.5];
+            for stack in &drops {
+                if resolve_item_name(&stack.name).is_none()
+                    && !multiprotocol::is_original(&stack.name)
+                {
+                    continue;
+                }
+                let (item, side_tree) =
+                    Self::cstack_to_item_fresh(stack);
+                self.register_dropped_side(&item, &side_tree);
+                self.spawn_item_entity(
+                    item, centre, [0.0, 0.15, 0.0], 10,
+                    rec.dim);
+            }
+            // The plain block drop to suppress when a
+            // capture spawns the item itself.
+            let suppress = if let Some((stack, encoded)) = shulker {
+                let (item, side_tree) =
+                    Self::cstack_to_item_fresh(&stack);
+                self.register_dropped_side(&item, &side_tree);
+                self.shulker_contents
+                    .insert(item.stack_id, encoded);
+                self.spawn_item_entity(
+                    item, centre, [0.0, 0.15, 0.0], 10,
+                    rec.dim);
+                Some(rec.block.clone())
+            } else if entity.kind == ContainerKind::Banner {
+                match velors_items::banner_layer::
+                    bedrock_placed_banner_drop(
+                        entity.color, &entity.patterns)
+                {
+                    Some((meta, patterns)) => {
+                        let item = ItemStack::new(
+                            "minecraft:banner", 1, meta);
+                        if !patterns.is_empty() {
+                            self.banner_patterns
+                                .insert(item.stack_id, patterns);
+                        }
+                        self.spawn_item_entity(
+                            item, centre, [0.0, 0.15, 0.0],
+                            10, rec.dim);
+                        Some("minecraft:banner".to_string())
+                    }
+                    None => None,
+                }
+            } else {
+                None
+            };
+            if let Some(item) = suppress {
+                if let Some(idx) = effects.iter().position(|e| {
+                    matches!(e, BlockEffect::Drop {
+                        dim, pos, item: dropped, ..
+                    } if *dim == rec.dim && *pos == rec.pos
+                        && *dropped == item)
+                }) {
+                    effects.remove(idx);
+                }
+            }
+        }
+        // Relocates, one piston batch at a time.
+        let mut start = 0;
+        while start < relocates.len() {
+            let batch_id = relocates[start].batch;
+            let mut end = start + 1;
+            while end < relocates.len()
+                && relocates[end].batch == batch_id
+            {
+                end += 1;
+            }
+            let batch = &relocates[start..end];
+            let pairs: Vec<(containers::BlockPos,
+                            containers::BlockPos)> = batch.iter()
+                .map(|r| (
+                    containers::BlockPos::new(
+                        r.dim, r.from.0, r.from.1, r.from.2),
+                    containers::BlockPos::new(
+                        r.dim, r.to.0, r.to.1, r.to.2),
+                ))
+                .collect();
+            for (from, _) in &pairs {
+                close_viewers(self, *from);
+            }
+            // Side maps follow, chain-safe like the
+            // entities: snapshot-remove every source
+            // before inserting any destination.
+            let provenance: Vec<_> = pairs.iter()
+                .map(|(from, to)| {
+                    (*to, self.loot_provenance.remove(from))
+                })
+                .collect();
+            for (to, value) in provenance {
+                if let Some(value) = value {
+                    self.loot_provenance.insert(to, value);
+                }
+            }
+            let side_keys: Vec<_> = self.container_side.keys()
+                .filter(|(_, p, _)| {
+                    pairs.iter().any(|(from, _)| from == p)
+                })
+                .cloned()
+                .collect();
+            let side: Vec<_> = side_keys.into_iter()
+                .filter_map(|key| {
+                    let to = pairs.iter()
+                        .find(|(from, _)| *from == key.1)
+                        .map(|(_, to)| *to)?;
+                    let value =
+                        self.container_side.remove(&key)?;
+                    Some(((key.0, to, key.2), value))
+                })
+                .collect();
+            for (key, value) in side {
+                self.container_side.insert(key, value);
+            }
+            let displaced =
+                self.containers.relocate_piston_batch(&pairs);
+            for (pos, entity) in displaced {
+                // Stale entity at a destination: spill
+                // it where it sat, never leak/merge it.
+                let centre = [pos.x as f64 + 0.5,
+                              pos.y as f64 + 0.5,
+                              pos.z as f64 + 0.5];
+                if entity.kind == ContainerKind::ShulkerBox {
+                    let (stack, encoded) = entity
+                        .shulker_drop("minecraft:shulker_box");
+                    let (item, side_tree) =
+                        Self::cstack_to_item_fresh(&stack);
+                    self.register_dropped_side(
+                        &item, &side_tree);
+                    self.shulker_contents
+                        .insert(item.stack_id, encoded);
+                    self.spawn_item_entity(
+                        item, centre, [0.0, 0.15, 0.0], 10,
+                        pos.dimension);
+                } else {
+                    for stack in entity.slots.iter().flatten()
+                        .filter(|s| !s.is_empty())
+                    {
+                        let (item, side_tree) =
+                            Self::cstack_to_item_fresh(stack);
+                        self.register_dropped_side(
+                            &item, &side_tree);
+                        self.spawn_item_entity(
+                            item, centre, [0.0, 0.15, 0.0],
+                            10, pos.dimension);
+                    }
+                }
+            }
+            for (_, to) in &pairs {
+                self.containers.try_pair_chest(*to);
+            }
+            start = end;
+        }
+    }
+
     /// Drop a block container's contents (explosion, setblock
     /// destroy, anvil breaking, support removal): viewers are
     /// closed, contents spill as item entities, stored furnace XP
@@ -38060,10 +39435,19 @@ impl Game {
         if let PlainDelivery::DropPredicted(leftover) =
             plain_delivery(stack.count, leftover)
         {
-            self.spawn_item_entity(
-                inventory::split_clone_count(&stack, leftover),
-                [pos.0 as f64, pos.1 as f64 + 0.5, pos.2 as f64],
-                [0.0, 0.1, 0.0], 10, dim);
+            // Chunked at 127 (audit P0-8): one ground stack
+            // above 127 desyncs from its signed-byte NBT
+            // Count. The split keeps NBT/block form; bundle
+            // contents ride the final whole chunk only.
+            let mut rest = stack.clone();
+            rest.count = leftover;
+            for chunk in split_stack_chunks(&rest) {
+                self.spawn_item_entity(
+                    chunk,
+                    [pos.0 as f64, pos.1 as f64 + 0.5,
+                     pos.2 as f64],
+                    [0.0, 0.1, 0.0], 10, dim);
+            }
         }
         self.sync_inventory(addr);
     }
@@ -38615,10 +39999,15 @@ impl Game {
                     == "minecraft:air"
                 {
                     self.set_block_named(p, dim, "minecraft:fire");
+                    // Flint stays in the dispenser, damaged
+                    // -- only when it actually ignited
+                    // (P1-53: it used to take damage, and
+                    // stay, even with no fire placed).
+                    self.dispense_damage_return(
+                        cpos, kind, stack, front, dir, dim);
+                } else {
+                    self.dispense_eject(stack, front, dir, dim);
                 }
-                // Flint stays in the dispenser, damaged.
-                self.dispense_damage_return(
-                    cpos, kind, stack, front, dir, dim);
             }
             DispenserAction::SpawnMob => {
                 // underwater_tnt primes like tnt; the
@@ -38649,24 +40038,37 @@ impl Game {
                 }
             }
             DispenserAction::PlaceFluid => {
-                if let Some((Some(block), mob)) =
-                    inventory::items::bucket_empty(&stack.name)
+                let p = front_cell;
+                let placed = match inventory::items::
+                    bucket_empty(&stack.name)
                 {
-                    let p = front_cell;
-                    self.set_block_named(p, dim, block);
-                    if let Some(mob) = mob {
-                        self.spawn_mob(mob, front, dim,
-                            false, false, None, None);
+                    // P1-53: only into a replaceable cell;
+                    // this used to overwrite solid blocks
+                    // with fluid and still return the bucket.
+                    Some((Some(block), mob))
+                        if is_replaceable(&self.world
+                            .block_name(p.0, p.1, p.2, dim)) =>
+                    {
+                        self.set_block_named(p, dim, block);
+                        if let Some(mob) = mob {
+                            self.spawn_mob(mob, front, dim,
+                                false, false, None, None);
+                        }
+                        true
                     }
-                }
-                // Empty bucket returns to the dispenser.
-                let e = self.containers.get_or_create(kind, cpos);
-                for slot in e.slots.iter_mut() {
-                    if slot.is_none() {
-                        *slot = Some(containers::Stack::new(
-                            "minecraft:bucket", 1));
-                        break;
-                    }
+                    _ => false,
+                };
+                if placed {
+                    // Empty bucket returns to the dispenser
+                    // (merging/ejecting leftover, not eaten
+                    // when full).
+                    self.dispense_return(
+                        cpos, kind,
+                        containers::Stack::new(
+                            "minecraft:bucket", 1),
+                        front, dir, dim);
+                } else {
+                    self.dispense_eject(stack, front, dir, dim);
                 }
             }
             // 072-wave2-A dispenser actions (was wildcard drop).
@@ -38720,7 +40122,8 @@ impl Game {
             }
             DispenserAction::ChargeRespawnAnchor => {
                 let p = front_cell;
-                if self.world.block_name(p.0, p.1, p.2, dim)
+                let charged = if self.world
+                    .block_name(p.0, p.1, p.2, dim)
                     == "minecraft:respawn_anchor"
                 {
                     let cur = self.state_int_at(
@@ -38729,7 +40132,17 @@ impl Game {
                         self.set_block_state_int(
                             p, dim, "respawn_anchor_charge",
                             cur + 1);
+                        true
+                    } else {
+                        false
                     }
+                } else {
+                    false
+                };
+                // P1-53: glowstone is eaten only on a real
+                // charge; otherwise it ejects.
+                if !charged {
+                    self.dispense_eject(stack, front, dir, dim);
                 }
             }
             DispenserAction::WaxCopper => {
@@ -38775,6 +40188,24 @@ impl Game {
                     &self.world.block_name(p.0, p.1, p.2, dim))
                 {
                     self.set_block_named(p, dim, &stack.name);
+                    // Materialise the block entity so the
+                    // placed box is openable (contents on
+                    // the dispensed stack still do not
+                    // transfer -- containers::Stack side
+                    // data is not decoded here).
+                    if let Some(ckind) =
+                        ContainerKind::from_block(&stack.name)
+                    {
+                        self.containers.get_or_create(
+                            ckind,
+                            containers::BlockPos::new(
+                                dim, p.0, p.1, p.2));
+                        self.send_block_actor_data(dim, p);
+                    }
+                } else {
+                    // P1-53: not replaceable used to eat
+                    // the shulker box silently.
+                    self.dispense_eject(stack, front, dir, dim);
                 }
             }
             // Items cont.13 owed arms (were wildcard
@@ -51532,6 +52963,12 @@ impl Game {
         if depth > 8 {
             return;
         }
+        // Safety net for any piston move whose
+        // effects reach here without the
+        // tick_block_engines drain (records are
+        // claimed once; the usual path finds none).
+        let mut effects = effects;
+        self.apply_piston_container_moves(&mut effects);
         for effect in effects {
             match effect {
                 BlockEffect::Drop { dim, pos, item, count } => {
@@ -53114,6 +54551,13 @@ impl Game {
             changed_all.extend(ew.changed);
             door_toggles_all.extend(ew.door_toggles);
         }
+        // P0-6/P0-7: piston-moved containers follow
+        // their blocks and piston-broken container
+        // breakables break-capture, before the
+        // changed-cell broadcast/BE sync below and
+        // before apply_block_effects recomputes
+        // comparators from the moved contents.
+        self.apply_piston_container_moves(&mut effects);
         self.finish_redstone_power_gate(
             power_armed, power_finals);
         // Lane 51: piston afters with final blocks,
@@ -55915,6 +57359,124 @@ fn remove_item_count(slots: &mut [Option<ItemStack>], name: &str,
             }
         }
     }
+}
+
+/// May a player in this gamemode modify inventory/container
+/// contents via a stack or station request? Spectators may
+/// view an open container but never move items or take
+/// station outputs (audit P0-5); an unknown player may not
+/// either. Survival/creative/adventure may.
+fn stack_request_allowed(gamemode: Option<i32>) -> bool {
+    gamemode
+        .map(|mode| {
+            inventory::gameplay::gamemode_rules(mode)
+                .can_modify_inventory
+        })
+        .unwrap_or(false)
+}
+
+/// Atomically consume recipe-book ingredients from the
+/// player's inventory plus the crafting grid (audit P0-4).
+/// The plan's availability pool is inventory + grid, so
+/// consumption must draw from both: consuming from the
+/// inventory alone after returning grid items (which drop
+/// on the ground when the inventory is full) took nothing
+/// and still delivered the output. Exact counts are
+/// verified across both pools before anything is removed;
+/// on any shortfall (or a non-positive consume entry)
+/// nothing is mutated and false is returned. Inventory is
+/// drawn first so freed slots can receive leftover grid
+/// items instead of dropping them.
+fn consume_recipe_book_ingredients(
+    inventory: &mut [Option<ItemStack>],
+    grid: &mut [Option<crafting::Stack>],
+    consume: &[(String, i32)],
+) -> bool {
+    // Aggregate duplicate names; totals in i64 so a crafted
+    // plan cannot wrap a need past the availability check.
+    let mut needs: Vec<(&str, i64)> = Vec::new();
+    for (name, count) in consume {
+        if *count <= 0 {
+            return false;
+        }
+        match needs.iter_mut().find(|(n, _)| *n == name.as_str()) {
+            Some(entry) => entry.1 += i64::from(*count),
+            None => needs.push((name.as_str(), i64::from(*count))),
+        }
+    }
+    for (name, need) in &needs {
+        let available: i64 = inventory.iter().flatten()
+            .filter(|s| s.name == *name && s.count > 0)
+            .map(|s| i64::from(s.count))
+            .sum::<i64>()
+            + grid.iter().flatten()
+                .filter(|s| s.name == *name && s.count > 0)
+                .map(|s| i64::from(s.count))
+                .sum::<i64>();
+        if available < *need {
+            return false;
+        }
+    }
+    for (name, need) in &needs {
+        let mut remaining = *need;
+        for slot in inventory.iter_mut() {
+            if remaining <= 0 {
+                break;
+            }
+            if let Some(stack) = slot {
+                if stack.name == *name && stack.count > 0 {
+                    let take = remaining
+                        .min(i64::from(stack.count)) as i32;
+                    stack.count -= take;
+                    remaining -= i64::from(take);
+                    if stack.count <= 0 {
+                        *slot = None;
+                    }
+                }
+            }
+        }
+        for cell in grid.iter_mut() {
+            if remaining <= 0 {
+                break;
+            }
+            if let Some(stack) = cell {
+                if stack.name == *name && stack.count > 0 {
+                    let take = remaining
+                        .min(i64::from(stack.count)) as i32;
+                    stack.count -= take;
+                    remaining -= i64::from(take);
+                    if stack.count <= 0 {
+                        *cell = None;
+                    }
+                }
+            }
+        }
+        debug_assert_eq!(remaining, 0);
+    }
+    true
+}
+
+/// Split a stack into chunks of at most 127 for ground /
+/// leftover delivery (audit P0-8). A Bedrock item NBT
+/// `Count` is a signed byte, so a single stack above 127
+/// is clamped to 127 on the wire/persistence path while
+/// the server keeps the full count -- the difference is
+/// lost or duplicated on reconciliation. Chunk counts sum
+/// to the original count; a non-positive stack yields no
+/// chunks. Partial chunks get fresh stack ids (and no
+/// bundle, per split_clone_count: contents stay with the
+/// final whole remainder chunk, never duplicated).
+fn split_stack_chunks(stack: &ItemStack) -> Vec<ItemStack> {
+    let mut chunks = Vec::new();
+    let mut remaining = stack.count;
+    while remaining > 0 {
+        let chunk = remaining.min(127);
+        let mut rest = stack.clone();
+        rest.count = remaining;
+        chunks.push(inventory::split_clone_count(&rest, chunk));
+        remaining -= chunk;
+    }
+    chunks
 }
 
 /// UpdateTrade (0x50) with network-NBT serialised offers
@@ -66505,6 +68067,8 @@ impl CommandWorld for CmdCtx<'_> {
         if count == 0 {
             return Err(format!("unknown structure {}", structure));
         }
+        let mut placed: Vec<(BlockPos, String)> =
+            Vec::with_capacity(count);
         for ((x, y, z), runtime) in overlay {
             let name = registry()
                 .by_hash
@@ -66512,6 +68076,29 @@ impl CommandWorld for CmdCtx<'_> {
                 .map(|(n, _)| n.clone())
                 .unwrap_or_else(|| "minecraft:stone".into());
             self.game.world.set_block(x, y, z, dimension, &name, runtime);
+            placed.push(((x, y, z), name));
+        }
+        // P1-56: clients/physics were never told -- the
+        // structure was invisible until relog and neighbour
+        // state stale. Broadcast every cell (coalesced
+        // flush), register light/POI, queue neighbour
+        // physics, and materialise container entities.
+        // Per-cell notify_block_changed would fire a full
+        // redstone recompute + plugin events per block
+        // (the /fill cost, P1-63), so this is the batched
+        // form; redstone devices settle via the queued
+        // neighbour pass.
+        for (pos, name) in &placed {
+            self.game.broadcast_block_update(*pos, dimension);
+            self.game.register_changed_cell(dimension, *pos);
+            self.game.block_tick.on_block_changed(dimension, *pos);
+            if let Some(kind) = ContainerKind::from_block(name) {
+                self.game.containers.get_or_create(
+                    kind,
+                    containers::BlockPos::new(
+                        dimension, pos.0, pos.1, pos.2));
+                self.game.send_block_actor_data(dimension, *pos);
+            }
         }
         Ok(count)
     }
@@ -66668,6 +68255,13 @@ impl Game {
                 return;
             }
         };
+        // P1-6: same command bound as chat-slash (the
+        // CommandRequest string was batch-capped only).
+        if request.command.chars().count() > MAX_COMMAND_CHARS
+            || request.command.chars().any(|c| c.is_control())
+        {
+            return;
+        }
         let dbg_t = Instant::now();
         let result = self.execute_command(addr, &request.command);
         if bh_debug_timing() {
@@ -67118,22 +68712,37 @@ impl Game {
                         player.inv.add_to_inventory(&stack)
                     };
                     if leftover > 0 {
+                        // Chunked at 127 (audit P0-8): the
+                        // leftover of a large /give must not
+                        // land as one >127 ground stack.
+                        // This arm is the only leftover drop;
+                        // cmd_give no longer also emits a
+                        // DropItem for the same leftover
+                        // (that duplicated it when the
+                        // inventory could not fit the give).
                         let mut rest = stack.clone();
                         rest.count = leftover;
-                        self.drop_item(addr, rest, false);
+                        for chunk in split_stack_chunks(&rest) {
+                            self.drop_item(addr, chunk, false);
+                        }
                     }
                     self.sync_inventory(addr);
                 }
             }
             Effect::DropItem { stack, position } => {
                 let dim = self.players.get(&sender).map(|p| p.dimension).unwrap_or(0);
-                self.spawn_item_entity(
-                    stack,
-                    [position.0 as f64, position.1 as f64, position.2 as f64],
-                    [0.0, 0.0, 0.0],
-                    10,
-                    dim,
-                );
+                // Chunked at 127 (audit P0-8), as in
+                // give_or_drop / Effect::Give above.
+                for chunk in split_stack_chunks(&stack) {
+                    self.spawn_item_entity(
+                        chunk,
+                        [position.0 as f64, position.1 as f64,
+                         position.2 as f64],
+                        [0.0, 0.0, 0.0],
+                        10,
+                        dim,
+                    );
+                }
             }
             Effect::ClearInventory {
                 target,
@@ -67358,6 +68967,16 @@ impl Game {
             } => {
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
                     if let Some(player) = self.players.get_mut(&addr) {
+                        // Defense in depth (audit P0-8): a
+                        // single slot never holds >127 (the
+                        // command layer rejects it with a
+                        // message; any other effect producer
+                        // is clamped here rather than storing
+                        // a stack its NBT Count cannot hold).
+                        let stack = stack.and_then(|mut s| {
+                            s.count = s.count.min(127);
+                            (s.count > 0).then_some(s)
+                        });
                         player.inv.set_ref(slot, stack);
                     }
                     self.sync_inventory(addr);
@@ -67374,8 +68993,14 @@ impl Game {
                         if let Some(count) = count {
                             let current = player.inv.get_ref(slot).cloned();
                             if let Some(mut stack) = current {
-                                stack.count = count;
-                                player.inv.set_ref(slot, Some(stack));
+                                // Audit P0-8: clamp to the
+                                // signed-byte NBT Count range;
+                                // 0/negative clears the slot
+                                // instead of leaving a ghost.
+                                stack.count = count.min(127);
+                                let stack =
+                                    (stack.count > 0).then_some(stack);
+                                player.inv.set_ref(slot, stack);
                             }
                         }
                     }
@@ -74784,5 +76409,147 @@ mod spawn_radius_tests {
         );
         assert_eq!(calls, 3);
         assert_eq!(out.1, 80.0);
+    }
+}
+
+#[cfg(test)]
+mod audit_inventory_p0_tests {
+    use super::{
+        consume_recipe_book_ingredients, split_stack_chunks,
+        stack_request_allowed,
+    };
+    use crate::crafting;
+    use crate::packets::ItemStack;
+
+    fn inv_stack(name: &str, count: i32) -> Option<ItemStack> {
+        Some(ItemStack::new(name, count, 0))
+    }
+    fn grid_stack(name: &str, count: i32)
+        -> Option<crafting::Stack>
+    {
+        Some(crafting::Stack::new(name, count))
+    }
+    fn total_inv(slots: &[Option<ItemStack>], name: &str) -> i32 {
+        slots.iter().flatten()
+            .filter(|s| s.name == name)
+            .map(|s| s.count).sum()
+    }
+    fn total_grid(
+        cells: &[Option<crafting::Stack>], name: &str,
+    ) -> i32 {
+        cells.iter().flatten()
+            .filter(|s| s.name == name)
+            .map(|s| s.count).sum()
+    }
+
+    // Audit P0-4: ingredients sitting only in the grid of a
+    // player whose inventory is full must still be consumed
+    // (the old return-then-remove-from-inventory order
+    // dropped them on the ground, removed nothing, and
+    // still delivered the output).
+    #[test]
+    fn recipe_book_consume_draws_from_grid_when_inventory_full() {
+        // Full inventory: 36 stacks of dirt, no planks.
+        let mut inventory: Vec<Option<ItemStack>> =
+            (0..36).map(|_| inv_stack("minecraft:dirt", 64))
+                .collect();
+        let mut grid = vec![
+            grid_stack("minecraft:oak_planks", 1),
+            grid_stack("minecraft:oak_planks", 1),
+            None, None,
+        ];
+        let consume =
+            vec![("minecraft:oak_planks".to_string(), 2)];
+        assert!(consume_recipe_book_ingredients(
+            &mut inventory, &mut grid, &consume));
+        assert_eq!(total_grid(&grid, "minecraft:oak_planks"), 0);
+        assert_eq!(total_inv(&inventory, "minecraft:dirt"), 36 * 64);
+    }
+
+    #[test]
+    fn recipe_book_consume_splits_across_inventory_and_grid() {
+        let mut inventory = vec![
+            inv_stack("minecraft:oak_planks", 3),
+            inv_stack("minecraft:stick", 1),
+        ];
+        let mut grid = vec![
+            grid_stack("minecraft:oak_planks", 4),
+            grid_stack("minecraft:iron_ingot", 2),
+            None, None,
+        ];
+        let consume = vec![
+            ("minecraft:oak_planks".to_string(), 5),
+            ("minecraft:iron_ingot".to_string(), 2),
+        ];
+        assert!(consume_recipe_book_ingredients(
+            &mut inventory, &mut grid, &consume));
+        // Inventory drawn first (3), grid covers the rest (2
+        // of 4); leftover grid planks stay for return.
+        assert_eq!(total_inv(&inventory, "minecraft:oak_planks"), 0);
+        assert_eq!(total_grid(&grid, "minecraft:oak_planks"), 2);
+        assert_eq!(total_grid(&grid, "minecraft:iron_ingot"), 0);
+        assert_eq!(total_inv(&inventory, "minecraft:stick"), 1);
+    }
+
+    #[test]
+    fn recipe_book_consume_shortfall_mutates_nothing() {
+        let mut inventory =
+            vec![inv_stack("minecraft:oak_planks", 1)];
+        let mut grid = vec![
+            grid_stack("minecraft:oak_planks", 1),
+            None, None, None,
+        ];
+        // Needs 3, pool holds 2: refuse whole, mutate none.
+        let consume =
+            vec![("minecraft:oak_planks".to_string(), 3)];
+        assert!(!consume_recipe_book_ingredients(
+            &mut inventory, &mut grid, &consume));
+        assert_eq!(total_inv(&inventory, "minecraft:oak_planks"), 1);
+        assert_eq!(total_grid(&grid, "minecraft:oak_planks"), 1);
+        // A non-positive consume entry is refused, not
+        // treated as a free craft.
+        let bad = vec![("minecraft:oak_planks".to_string(), 0)];
+        assert!(!consume_recipe_book_ingredients(
+            &mut inventory, &mut grid, &bad));
+        assert_eq!(total_inv(&inventory, "minecraft:oak_planks"), 1);
+        assert_eq!(total_grid(&grid, "minecraft:oak_planks"), 1);
+    }
+
+    // Audit P0-5: spectators (and unknown players) may not
+    // modify inventory/container contents on any stack or
+    // station request path; other gamemodes may.
+    #[test]
+    fn stack_request_gate_refuses_spectator_only() {
+        assert!(stack_request_allowed(Some(0))); // survival
+        assert!(stack_request_allowed(Some(1))); // creative
+        assert!(stack_request_allowed(Some(2))); // adventure
+        assert!(!stack_request_allowed(Some(3))); // spectator
+        assert!(!stack_request_allowed(None));
+    }
+
+    // Audit P0-8: ground/leftover delivery never emits a
+    // single stack above the signed-byte NBT Count limit,
+    // and chunk counts conserve the original total.
+    #[test]
+    fn split_stack_chunks_caps_at_127_and_conserves() {
+        for (count, want) in [
+            (1, vec![1]),
+            (127, vec![127]),
+            (128, vec![127, 1]),
+            (300, vec![127, 127, 46]),
+        ] {
+            let stack = ItemStack::new("minecraft:stone", count, 0);
+            let chunks = split_stack_chunks(&stack);
+            let counts: Vec<i32> =
+                chunks.iter().map(|c| c.count).collect();
+            assert_eq!(counts, want, "count {count}");
+            assert_eq!(counts.iter().sum::<i32>(), count);
+            assert!(chunks.iter()
+                .all(|c| c.name == "minecraft:stone"));
+        }
+        assert!(split_stack_chunks(
+            &ItemStack::new("minecraft:stone", 0, 0)).is_empty());
+        assert!(split_stack_chunks(
+            &ItemStack::new("minecraft:stone", -5, 0)).is_empty());
     }
 }
