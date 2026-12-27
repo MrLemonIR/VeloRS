@@ -2357,10 +2357,10 @@ pub struct BlockEntity {
     /// (vanilla `TrackOutput`, called `ShouldTrackOutput` on
     /// the wire).
     pub command_track_output: bool,
-    /// Command block: only run when the command block it is
-    /// chained from (the block behind its arrow) last
-    /// succeeded. Ignored by impulse/repeating blocks, which
-    /// have no upstream neighbour to gate on.
+    /// Command block: only run when the command block
+    /// behind its arrow last succeeded. Applies to all
+    /// three modes (impulse, repeating and chain), exactly
+    /// as the vanilla Condition toggle does.
     pub command_conditional: bool,
     /// Command block: requires redstone power to activate
     /// when true; always active (vanilla "Always Active")
@@ -2465,11 +2465,15 @@ impl BlockEntity {
             last_interacted_slot: None, book_pages: 0,
             command_text: String::new(), command_block_mode: 0,
             command_last_output: String::new(),
-            command_track_output: false, command_conditional: false,
-            // Vanilla default for a freshly placed command block is
-            // "Always Active" (needs_redstone = false); the player
-            // must opt INTO requiring redstone via the GUI toggle.
-            command_needs_redstone: false,
+            // Vanilla defaults for a freshly placed impulse
+            // (or repeating) command block: Track Output on,
+            // Unconditional, Needs Redstone. Chain blocks
+            // default to Always Active instead; the server
+            // scheduler syncs that when it first sees a
+            // chain block whose entity is still unconfigured
+            // (see `sync_command_block_mode` in server.rs).
+            command_track_output: true, command_conditional: false,
+            command_needs_redstone: true,
             command_execute_on_first_tick: false,
             command_tick_delay: 0, command_success_count: 0,
             command_last_success: false, command_powered: false,
@@ -2535,6 +2539,12 @@ impl BlockEntity {
             ContainerKind::ChiseledBookshelf => {
                 return self.last_interacted_slot
                     .map(|i| (i.min(5) + 1) as u8).unwrap_or(0);
+            }
+            // Command block: a comparator reads the vanilla
+            // SuccessCount of the last execution, clamped to
+            // the 0..=15 signal range.
+            ContainerKind::CommandBlock => {
+                return self.command_success_count.clamp(0, 15) as u8;
             }
             // Stations with no comparator-readable inventory:
             // a comparator beside an anvil/loom/beacon/... reads 0,
@@ -8479,7 +8489,10 @@ impl ContainerStore {
     /// identity), plus optional field 37 (tracked
     /// cook/campfire inputs, appended only when a
     /// tracked entry carries non-zero progress/timer;
-    /// absent = byte-identical to the pre-field form).
+    /// absent = byte-identical to the pre-field form)
+    /// and optional field 38 (command-block state,
+    /// CommandBlock entities only; a `-` placeholder
+    /// holds field 37's slot when it rides alone).
     /// ENDER lines: player, slots, v6 bundles,
     /// v7 identity. Free-text fields are backslash-escaped
     /// (tab/newline safe). Version is read from the marker,
@@ -8613,8 +8626,20 @@ impl ContainerStore {
             // inputs, tab-appended only when present
             // (see encode_tracked_inputs); absent keeps
             // the line byte-identical to before.
+            // Optional field 38: command-block state,
+            // appended only for CommandBlock entities
+            // (see encode_command_block). When field 38
+            // rides without field 37, a `-` placeholder
+            // holds field 37's slot so the positions
+            // never shift.
+            let command_field = encode_command_block(e);
             if let Some(tracked) = &tracked_inputs {
                 out.push_str(&format!("\t{tracked}"));
+            } else if command_field.is_some() {
+                out.push_str("\t-");
+            }
+            if let Some(command_field) = &command_field {
+                out.push_str(&format!("\t{command_field}"));
             }
             out.push('\n');
         }
@@ -8800,10 +8825,11 @@ impl ContainerStore {
             match f.first().copied() {
                 Some("BE") if f.len() >= 13 => {
                     // Field 37 is the optional tracked
-                    // cook/campfire inputs; anything
-                    // non-empty past it is a newer format.
-                    if f.len() > 38
-                        && f[38..].iter().any(|x| !x.is_empty())
+                    // cook/campfire inputs and field 38 the
+                    // optional command-block state; anything
+                    // non-empty past them is a newer format.
+                    if f.len() > 39
+                        && f[39..].iter().any(|x| !x.is_empty())
                     {
                         return Err(
                             "save-version-refused: containers \
@@ -8942,12 +8968,25 @@ impl ContainerStore {
                     // campfire inputs. Corrupt refuses
                     // whole (dropping it would leave the
                     // progress inheritable); absent/empty
-                    // is legacy and seeds below.
-                    if !get(37).is_empty() {
+                    // is legacy and seeds below. `-` is the
+                    // placeholder written when field 38
+                    // rides without tracked inputs.
+                    if !get(37).is_empty() && get(37) != "-" {
                         let (cook_input, campfire_inputs) =
                             decode_tracked_inputs(get(37))?;
                         e.cook_input = cook_input;
                         e.campfire_inputs = campfire_inputs;
+                    }
+                    // Optional field 38: command-block
+                    // state. Corrupt (or present on another
+                    // kind) refuses whole, like field 37.
+                    if !get(38).is_empty() {
+                        if kind != ContainerKind::CommandBlock {
+                            return Err(tsv_refused(&format!(
+                                "BE field 38 on non-command \
+                                 kind {:?}", f[1])));
+                        }
+                        decode_command_block(get(38), &mut e)?;
                     }
                     seed_tracked_inputs(&mut e);
                     // Load is a join: file order is the
@@ -9302,6 +9341,75 @@ fn decode_tracked_inputs(field: &str)
         [entry(parts[0])?, entry(parts[1])?,
          entry(parts[2])?, entry(parts[3])?]))
 }
+/// BE field 38 encode: command-block state, `None` for
+/// every other kind (their lines stay byte-identical).
+/// Shape: `mode;track;conditional;needs_redstone;
+/// execute_on_first;tick_delay;success_count;
+/// last_success` then U+0002, the escaped command text,
+/// U+0002 and the escaped last output. `esc` never emits
+/// a raw U+0002 (it becomes `\2`), so the separator
+/// cannot occur inside either text. Rides under the v7
+/// marker like field 37: an older checked binary refuses
+/// the non-empty extra field instead of dropping it.
+fn encode_command_block(e: &BlockEntity) -> Option<String> {
+    if e.kind != ContainerKind::CommandBlock {
+        return None;
+    }
+    Some(format!(
+        "{};{};{};{};{};{};{};{}\u{2}{}\u{2}{}",
+        e.command_block_mode.min(2),
+        e.command_track_output as u8,
+        e.command_conditional as u8,
+        e.command_needs_redstone as u8,
+        e.command_execute_on_first_tick as u8,
+        e.command_tick_delay,
+        e.command_success_count,
+        e.command_last_success as u8,
+        esc(&e.command_text),
+        esc(&e.command_last_output),
+    ))
+}
+/// BE field 38 decode, fail-closed like field 37: a
+/// malformed header refuses the whole load rather than
+/// silently resetting a configured command block.
+fn decode_command_block(field: &str, e: &mut BlockEntity)
+    -> Result<(), String>
+{
+    let bad = || tsv_refused(&format!(
+        "BE field 38 value {field:?} is malformed"));
+    let mut parts = field.split('\u{2}');
+    let (Some(header), Some(command), Some(last_output), None) =
+        (parts.next(), parts.next(), parts.next(), parts.next())
+    else {
+        return Err(bad());
+    };
+    let h: Vec<&str> = header.split(';').collect();
+    if h.len() != 8 {
+        return Err(bad());
+    }
+    let mode: u32 = h[0].parse().map_err(|_| bad())?;
+    if mode > 2 {
+        return Err(bad());
+    }
+    let flag = |v: &str| -> Result<bool, String> {
+        match v {
+            "0" => Ok(false),
+            "1" => Ok(true),
+            _ => Err(bad()),
+        }
+    };
+    e.command_block_mode = mode;
+    e.command_track_output = flag(h[1])?;
+    e.command_conditional = flag(h[2])?;
+    e.command_needs_redstone = flag(h[3])?;
+    e.command_execute_on_first_tick = flag(h[4])?;
+    e.command_tick_delay = h[5].parse().map_err(|_| bad())?;
+    e.command_success_count = h[6].parse().map_err(|_| bad())?;
+    e.command_last_success = flag(h[7])?;
+    e.command_text = unesc(command);
+    e.command_last_output = unesc(last_output);
+    Ok(())
+}
 /// Legacy-load seed: a save with no tracked identity
 /// (pre-field-37, or an explicit `-` entry) but
 /// non-zero progress/timer adopts the SITTING slot
@@ -9570,7 +9678,7 @@ fn parse_kind(name: &str) -> Option<ContainerKind> {
         "ChiseledBookshelf" => ChiseledBookshelf, "Crafter" => Crafter,
         "Campfire" => Campfire, "CraftingTable" => CraftingTable,
         "ChestMinecart" => ChestMinecart, "HopperMinecart" => HopperMinecart,
-        "ChestBoat" => ChestBoat,
+        "ChestBoat" => ChestBoat, "CommandBlock" => CommandBlock,
         _ => return None,
     })
 }
@@ -9589,6 +9697,64 @@ mod tests {
     }
     fn fuel(item: &str) -> u32 {
         match item { "minecraft:coal" => 1600, "minecraft:lava_bucket" => 20_000, _ => 0 }
+    }
+    #[test]
+    fn command_block_defaults_comparator_and_tsv_roundtrip() {
+        // Vanilla fresh-block defaults: Needs Redstone,
+        // Track Output on, Unconditional.
+        let fresh = BlockEntity::new(
+            ContainerKind::CommandBlock, BlockPos::new(0, 0, 64, 0));
+        assert!(fresh.command_needs_redstone);
+        assert!(fresh.command_track_output);
+        assert!(!fresh.command_conditional);
+        // Comparator reads SuccessCount clamped to 0..=15.
+        let mut e = fresh.clone();
+        e.command_success_count = 99;
+        assert_eq!(e.comparator_output(&cap), 15);
+        e.command_success_count = -3;
+        assert_eq!(e.comparator_output(&cap), 0);
+        e.command_success_count = 7;
+        assert_eq!(e.comparator_output(&cap), 7);
+        // Full state round-trips through the TSV form
+        // (field 38), including tab/newline/semicolon
+        // text; the checked loader must not refuse the
+        // CommandBlock kind.
+        let mut store = ContainerStore::new();
+        let pos = BlockPos::new(0, 3, 64, -5);
+        {
+            let e = store.get_or_create(
+                ContainerKind::CommandBlock, pos);
+            e.command_text = "say a;b\tc\nd".into();
+            e.command_block_mode = 2;
+            e.command_last_output = "out;1".into();
+            e.command_track_output = false;
+            e.command_conditional = true;
+            e.command_needs_redstone = false;
+            e.command_execute_on_first_tick = true;
+            e.command_tick_delay = 40;
+            e.command_success_count = 7;
+            e.command_last_success = true;
+            e.custom_name = Some("gate".into());
+        }
+        let text = store.serialize();
+        let loaded = ContainerStore::deserialize_checked(&text)
+            .expect("command block save loads");
+        let e = loaded.entities.get(&pos).expect("entity kept");
+        assert_eq!(e.kind, ContainerKind::CommandBlock);
+        assert_eq!(e.command_text, "say a;b\tc\nd");
+        assert_eq!(e.command_block_mode, 2);
+        assert_eq!(e.command_last_output, "out;1");
+        assert!(!e.command_track_output);
+        assert!(e.command_conditional);
+        assert!(!e.command_needs_redstone);
+        assert!(e.command_execute_on_first_tick);
+        assert_eq!(e.command_tick_delay, 40);
+        assert_eq!(e.command_success_count, 7);
+        assert!(e.command_last_success);
+        assert_eq!(e.custom_name.as_deref(), Some("gate"));
+        // A corrupt field 38 refuses the whole load.
+        let corrupt = text.replace("2;0;1;0;1;40;7;1", "9;0;1;0;1;40;7;1");
+        assert!(ContainerStore::deserialize_checked(&corrupt).is_err());
     }
     #[test]
     fn kinds_and_slots() {
