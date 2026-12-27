@@ -1,3 +1,4 @@
+pub mod forms;
 pub mod messages;
 pub mod rank;
 pub mod settings;
