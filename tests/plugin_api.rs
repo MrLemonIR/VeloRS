@@ -1,9 +1,9 @@
 //! Plugin API expansion integration tests: plugin mob AI
 //! (donor/composed/none), host-call queueing, and the real
 //! showcase Python plugin end-to-end through the subprocess
-//! transport. These run without the `core-tests` feature
-//! (whose in-crate test build is currently broken upstream in
-//! unrelated modules).
+//! transport. These run without the `core-tests` feature so the
+//! default test compile stays small; the gated in-crate groups run
+//! via `scripts/run-tests.sh core` (and g1..g6).
 
 use std::borrow::Cow;
 use std::sync::Arc;

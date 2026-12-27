@@ -12,11 +12,14 @@ resolver = "2"
 name = "velors"
 version = "0.8.6"
 edition = "2021"
-description = "velors — Minecraft Bedrock 1.21.50 (protocol 766) server in Rust"
+description = "velors — Minecraft Bedrock server in Rust, latest 1.26.60, multi-version 1.21.0-1.26.60"
 license = "LGPL-3.0-or-later"
 authors = ["EXBY"]
-homepage = "https://velors.ir"
-repository = "https://github.com/EXBYPIXEL/VeloRS"
+homepage = "https://velors-mc.github.io/VeloRS/"
+repository = "https://github.com/velors-mc/VeloRS"
+# Floor from the locked dependency set (edition 2024 crates plus
+# dependencies declaring up to 1.89); not a separately tested MSRV.
+rust-version = "1.89"
 keywords = ["minecraft", "bedrock", "server", "raknet"]
 categories = ["network-programming", "game-development"]
 # build.rs turns `--cfg velors_gameplay` ON by default in
@@ -29,7 +32,8 @@ build = "build.rs"
 
 # Architecture v4 test split: test code is feature-gated per velors-world
 # group so a group test compile stays small (OOM fix). Production code is
-# never feature-gated. Slot modes: tools/cargo-slot.sh test-g1..test-g6.
+# never feature-gated. Run groups with scripts/run-tests.sh
+# (root|core|g1|g2|g3|g4|g5|g6|workspace|all).
 [features]
 g1-tests = []
 g2-tests = []
@@ -102,7 +106,19 @@ rustyline = { version = "17", default-features = false, features = ["with-file-h
 opt-level = 3
 lto = "fat"
 codegen-units = 1
-panic = "abort"
+# P0 reliability: unwind, never abort. Exact engine selection
+# refuses a chunk by panicking (World::refuse_engine_error and
+# friends) and worldgen itself can panic; with panic="abort"
+# one bad chunk killed the whole process instantly -- no
+# graceful shutdown, no snapshot save, and every catch_unwind
+# guard in the tree (checkerboard/flat-biome restore, JNI,
+# multiworld spawn search) was dead code in release builds.
+# Unwind lets World::chunk contain the panic, request a
+# graceful shutdown through the fatal-generation handler, and
+# resume unwinding so no substitute/fallback chunk is served.
+# Cost is landing pads in the binary; correctness of the
+# shutdown path wins over that size.
+panic = "unwind"
 strip = true
 
 # Intentional overlap with [dependencies], not duplicates to dedupe:
@@ -120,3 +136,17 @@ libmimalloc-sys = { path = "third_party/libmimalloc-sys" }
 
 [profile.dev]
 debug = 0
+
+# Test builds must not inherit the release profile's fat LTO /
+# codegen-units=1 / strip / panic=abort: that made every test binary
+# pay a full release link (the OOM root cause behind the test split)
+# and left panic backtraces address-only. `cargo test` without
+# --release uses this profile; scripts/run-tests.sh is the grouped
+# runner. Release binaries keep [profile.release] unchanged.
+[profile.test]
+inherits = "dev"
+opt-level = 1
+debug = 1
+lto = false
+codegen-units = 16
+strip = "none"

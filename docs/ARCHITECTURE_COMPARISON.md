@@ -18,7 +18,7 @@ only quoted where they publish them, and are not directly comparable
 |---|---|---|---|---|---|---|---|
 | Language | Rust | Java (JVM) | Rust | PHP | C++ (closed) | Java (JVM) | C++ / Python on BDS |
 | Edition | latest Minecraft Bedrock 1.26.60 and multi-version clients (766) | Java | Java + Bedrock | Bedrock | Bedrock (vanilla) | Bedrock | Bedrock (vanilla core) |
-| Source | open, MIT, from scratch | open, fork of vanilla | open, GPL-3.0, from scratch | open, from scratch | closed binary | open, Nukkit lineage | open loaders, closed core |
+| Source | open, LGPL-3.0-or-later, from scratch | open, fork of vanilla | open, GPL-3.0, from scratch | open, from scratch | closed binary | open, Nukkit lineage | open loaders, closed core |
 | Runs on Android phone | yes (APK launcher) | no | no | yes (PHP binary) | no | no | no |
 | Vanilla gameplay parity | partial, vanilla-like | ~full (Java) | partial | partial (minigame-focused) | full by definition | closer to vanilla than Nukkit | full (it is BDS) |
 | Plugin languages | Rust native, Python/Go/PHP subprocess | Java (Bukkit/Paper API) | WASM (Rust/Python/C#/Go/…) | PHP | JS Script API (@minecraft/server) | Java | C++ (LeviLamina), Python/C++ (Endstone) |

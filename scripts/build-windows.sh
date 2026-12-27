@@ -37,7 +37,7 @@ fi
 # One-slot gate: queue behind any build already running, cap -j2.
 . scripts/build-slot.sh
 bh_acquire_build_slot "build-windows"
-cargo build -j"$BH_JOBS" --release --bin velors --target x86_64-pc-windows-gnu
+cargo build -j"$BH_JOBS" --release --locked --bin velors --target x86_64-pc-windows-gnu
 mkdir -p dist
 cp target/x86_64-pc-windows-gnu/release/velors.exe dist/velors.exe
 cmp target/x86_64-pc-windows-gnu/release/velors.exe dist/velors.exe

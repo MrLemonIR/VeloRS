@@ -44,7 +44,7 @@ test by EXBY is ground truth.
 ## Console / logging
 
 Pumpkin-style (pattern studied from Pumpkin-MC/Pumpkin; no code copied —
-Pumpkin is GPL-3.0, velors is MIT): log events are formatted as
+Pumpkin is GPL-3.0, velors is LGPL-3.0-or-later; see NOTICE.md): log events are formatted as
 `YYYY-MM-DD HH:MM:SS LEVEL thread-name ThreadId(xx) module: message`
 with coloured levels on a TTY. Implementation lives in the `console`
 module in `src/lib.rs` (formatting, level/module classification, local
@@ -65,8 +65,8 @@ broadcast, in-game commands from the console).
 
 ## Configuration & data layout (v0.4.0, Phase A)
 
-`src/config.rs` owns the operator surface: a 95-property
-`server.properties` (generated with comments from one property table so
+`src/config.rs` owns the operator surface: the
+`server.properties` file (generated with comments from one property table so
 spec, rendered file and parser cannot drift), the data-directory layout
 (`plugins/ datapacks/ resource_packs/ behavior_packs/ worlds/ config/
 logs/ players/ crash-reports/`, each with a README), and live `/reload`.
@@ -112,9 +112,9 @@ never mutate the world mid-event. Hot paths check `has_listeners`
 before building payloads; measured dispatch: ~3 ns no-listener,
 ~62 µs Python handler, ~5 µs native handler (see RELEASE_NOTES).
 
-WASM/wasmtime was evaluated and deferred (Android support tier +
-APK size); the research and the spike plan are in
-`docs/PLUGIN_API_DESIGN.md`.
+Single-file WASM plugins run through the wasmi interpreter
+(`src/plugin_wasm.rs`, fuel + memory caps, Android-safe); native
+`.so`/`.dll` and folder plugins are the other single-file forms.
 
 ## Performance pass (Phase C, v0.5.1)
 
@@ -148,5 +148,7 @@ RELEASE_NOTES.md):
 Result on the 4-core build VM: join burst of 137 chunks
 1633 -> ~286 ms, chunk generation 14.4 -> 3.4 ms/chunk
 single-threaded. Known remaining ceilings: single simulation tick
-thread (no Folia-style regions), no entity activation ranges, no
-world persistence or Xbox auth yet.
+thread (no Folia-style regions), no entity activation ranges, and
+no Xbox auth yet. Persistence is crash-safe file records
+(`src/persistence.rs`: atomic write + fsync + `.bak`, checksummed
+snapshot manifest), not a LevelDB/Anvil chunk store.

@@ -47,9 +47,9 @@
 <p align="center">
   <img src="https://img.shields.io/badge/-Networking-1c2130?style=flat-square&logo=cloudflare&logoColor=e07a3f" alt="Networking"/>
   <img src="https://img.shields.io/badge/-Async%20%2F%20Tokio-1c2130?style=flat-square&logo=rust&logoColor=f2b134" alt="Async"/>
-  <img src="https://img.shields.io/badge/-ECS%20World-1c2130?style=flat-square&logo=databricks&logoColor=4fbf71" alt="ECS"/>
+  <img src="https://img.shields.io/badge/-Multithreaded-1c2130?style=flat-square&logo=rust&logoColor=4fbf71" alt="Multithreaded"/>
   <img src="https://img.shields.io/badge/-Multi--Protocol-1c2130?style=flat-square&logo=protocols.io&logoColor=3f7de0" alt="Multi-protocol"/>
-  <img src="https://img.shields.io/badge/-LevelDB%20Storage-1c2130?style=flat-square&logo=leveldb&logoColor=e07a3f" alt="LevelDB"/>
+  <img src="https://img.shields.io/badge/-Crash--Safe%20Persistence-1c2130?style=flat-square&logo=databricks&logoColor=e07a3f" alt="Crash-safe persistence"/>
   <img src="https://img.shields.io/badge/-Plugin%20API-1c2130?style=flat-square&logo=plug&logoColor=f2b134" alt="Plugin API"/>
 </p>
 
@@ -123,6 +123,9 @@ On first start velors creates its folders and `server.properties` beside the
 executable. Players join on **UDP port 19132**. Generation and mob AI engines
 are selectable in `server.properties` (`worldgenerator` and `mobai`:
 `bedrock` by default, or `java`); the selected engine runs exactly as chosen.
+Selecting the `java` engine downloads its vanilla data bundle on first
+start, which needs network access and JDK 25 installed (or a complete
+bundle placed beside the server).
 
 **Keywords:** Minecraft Bedrock server, MCBE server software, Bedrock Edition
 server in Rust, Android Minecraft server, PocketMine alternative, RakNet
@@ -473,7 +476,7 @@ Current development focuses on vanilla gameplay depth, generation and mob-AI qua
 
 ## Contributing
 
-Contributions are welcome. Please run `cargo test --release` and the gophertunnel harness (`tools/gophertest`) before opening a pull request — join must stay at zero decode errors.
+Contributions are welcome. Please run `scripts/run-tests.sh` (the grouped suite: root, core, g1-g6 and workspace crates) and the gophertunnel harness (`tools/gophertest`) before opening a pull request — join must stay at zero decode errors.
 
 ## Support
 
@@ -495,4 +498,4 @@ For usage questions, open a GitHub issue or discussion on this repository. For v
 
 ## License
 
-velors is licensed under the [GNU Lesser General Public License v3.0 or later](LICENSE) (LGPL-3.0-or-later). Each crate under `crates/` carries its own copy of that licence text; see [NOTICE.md](NOTICE.md) for attribution.
+velors is licensed under the [GNU Lesser General Public License v3.0 or later](LICENSE) (LGPL-3.0-or-later), except for separately licensed components recorded in [NOTICE.md](NOTICE.md) — including the optional Bedrock engine components, which carry their own noncommercial terms and must not be sold. Each crate under `crates/` carries its own copy of the LGPL text; see [NOTICE.md](NOTICE.md) for attribution and the full component list.

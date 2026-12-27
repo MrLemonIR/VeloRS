@@ -1,10 +1,10 @@
 # server.properties reference
 
-Synced with the property table in `src/config.rs` (`PROPERTIES`, 154 keys;
+Synced with the property table in `src/config.rs` (`PROPERTIES`, 155 keys;
 the same table renders a fresh default file and drives the parser).
-All 154 parse, render, take a `VELORS_<KEY>` env override and reload, but
+All 155 parse, render, take a `VELORS_<KEY>` env override and reload, but
 not all are fully consumed. The census pinned in `src/config.rs` is
-**25/154 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
+**25/155 not fully live**: `PARSE_ONLY_KEYS` (**20** — warn/wire/log-only,
 enforcement not wired: `online-mode`, `hardcore`, the five wire-only BDS
 keys `server-authoritative-movement`,
 `server-authoritative-block-breaking`, `disable-player-interaction`,
@@ -19,7 +19,7 @@ but not enforced by the server — `do-entity-drops`,
 with zero consumers: the three `content-log-*` keys, `disable-persona`,
 `disable-custom-skins`), unioned as `ALL_PARSE_ONLY_KEYS` (**25**); a
 non-default value for any of the 25 is named at startup/`/reload`. The other
-129/154 sit outside that list, but 3 of them are still only scan gates (the
+130/155 sit outside that list, but 3 of them are still only scan gates (the
 datapack / resource-pack / behavior-pack toggles, which only gate a
 startup/reload folder count — pack loading/sending is a later phase),
 `client-side-chunk-generation-enabled` is wire + ratio-gate only, and
@@ -74,6 +74,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `online-mode` | `false` | Xbox Live authentication. NOT implemented yet: true only logs a warning, logins stay offline. |
 | `white-list` | `false` | Only players in whitelist.txt (or ops) may join. BDS name allow-list is accepted as an alias. |
 | `op-all-players` | `true` | Give every joining player operator permission (handy for a private phone server; BDS default-player-permission-level=operator\|member\|visitor is accepted and maps onto this). |
+| `trusted-proxy-ips` | *(empty)* | Comma-separated IP addresses of an authenticating proxy (e.g. WaterdogPE) allowed to log players in. Empty is plain offline mode: any address may log in with a claimed name. When set, logins from any other address are refused, so players cannot bypass the proxy and spoof a name/UUID (including an operator name) by connecting directly. Applies on /reload. |
 | `allow-cheats` | `true` | In-game commands for non-operators (false = non-ops are refused built-in in-game commands; operators are not affected and can still run in-game commands, and `/plugins` + plugin commands are handled before this gate). Per-command permission still applies when true. |
 ## World
 

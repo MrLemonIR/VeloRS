@@ -25,6 +25,7 @@ const PK_LEVEL_CHUNK: u64 = 0x3A;
 const PK_NETWORK_SETTINGS: u64 = 0x8F;
 const PK_RESOURCE_PACKS_INFO: u64 = 0x06;
 const PK_RESOURCE_PACK_STACK: u64 = 0x07;
+const PK_JIGSAW_STRUCTURE_DATA: u64 = 313;
 // Heavy join packets, staggered after PLAYER_SPAWN (tick_join_packets).
 const PK_AVAILABLE_COMMANDS: u64 = 0x4C;
 const PK_CREATIVE_CONTENT: u64 = 0x91;
@@ -457,12 +458,37 @@ fn join_client(server: SocketAddr, protocol: u32) -> Client {
         protocol,
         c.play_statuses()
     );
-    c.send_batch(&[packet(0x08, &[3, 0, 0])]);
+    // 2168+ clients send the status as a string
+    // discriminator, not a byte; older clients send the
+    // numeric shape. Sending numeric for every protocol
+    // hid the real-client join stall at 2168+.
+    let pack_response = |status: u8, tag: &str| {
+        if protocol >= 2168 {
+            let mut payload = Vec::new();
+            string(&mut payload, tag);
+            packet(0x08, &payload)
+        } else {
+            packet(0x08, &[status, 0, 0])
+        }
+    };
+    c.send_batch(&[pack_response(3, "DownloadingFinished")]);
     c.wait_until("ResourcePackStack", |c| {
         c.has_packet(PK_RESOURCE_PACK_STACK)
     });
-    c.send_batch(&[packet(0x08, &[4, 0, 0])]);
+    c.send_batch(&[pack_response(4, "ResourcePackStackFinished")]);
     c.wait_until("StartGame", |c| c.has_packet(PK_START_GAME));
+    // From 2193 JigsawStructureData must precede StartGame
+    // or the real client disconnects (MissingStructureData).
+    if protocol >= 2193 {
+        let jigsaw = c.first_packet(PK_JIGSAW_STRUCTURE_DATA)
+            .expect("jigsaw before StartGame").0;
+        let start = c.first_packet(PK_START_GAME).unwrap().0;
+        assert!(jigsaw < start,
+            "protocol {} jigsaw {jigsaw} !< start {start}", protocol);
+    } else {
+        assert!(!c.has_packet(PK_JIGSAW_STRUCTURE_DATA),
+            "protocol {} unexpected jigsaw", protocol);
+    }
     let mut radius_payload = Vec::new();
     varuint(4, &mut radius_payload); // zigzag radius 2
     c.send_batch(&[packet(0x45, &radius_payload)]);

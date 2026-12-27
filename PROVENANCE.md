@@ -141,8 +141,8 @@ any of them.
 Three different things live in this tree. Do not conflate them:
 
 1. **Vendored upstream crates** under `crates/` — copied from
-   [Velors](https://github.com/velors-rust/velors)
-   (LGPL-3.0-or-later, see NOTICE.md; each crate now also carries
+   the upstream project attributed in NOTICE.md
+   (LGPL-3.0-or-later; each crate now also carries
    its own `LICENSE`, copied verbatim from the repo-root LICENSE).
    Five vendored crates are direct dependencies of the Bedrock
    server package (core, world, gameplay, items, command), plus

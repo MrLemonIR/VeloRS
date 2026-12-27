@@ -2,8 +2,8 @@
 //! plugin form — folder, native/script/binary/WASM single
 //! file — with embedded manifest/config and a per-plugin data
 //! folder; archives (.zip/.rsar/…) refused. These run without
-//! the `core-tests` feature (whose in-crate test build is
-//! currently broken upstream in unrelated modules); the same
+//! the `core-tests` feature so the default test compile stays
+//! small (gated groups: `scripts/run-tests.sh core`); the same
 //! coverage also lives as unit tests in src/plugins.rs.
 
 use std::path::{Path, PathBuf};

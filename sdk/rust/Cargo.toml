@@ -9,7 +9,10 @@ license = "MIT"
 serde_json = "1"
 
 # Plugins must catch their own panics at the ABI boundary (the SDK
-# does); keep unwind so catch_unwind works in the cdylib.
+# does); keep unwind so catch_unwind works in the cdylib. Cargo
+# ignores this profile while the SDK is a workspace member (the
+# root profile wins, hence the metadata warning); it takes effect
+# when a plugin project uses this crate standalone.
 [profile.release]
 panic = "unwind"
 

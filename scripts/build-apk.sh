@@ -155,7 +155,7 @@ echo "== cargo build aarch64-linux-android (release, -j$BH_JOBS)"
 # slot holder printed the mode above). BH_NO_VELORS_GAMEPLAY=1
 # in the environment is the only opt-out; this script does not
 # set or clear the cfg itself.
-cargo rustc -j"$BH_JOBS" --release --lib --target aarch64-linux-android --crate-type cdylib
+cargo rustc -j"$BH_JOBS" --release --locked --lib --target aarch64-linux-android --crate-type cdylib
 # lib crate name is still pocketrust (see Cargo.toml) -> libpocketrust.so
 cp target/aarch64-linux-android/release/libpocketrust.so dist/apk/lib/arm64-v8a/
 echo "== javac"

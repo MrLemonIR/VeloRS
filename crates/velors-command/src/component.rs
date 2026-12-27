@@ -1641,6 +1641,51 @@ pub fn bedrock_plain_text(raw: &str) -> String {
     out
 }
 
+/// Checked form for JSON commands (/tellraw, /titleraw):
+/// `None` when the input is not a decodable component, so
+/// the caller errors instead of sending the invalid JSON
+/// verbatim as chat/title text (P1-61). Plain text is
+/// accepted only when `require_json` is false; a quoted
+/// string component counts as JSON. Colour/click/hover/
+/// selector/score parts still flatten to plain text (the
+/// Bedrock rawtext packet form is not wired yet).
+pub fn bedrock_plain_text_checked(
+    raw: &str,
+    require_json: bool,
+) -> Option<String> {
+    let framed = raw.trim();
+    let json_like = framed.starts_with('{')
+        || framed.starts_with('[')
+        || framed.starts_with('"')
+        || framed.starts_with('\'');
+    if !json_like {
+        return if require_json {
+            None
+        } else {
+            Some(raw.to_string())
+        };
+    }
+    if framed.starts_with('"') || framed.starts_with('\'') {
+        return match super::snbt::parse_fully(framed) {
+            Ok(Tag::String(text)) => {
+                Some(text.to_string_lossy())
+            }
+            _ => None,
+        };
+    }
+    let tag = super::snbt::parse_fully(framed).ok()?;
+    let cache = ValidCache::default();
+    let mut out = String::new();
+    if flatten_rawtext(&tag, &cache, &mut out) {
+        return Some(out);
+    }
+    if !component_ok(&tag, Some(&cache)) {
+        return None;
+    }
+    flatten_component(&tag, &mut out, &cache);
+    Some(out)
+}
+
 #[cfg(test)]
 mod tests {
     use super::{bedrock_plain_text, decode};
