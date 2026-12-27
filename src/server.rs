@@ -45257,6 +45257,12 @@ impl Game {
                     // (SPIN_ATTACK pose flag clear after
                     // duration is owed: PoseState has no
                     // server-side spin timer yet, named).
+                    if let Some(player) = self.players.get_mut(&addr) {
+                        player.riptide_spin_until = Some(
+                            self.total_ticks
+                                + crate::animations::duration::
+                                    RIPTIDE_SPIN);
+                    }
                     if let Some(player) = self.players.get(&addr) {
                         let (runtime, pos, dim) = (
                             player.runtime_id(),
@@ -45267,6 +45273,9 @@ impl Game {
                                 RiptideSpin { level: riptide },
                             runtime, pos, dim, Some(addr));
                     }
+                    // BUGFIX #1: broadcast the SPIN_ATTACK pose
+                    // (bit 56) to seers now that it is set.
+                    self.broadcast_pose(addr);
                     self.damage_held(addr, 1);
                     self.fire_next_wave_after(
                         "player.riptide", json!({
@@ -45279,6 +45288,13 @@ impl Game {
                         }));
                     return (true, true);
                 }
+                // BUGFIX #2: charging/holding-trident pose,
+                // synced to other players (begin_use sets
+                // USING_ITEM + ArmPose::ThrowTrident and
+                // broadcasts on change); cleared right below
+                // once the throw itself fires.
+                self.begin_use(addr,
+                    crate::animations::UseKind::TridentCharge, false);
                 if mode != 1 {
                     self.consume_one_held(addr);
                 }
@@ -45307,8 +45323,7 @@ impl Game {
                         }
                     }
                 }
-                // BH-hooks: release cue (no held charge state
-                // exists server-side for trident yet).
+                // BH-hooks: release cue.
                 if let Some(player) = self.players.get(&addr) {
                     let (runtime, pos, dim) = (
                         player.runtime_id(),
@@ -45317,6 +45332,8 @@ impl Game {
                         crate::animations::CueTrigger::TridentThrow,
                         runtime, pos, dim, Some(addr));
                 }
+                // BUGFIX #2: charge state ends with the throw.
+                self.end_use(addr);
                 (true, true)
             }
             "minecraft:wind_charge" => {
@@ -57959,6 +57976,19 @@ impl Game {
                 self.tick_block_breaking(*addr);
             }
             self.check_timed_use(*addr);
+            // BUGFIX #1: riptide SPIN_ATTACK pose flag (bit 56)
+            // clears + re-broadcasts after duration::RIPTIDE_SPIN
+            // ticks, syncing the spin animation end to seers.
+            let spin_done = self.players.get(addr)
+                .and_then(|p| p.riptide_spin_until)
+                .map(|until| self.total_ticks >= until)
+                .unwrap_or(false);
+            if spin_done {
+                if let Some(player) = self.players.get_mut(addr) {
+                    player.riptide_spin_until = None;
+                }
+                self.broadcast_pose(*addr);
+            }
             let eating_done = self
                 .players
                 .get(addr)
@@ -63753,6 +63783,18 @@ impl Game {
                     Some(dimension),
                 );
             }
+            EntityEvent::LevelEvent {
+                event,
+                position,
+                data,
+                dimension,
+            } => {
+                self.broadcast_level_event(
+                    event,
+                    (position[0] as f32, position[1] as f32, position[2] as f32),
+                    data, None, dimension,
+                );
+            }
             EntityEvent::EggThrow {
                 player_id, egg_id, position, dimension,
                 num_hatches, hatching_type,
@@ -63870,6 +63912,24 @@ impl Game {
                          velocity[2] as f32)),
                         None, Some(dimension));
                 }
+            }
+            EntityEvent::SilverfishBlockExit { position, dimension } => {
+                // BUGFIX #9: spawn + the vanilla ActorEvent 27
+                // exit-block wiggle on the new mob; SpawnMob
+                // alone has no id yet to hang the event on.
+                let id = self.spawn_mob(
+                    "minecraft:silverfish", position, dimension,
+                    true, false, None, Some(false));
+                self.apply_entity_event(EntityEvent::ActorEvent {
+                    id, event: 27, data: 0,
+                });
+            }
+            EntityEvent::FishingHookCue { trigger, runtime, pos, dim } => {
+                // BUGFIX #10: fish-approaching-bobber state
+                // (bubble/tease/bite, ActorEvent 11/14/13) --
+                // entities forwards the edge here since it
+                // cannot reach send_cues directly.
+                self.send_cues(trigger, runtime, pos, dim, None);
             }
             EntityEvent::SlimeSplit {
                 id,
@@ -64861,6 +64921,14 @@ impl Game {
                         None => return,
                     };
                 if cause == "enderman" {
+                    // BUGFIX #8: particle swirl at both
+                    // ends of the teleport, not just sound.
+                    self.broadcast_level_event(
+                        crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        (from[0] as f32, from[1] as f32,
+                         from[2] as f32),
+                        0, None, dimension);
                     self.apply_entity_event(
                         EntityEvent::Sound {
                             name: "mob.endermen.portal"
@@ -64868,6 +64936,12 @@ impl Game {
                             position: to, volume: 1.0,
                             pitch: 1.0, dimension,
                         });
+                    self.broadcast_level_event(
+                        crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        (to[0] as f32, to[1] as f32,
+                         to[2] as f32),
+                        0, None, dimension);
                 }
                 self.apply_entity_event(
                     EntityEvent::MobMoved {

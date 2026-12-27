@@ -844,6 +844,9 @@ pub struct Player {
     /// Shield raised (use-item with shield held/offhand).
     pub blocking: bool,
     pub bow_draw_tick: Option<u64>,
+    /// Riptide trident spin: tick at which the SPIN_ATTACK
+    /// pose flag (bit 56) should clear and re-broadcast.
+    pub riptide_spin_until: Option<u64>,
     pub fishing: Option<i64>,
     pub regen_timer: i32,
     // broadcast bookkeeping
@@ -1164,6 +1167,7 @@ impl Player {
             eating: None,
             blocking: false,
             bow_draw_tick: None,
+            riptide_spin_until: None,
             fishing: None,
             regen_timer: 0,
             last_broadcast_pos: None,
@@ -1564,6 +1568,7 @@ impl Player {
         };
         self.state.gliding = action_live && self.gliding;
         self.state.swimming = action_live && self.swimming;
+        self.state.spin_attack = action_live && self.riptide_spin_until.is_some();
         self.state.crawling = action_live && self.crawling;
         self.state.on_fire = !self.dead && self.fire_ticks > 0;
         self.state.riding = action_live && self.riding.is_some();

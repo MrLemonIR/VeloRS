@@ -2141,9 +2141,27 @@ pub enum EntityEvent {
     Sound { name: String, position: DVec3, volume: f64, pitch: f64,
             dimension: i32 },
     Particle { name: String, position: DVec3, dimension: i32 },
+    /// BUGFIX #8: generic LevelEvent-particle push (no
+    /// matching Particle variant exists for events like
+    /// the teleport particle swirl, LevelEvent 2013).
+    LevelEvent { event: i64, position: DVec3, data: i64, dimension: i32 },
     SpawnMob { kind: String, position: DVec3, dimension: i32, baby: bool,
                size: Option<i32>, persistent: bool, natural: bool,
                velocity: DVec3, color: Option<i32> },
+    /// BUGFIX #9: silverfish exiting an infested block needs
+    /// the vanilla ActorEvent 27 exit-block wiggle on the new
+    /// mob; the generic SpawnMob variant has no id to attach
+    /// it to until the server assigns one, so this dedicated
+    /// variant spawns + emits together.
+    SilverfishBlockExit { position: DVec3, dimension: i32 },
+    /// BUGFIX #10: forward a fishing-hook bubble/tease/bite
+    /// approach-state cue (ActorEvent 11/14/13) to server
+    /// `send_cues`; entities cannot reach `send_cues`
+    /// directly, and the hook runtime is never in
+    /// `seen_mobs` so a raw ActorEvent push would reach
+    /// nobody.
+    FishingHookCue { trigger: crate::animations::CueTrigger,
+                      runtime: i64, pos: (f32, f32, f32), dim: i32 },
     SpawnItem { name: String, count: i32, position: DVec3, velocity: DVec3,
                 pickup_delay: i32, dimension: i32 },
     /// Lane29 `entity.drop_item`: a mob-origin drop with its
@@ -4135,6 +4153,12 @@ pub struct Mob {
     pub home: DVec3,
     pub burst: i32,
     pub charge: i32,
+    /// BUGFIX #4: Warden sonic boom charge-up deadline (tick),
+    /// 0 = not charging. Set when the attack begins, cleared
+    /// once the boom actually fires; lets the ~60-tick vanilla
+    /// telegraph (and its SONIC_BOOM metadata flag) run before
+    /// damage/particles/sound, instead of firing instantly.
+    pub warden_sonic_charge_until: u64,
     pub xp_value: i32,
     pub fall_distance: f64,
     pub in_love: bool,
@@ -4563,7 +4587,8 @@ impl Mob {
             held_block: None, barter_loot: None,
             piglin: PiglinState::default(), door_progress: 0,
             enter_block: None, enter_block_suppressed: false,
-            home: position, burst: 0, charge: 0, xp_value,
+            home: position, burst: 0, charge: 0,
+            warden_sonic_charge_until: 0, xp_value,
             fall_distance: 0.0, in_love: false, climbing: false,
             admire_until: 0, look_target: None, hop_cooldown: 0,
             air_ticks: 0, despawn_idle: 0, despawn_gate_until: 0,
@@ -5566,6 +5591,18 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     if e.short == "creeper" && e.fuse > 0 && !e.dead {
         flags |= 1 << 10; // IGNITED
     }
+    // BUGFIX #5: Wither spawn-charge telegraph. health_fraction
+    // was already synced via the health attribute, but clients
+    // never got the CHARGED flag, the WITHER_INVULNERABLE_TIME
+    // key (48), or the scale growth that goes with the charge.
+    let wither_charge_ticks_left: i32 = if let
+        crate::mob_hostile::HostileMachine::WitherCharge(c) = &e.hostile
+    {
+        if c.invulnerable() { c.ticks_left } else { 0 }
+    } else { 0 };
+    if wither_charge_ticks_left > 0 {
+        flags |= 1 << 27; // CHARGED
+    }
     // Bow/crossbow draw pose: USING_ITEM flag (4) + key 25.
     // `charge` is the draw timer for ranged mobs (see mob_ai).
     // The pose value owns the wire flag
@@ -5622,6 +5659,12 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     let meta_scale = if e.short == "tnt" {
         velors_gameplay::tnt::PrimedTnt::anim_scale(
             e.fuse.clamp(i64::from(i32::MIN), i64::from(i32::MAX)) as i32)
+    } else if wither_charge_ticks_left > 0 {
+        // BUGFIX #5: grow 0.5 -> 1.0 over the charge, same
+        // ticks-remaining ratio health_fraction already uses.
+        let done = 1.0 - wither_charge_ticks_left as f64
+            / crate::mob_hostile::WITHER_CHARGE_TICKS as f64;
+        e.scale * (0.5 + done * 0.5)
     } else {
         e.scale
     };
@@ -5641,12 +5684,30 @@ pub fn mob_metadata_bytes(e: &Mob) -> Vec<u8> {
     // ticks; stun wins, matching RavagerPose::pose order) —
     // STUNNED 83 / ROARING 84. Dirty is emitted only on the
     // machine's pose_dirty transition edge there.
-    let flags2: i64 = if e.short == "ravager" && !e.dead {
+    let mut flags2: i64 = if e.short == "ravager" && !e.dead {
         if e.charge > 0 { 1 << (83 - 64) }
         else if e.burst > 0 { 1 << (84 - 64) }
         else { 0 }
     } else { 0 };
+    // BUGFIX #3: Piglin admiring gold (AI tracks admire_until +
+    // the held offhand item already) never surfaced the ADMIRING
+    // flag (bit 94) to clients, so the admire pose never played.
+    if e.short == "piglin" && e.admire_until != 0 && !e.dead {
+        flags2 |= 1 << (94 - 64);
+    }
+    // BUGFIX #4: Warden sonic boom charge telegraph (bit 107),
+    // driven by the same warden_sonic_charge_until deadline that
+    // gates the actual boom (see mob_ai_inner's warden block).
+    if e.short == "warden" && e.warden_sonic_charge_until != 0 && !e.dead {
+        flags2 |= 1 << (107 - 64);
+    }
     enc(92, 7, &move |w| { w.varint(flags2); });
+    // BUGFIX #5: WITHER_INVULNERABLE_TIME (key 48) — ticks
+    // remaining in the spawn charge, paired with the CHARGED
+    // flag above; 0 once the charge ends.
+    if e.short == "wither" {
+        enc(48, 2, &move |w| { w.varint(wither_charge_ticks_left as i64); });
+    }
     enc(38, 3, &|w| { w.lef32(meta_scale as f32); }); // SCALE
     enc(53, 3, &|w| { w.lef32(width as f32); });
     enc(54, 3, &|w| { w.lef32(height as f32); });
@@ -8194,6 +8255,15 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             cause: "death".into(),
         });
     }
+    // BUGFIX #7: fire the vanilla death-sequence event once;
+    // tick_corpse below keeps the corpse around for
+    // duration::DRAGON_DEATH (~10s) instead of the generic
+    // 1s corpse delay so the sequence has time to play.
+    if e.short == "ender_dragon" {
+        events.push(EntityEvent::ActorEvent {
+            id: e.runtime_id, event: 37, data: 0,
+        });
+    }
     e.dead = true;
     // Corpse state: RemoveMob is deferred DEATH_TICKS ticks
     // (see tick_corpse). Instant only for crystal/despawn.
@@ -8218,7 +8288,16 @@ fn tick_corpse(e: &mut Mob, world: Option<&dyn BlockAccess>)
     -> Vec<EntityEvent>
 {
     let mut events = Vec::new();
-    if !e.dead || e.death_ticks >= DEATH_TICKS {
+    // BUGFIX #7: Ender Dragon keeps its multi-second vanilla
+    // death sequence (duration::DRAGON_DEATH, ~10s) before
+    // removal instead of the generic 1s corpse delay; every
+    // other mob is unaffected.
+    let corpse_ticks = if e.short == "ender_dragon" {
+        crate::animations::duration::DRAGON_DEATH as u32
+    } else {
+        DEATH_TICKS
+    };
+    if !e.dead || e.death_ticks >= corpse_ticks {
         return events;
     }
     e.age += 1;
@@ -8251,7 +8330,7 @@ fn tick_corpse(e: &mut Mob, world: Option<&dyn BlockAccess>)
             });
         }
     }
-    if e.death_ticks >= DEATH_TICKS {
+    if e.death_ticks >= corpse_ticks {
         // Vanilla death poof at corpse expiry.
         events.push(EntityEvent::Particle {
             name: "minecraft:basic_smoke_particle".into(),
@@ -8314,10 +8393,25 @@ fn enderman_teleport(e: &mut Mob, world: &dyn BlockAccess,
                         cause: "enderman",
                     });
                 } else {
+                    // BUGFIX #8: teleport particle swirl at
+                    // both the origin and destination, not
+                    // just the sound.
+                    events.push(EntityEvent::LevelEvent {
+                        event: crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        position: from, data: 0,
+                        dimension: e.dimension,
+                    });
                     events.push(EntityEvent::Sound {
                         name: "mob.endermen.portal".into(),
                         position: e.position, volume: 1.0,
                         pitch: 1.0, dimension: e.dimension,
+                    });
+                    events.push(EntityEvent::LevelEvent {
+                        event: crate::animations::level_event::
+                            PARTICLES_TELEPORT,
+                        position: e.position, data: 0,
+                        dimension: e.dimension,
                     });
                     events.push(EntityEvent::MobMoved {
                         id: e.runtime_id, position: e.position,
@@ -13505,14 +13599,15 @@ fn silverfish_wake_tick(e: &mut Mob, world: &dyn BlockAccess,
                 events.push(EntityEvent::SetBlock {
                     x, y, z, name: host, dimension: e.dimension,
                 });
-                events.push(EntityEvent::SpawnMob {
-                    kind: "minecraft:silverfish".into(),
+                // BUGFIX #9: dedicated event spawns the new
+                // silverfish AND fires the ActorEvent 27
+                // exit-block wiggle once the server assigns
+                // it an id (plain SpawnMob has none to emit
+                // the wiggle for here).
+                events.push(EntityEvent::SilverfishBlockExit {
                     position: [f64::from(x) + 0.5, f64::from(y),
                                f64::from(z) + 0.5],
                     dimension: e.dimension,
-                    baby: false, size: None, persistent: false,
-                    natural: true, velocity: [0.0; 3],
-                    color: None,
                 });
                 if e.rng.chance(decision.chain_stop_chance) {
                     break 'scan;
@@ -16010,11 +16105,23 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 // inline fired both at 60t).
                 let sees = line_of_sight(
                     world, e.dimension, pos, target.position);
+                let prev_charge = e.charge;
                 let decision = crate::mob_hostile::
                     guardian_tick_decision(
                         e.short == "elder_guardian",
                         ctx.difficulty, tdist, sees, e.charge);
                 e.charge = decision.next_charge;
+                // BUGFIX #6: beam-start edge only (steady charging
+                // ticks stay silent) — GUARDIAN_ATTACK ActorEvent
+                // (28) plus a metadata resend so TARGET_EID (key 6)
+                // reaches clients right as the beam begins.
+                if prev_charge == 0 && decision.next_charge == 1 {
+                    events.push(EntityEvent::ActorEvent {
+                        id: e.runtime_id, event: 28, data: 0,
+                    });
+                    events.push(EntityEvent::MobMetadataDirty {
+                        id: e.runtime_id });
+                }
                 if !decision.keeps_target {
                     // Normal guardian drops a target that
                     // closed inside 3 blocks (elder keeps
@@ -17259,55 +17366,71 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
             // reach but in range (vanilla: bypasses armor/shield,
             // approximated as plain damage here).
             if e.short == "warden" {
-                // mob_hostile warden_tick_decision (sonic;
-                // anger decay already applied earlier this
-                // tick, decision recomputes it identically).
-                let sees = line_of_sight(
-                    world, e.dimension, pos, target.position);
-                let decision = crate::mob_hostile::
-                    warden_tick_decision(
-                        now, e.brain.anger, tdist, sees,
-                        e.shoot_cooldown);
-                if decision.sonic_boom
-                    && crate::mob_hostile::warden_sonic_in_range(
-                        pos.into(), target.position.into())
-                    && crate::mob_hostile::warden_prefers_boom(
-                        tdist, tdist <= reach,
-                        e.shoot_cooldown <= 0)
-                {
-                e.shoot_cooldown = decision.next_shoot_cooldown;
-                for pp in crate::mob_hostile::warden_sonic_particles(
-                    pos.into(),
-                    crate::mob_hostile::Vec3::new(
-                        target.position[0],
-                        target.position[1] + 1.62,
-                        target.position[2]))
-                {
-                    events.push(EntityEvent::Particle {
-                        name: "minecraft:sonic_explosion".into(),
-                        position: pp.components(), dimension: e.dimension,
-                    });
-                }
-                if let Some(s) = sound_event(e, "sonic_boom", 3.0, None) {
-                    events.push(s);
-                }
-                match target.target_ref {
-                    TargetRef::Player(pid) => events.push(
-                        EntityEvent::PlayerDamage {
-                            player_id: pid, amount: decision.sonic_damage,
-                            cause: "warden".into(),
-                            knockback_from: Some(pos),
-                            knockback_strength: 0.6 }),
-                    TargetRef::Mob(mid) => events.push(
-                        EntityEvent::MobDamage {
-                            target_id: mid, amount: decision.sonic_damage,
-                            source: Some(TargetRef::Mob(e.runtime_id)),
-                            cause: "warden".into(),
-                            knockback: knockback_toward(
-                                pos, target.position, 0.6) }),
+                // BUGFIX #4: two-phase telegraph. While not yet
+                // charging, only decide whether to START the
+                // ~60-tick charge (no particles/sound/damage
+                // yet); the SONIC_BOOM metadata flag (bit 107,
+                // see mob_metadata_bytes) is driven by
+                // `warden_sonic_charge_until != 0` so other
+                // clients see the telegraph. Once the charge
+                // elapses, fire the actual boom below.
+                if e.warden_sonic_charge_until == 0 {
+                    // mob_hostile warden_tick_decision (sonic;
+                    // anger decay already applied earlier this
+                    // tick, decision recomputes it identically).
+                    let sees = line_of_sight(
+                        world, e.dimension, pos, target.position);
+                    let decision = crate::mob_hostile::
+                        warden_tick_decision(
+                            now, e.brain.anger, tdist, sees,
+                            e.shoot_cooldown);
+                    if decision.sonic_boom
+                        && crate::mob_hostile::warden_sonic_in_range(
+                            pos.into(), target.position.into())
+                        && crate::mob_hostile::warden_prefers_boom(
+                            tdist, tdist <= reach,
+                            e.shoot_cooldown <= 0)
+                    {
+                        e.shoot_cooldown = decision.next_shoot_cooldown;
+                        e.warden_sonic_charge_until = now
+                            + crate::mob_hostile::WARDEN_SONIC_DURATION as u64;
+                    }
+                } else if now >= e.warden_sonic_charge_until {
+                    e.warden_sonic_charge_until = 0;
+                    for pp in crate::mob_hostile::warden_sonic_particles(
+                        pos.into(),
+                        crate::mob_hostile::Vec3::new(
+                            target.position[0],
+                            target.position[1] + 1.62,
+                            target.position[2]))
+                    {
+                        events.push(EntityEvent::Particle {
+                            name: "minecraft:sonic_explosion".into(),
+                            position: pp.components(), dimension: e.dimension,
+                        });
+                    }
+                    if let Some(s) = sound_event(e, "sonic_boom", 3.0, None) {
+                        events.push(s);
+                    }
+                    match target.target_ref {
+                        TargetRef::Player(pid) => events.push(
+                            EntityEvent::PlayerDamage {
+                                player_id: pid,
+                                amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
+                                cause: "warden".into(),
+                                knockback_from: Some(pos),
+                                knockback_strength: 0.6 }),
+                        TargetRef::Mob(mid) => events.push(
+                            EntityEvent::MobDamage {
+                                target_id: mid,
+                                amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
+                                source: Some(TargetRef::Mob(e.runtime_id)),
+                                cause: "warden".into(),
+                                knockback: knockback_toward(
+                                    pos, target.position, 0.6) }),
+                    }
                 }
             }
-                }
             // melee family (zombie/spider/enderman/slime/hoglin/
             // piglin/silverfish/endermite/wolf/golem/bee/phantom)
             if e.short == "enderman" && tdist > 20.0 && e.rng.chance(0.02) {
@@ -21175,6 +21298,30 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
             e.catch_tick = Some(ctx.tick + crate::inventory::gameplay::fishing_bite_delay_ticks(roll, e.fishing_lure));
         }
         drag = 0.92;
+        // BUGFIX #10: fish-approaching-bobber state was never
+        // sent (bubble/tease/bite, ActorEvent 11/14/13) --
+        // forward each phase's per-tick edge to server
+        // send_cues via the new FishingHookCue variant.
+        let prev_tick = ctx.tick.saturating_sub(1);
+        let hook_pos = (pos[0] as f32, pos[1] as f32, pos[2] as f32);
+        for call in [
+            crate::animations::emit::fishing_bubble_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+            crate::animations::emit::fishing_tease_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+            crate::animations::emit::fishing_bite_edge(
+                prev_tick, ctx.tick, e.catch_tick, in_water,
+                e.runtime_id, hook_pos, e.dimension),
+        ] {
+            if let Some(call) = call {
+                let (trigger, runtime, p, dim, _addr) = call.args();
+                events.push(EntityEvent::FishingHookCue {
+                    trigger, runtime, pos: p, dim,
+                });
+            }
+        }
     }
     if e.kind == "minecraft:shulker_bullet" {
         if let Some(tp) = e.homing_target {

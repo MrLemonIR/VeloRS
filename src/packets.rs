@@ -801,6 +801,8 @@ pub struct PlayerState {
     pub crawling: bool,
     pub on_fire: bool,
     pub riding: bool,
+    /// Riptide trident spin pose (SPIN_ATTACK, bit 56).
+    pub spin_attack: bool,
     pub bed_position: Option<BlockPos>,
 }
 
@@ -847,7 +849,8 @@ impl Default for PlayerState {
             last_auth_tick: 0,
             use_flags: 0, blocking: false, sleeping: false,
             gliding: false, swimming: false, crawling: false,
-            on_fire: false, riding: false, bed_position: None,
+            on_fire: false, riding: false, spin_attack: false,
+            bed_position: None,
         }
     }
 }
@@ -3089,6 +3092,7 @@ pub fn entity_metadata_bytes(player: &PlayerState, full: bool) -> Vec<u8> {
         || player.blocking { flags |= 1 << 4; }
     if player.gliding { flags |= 1i64 << 32; }
     if player.swimming { flags |= 1i64 << 57; }
+    if player.spin_attack { flags |= 1i64 << 56; }
     // Extended word (key 92, bit flag-64): blocking 72,
     // sleeping 76, crawling 114.
     let mut flags_ext: i64 = 0;
