@@ -341,6 +341,7 @@ pub fn inbound_allowed(adapter: &SessionAdapter, packet_id: u64) -> bool {
             | PK_ITEM_STACK_REQUEST
             | PK_TEXT
             | PK_COMMAND_REQUEST
+            | PK_COMMAND_BLOCK_UPDATE
             | PK_INTERACT
             | PK_MOB_EQUIPMENT
             | PK_MOVE_PLAYER
