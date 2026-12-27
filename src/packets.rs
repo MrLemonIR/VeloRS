@@ -117,6 +117,8 @@ pub mod ids {
     pub const PK_UPDATE_ADVENTURE_SETTINGS: u64 = 0xBC;
     pub const PK_REQUEST_NETWORK_SETTINGS: u64 = 0xC1;
     pub const PK_SERVERBOUND_LOADING_SCREEN: u64 = 0x138;
+    /// JigsawStructureData (2193+): must precede StartGame.
+    pub const PK_JIGSAW_STRUCTURE_DATA: u64 = 313;
     pub const PK_COMPLETED_USING_ITEM: u64 = 0x8E;
     pub const PK_LEVEL_SOUND_EVENT: u64 = 0x7B;
     // ActorEvent is defined out of order in Python (after AddActor).
@@ -552,7 +554,7 @@ impl ItemStack {
         s.count = count;
         s
     }
-    /// Merge identity: name + meta + bundle contents
+    /// Merge identity: name + meta + NBT + bundle contents
     /// (empty-normalised; `stack_id` and `selected` ignored
     /// at every nesting depth). Single owner for
     /// `ItemStack` bundle identity — `inventory::same_item`
@@ -561,11 +563,17 @@ impl ItemStack {
     /// their own type. Two bundles holding different items
     /// must never merge, and identical contents built
     /// independently (fresh inner ids) must. This stack's
-    /// own NBT is deliberately not identity here
-    /// (pre-existing Python semantics; merge lanes gate NBT
-    /// separately), but inner stacks' NBT is.
+    /// own NBT is identity too (P1-48): merging a renamed/
+    /// enchanted/firework stack onto a plain one used to
+    /// keep the destination's identity and lose the
+    /// source's NBT (or rename the whole merged stack).
+    /// `None` and `Some(empty)` NBT are the same carrier.
     pub fn same_item(&self, other: &ItemStack) -> bool {
+        fn nbt<'a>(s: &'a ItemStack) -> Option<&'a [u8]> {
+            s.nbt.as_deref().filter(|n| !n.is_empty())
+        }
         self.name == other.name && self.meta == other.meta
+            && nbt(self) == nbt(other)
             && bundle_eq(&self.bundle, &other.bundle)
     }
     pub fn numeric_id(&self) -> i16 {
@@ -7559,8 +7567,34 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
             }
         }
     }
+    // P1-7: the claimed name is identity here (offline
+    // login: ops/whitelist/bans/player-file all key on
+    // it), yet it was taken verbatim -- unbounded length,
+    // newlines/control chars (log injection, fake chat
+    // lines), section-sign formatting, and leading/
+    // trailing space variants of an op name. Sanitise
+    // once, before the offline uuid is derived from it,
+    // so every consumer sees the same name.
+    info.username = sanitize_username(&info.username);
     info.uuid = player_uuid.unwrap_or_else(|| uuid5_oid(&format!("offline:{}", info.username)));
     info
+}
+
+/// P1-7: trim, strip control/format characters, cap at
+/// 32 chars (Xbox gamertags are <=16; offline/custom
+/// names get headroom). Empty after cleaning falls back
+/// to the same "Player" default as a missing name.
+pub fn sanitize_username(name: &str) -> String {
+    let cleaned: String = name.trim().chars()
+        .filter(|c| !c.is_control() && *c != '§')
+        .take(32)
+        .collect();
+    let cleaned = cleaned.trim().to_string();
+    if cleaned.is_empty() {
+        "Player".to_string()
+    } else {
+        cleaned
+    }
 }
 
 pub fn parse_request_network_settings(payload: &[u8]) -> ParseResult<u32> {
@@ -9736,6 +9770,16 @@ pub fn parse_network_stack_latency(payload: &[u8]) -> ParseResult<(i64, bool)> {
 #[cfg(all(test, feature = "core-tests"))]
 mod tests {
     use super::*;
+
+    #[test]
+    fn sanitize_username_bounds_identity() {
+        // P1-7: trim/control/section-sign stripped,
+        // 32-char cap, empty falls back to Player.
+        assert_eq!(sanitize_username("  Zuri  "), "Zuri");
+        assert_eq!(sanitize_username("Zu\nri§c"), "Zuric");
+        assert_eq!(sanitize_username("\n§"), "Player");
+        assert_eq!(sanitize_username(&"a".repeat(64)).len(), 32);
+    }
 
     fn first_id(packet: &[u8]) -> u64 {
         let mut r = Reader::new(packet);
