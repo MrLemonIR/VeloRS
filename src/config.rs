@@ -1128,7 +1128,7 @@ const _: () = {
         true
     }
     // Literal counts named in the module census prose.
-    assert!(PROPERTIES.len() == 154);
+    assert!(PROPERTIES.len() == 160);
     assert!(BDS_KEYS.len() == 25);
     assert!(BDS_RESTART_KEYS.len() == 1);
     assert!(BDS_KEYS.len() - BDS_RESTART_KEYS.len() == 24);
@@ -1257,7 +1257,7 @@ const _: () = {
             - CONFIG_VETO_GAMERULE_KEYS.len()
             == 28
     );
-    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 129);
+    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 135);
     assert!(RESTART_PROPERTIES.len() == 27);
     assert!(
         intersection_count(RESTART_PROPERTIES, &BDS_KEYS) == 1
@@ -1446,7 +1446,7 @@ const _: () = {
         i += 1;
     }
     assert!(in_census == 25);
-    assert!(PROPERTIES.len() - in_census == 129);
+    assert!(PROPERTIES.len() - in_census == 135);
     // The one BDS restart key is server-portv6 by
     // name (already pinned wired + restart above),
     // not merely some single BDS key.
@@ -2049,6 +2049,12 @@ pub struct Config {
     pub weather_cycle_interval_ticks: u64,
     pub allow_flight: bool,
     pub chat_enabled: bool,
+    pub rank_system_enabled: bool,
+    pub rank_chat_enabled: bool,
+    pub rank_chat_format: String,
+    pub rank_nametag_enabled: bool,
+    pub rank_nametag_format: String,
+    pub rank_expire_notification: bool,
     pub command_blocks_enabled: bool,
     pub entity_visibility_distance: f64,
     pub item_despawn_seconds: u64,
@@ -2270,6 +2276,12 @@ impl Default for Config {
             weather_cycle_interval_ticks: 12000,
             allow_flight: true,
             chat_enabled: true,
+            rank_system_enabled: true,
+            rank_chat_enabled: true,
+            rank_chat_format: crate::ranksystem::settings::DEFAULT_CHAT_FORMAT.to_string(),
+            rank_nametag_enabled: true,
+            rank_nametag_format: crate::ranksystem::settings::DEFAULT_NAMETAG_FORMAT.to_string(),
+            rank_expire_notification: true,
             command_blocks_enabled: true,
             entity_visibility_distance: profile.entity_visibility_distance,
             item_despawn_seconds: 300,
@@ -2434,6 +2446,12 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Gameplay", "weather-cycle-interval-ticks", "Ticks between automatic weather changes (12000 = 10 minutes; minimum 20)."),
     ("Gameplay", "allow-flight", "Allow flight-like movement; false tightens movement correction for survival players."),
     ("Gameplay", "chat-enabled", "Player chat messages are broadcast (commands still work when off)."),
+    ("Rank system", "rank-system-enabled", "Native rank module (ranksystem): rank store, rank permissions, /ranksystem command, chat and nametag formatting. Default true."),
+    ("Rank system", "rank-chat-enabled", "Apply rank chat formatting (rank-chat-format) to player chat. Default true."),
+    ("Rank system", "rank-chat-format", "Chat format template; tags: {chat_ranks_prefix} {chat_highest-rank_prefix} {chat_name-color} {name} {display_name} {message}. Default {chat_ranks_prefix}{chat_name-color}{name}{chat_format}{message}."),
+    ("Rank system", "rank-nametag-enabled", "Apply rank nametag formatting (rank-nametag-format) above player heads. Default true."),
+    ("Rank system", "rank-nametag-format", "Nametag format template; tags: {nametag_ranks_prefix} {nametag_highest-rank_prefix} {nametag_name-color} {name} {display_name}. Default {nametag_ranks_prefix}{nametag_name-color}{name}."),
+    ("Rank system", "rank-expire-notification", "Notify a player when their temporary rank or permission expires. Default true."),
     ("Gameplay", "command-blocks-enabled", "Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). Interaction-gate only: false blocks operator interaction, but command-block execution is NOT wired yet (the redstone trigger has no server consumer), so true does not make command blocks run. Startup: the persisted gamerule is wire-only here, interaction reads this key; /reload re-seeds the gamerule from this file."),
     ("Gameplay", "entity-visibility-distance", "Distance in blocks at which mobs are shown to players, hidden beyond +16 (clamped 16-512)."),
     ("Gameplay", "item-despawn-seconds", "Seconds before dropped items despawn (vanilla 300; 0 = never; clamped to at most 86400)."),
@@ -3307,6 +3325,12 @@ impl Config {
             "weather-cycle-interval-ticks" => effective.weather_cycle_interval_ticks.to_string(),
             "allow-flight" => effective.allow_flight.to_string(),
             "chat-enabled" => effective.chat_enabled.to_string(),
+            "rank-system-enabled" => effective.rank_system_enabled.to_string(),
+            "rank-chat-enabled" => effective.rank_chat_enabled.to_string(),
+            "rank-chat-format" => effective.rank_chat_format.clone(),
+            "rank-nametag-enabled" => effective.rank_nametag_enabled.to_string(),
+            "rank-nametag-format" => effective.rank_nametag_format.clone(),
+            "rank-expire-notification" => effective.rank_expire_notification.to_string(),
             "command-blocks-enabled" => effective.command_blocks_enabled.to_string(),
             "entity-visibility-distance" => effective.entity_visibility_distance.to_string(),
             "item-despawn-seconds" => effective.item_despawn_seconds.to_string(),
@@ -3557,6 +3581,12 @@ impl Config {
             "weather-cycle-interval-ticks" => { self.weather_cycle_interval_ticks = v.parse().map_err(|_| bad(key, v, "u64"))?; }
             "allow-flight" => { self.allow_flight = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "chat-enabled" => { self.chat_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "rank-system-enabled" => { self.rank_system_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "rank-chat-enabled" => { self.rank_chat_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "rank-chat-format" => { self.rank_chat_format = v.to_string(); }
+            "rank-nametag-enabled" => { self.rank_nametag_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "rank-nametag-format" => { self.rank_nametag_format = v.to_string(); }
+            "rank-expire-notification" => { self.rank_expire_notification = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "command-blocks-enabled" => { self.command_blocks_enabled = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "entity-visibility-distance" => { self.entity_visibility_distance = v.parse().map_err(|_| bad(key, v, "f64"))?; }
             "item-despawn-seconds" => { self.item_despawn_seconds = v.parse().map_err(|_| bad(key, v, "u64"))?; }
