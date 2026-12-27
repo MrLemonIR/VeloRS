@@ -7989,6 +7989,21 @@ pub struct ContainerRecord {
     pub last_interacted_slot: Option<usize>,
     pub crafting_ticks: i32,
     pub crafter_triggered: bool,
+    /// Command-block state (kind `CommandBlock` only;
+    /// defaults are the vanilla fresh-block values:
+    /// impulse, Track Output on, Unconditional, Needs
+    /// Redstone -- chain blocks are synced to Always
+    /// Active by the server scheduler).
+    pub command_text: String,
+    pub command_block_mode: u32,
+    pub command_last_output: String,
+    pub command_track_output: bool,
+    pub command_conditional: bool,
+    pub command_needs_redstone: bool,
+    pub command_execute_on_first_tick: bool,
+    pub command_tick_delay: u32,
+    pub command_success_count: i32,
+    pub command_last_success: bool,
     /// Forward-compat pairs, like `EntityRecord::extra`.
     pub extra: Vec<(String, String)>,
 }
@@ -8039,6 +8054,16 @@ impl Default for ContainerRecord {
             last_interacted_slot: None,
             crafting_ticks: 0,
             crafter_triggered: false,
+            command_text: String::new(),
+            command_block_mode: 0,
+            command_last_output: String::new(),
+            command_track_output: true,
+            command_conditional: false,
+            command_needs_redstone: true,
+            command_execute_on_first_tick: false,
+            command_tick_delay: 0,
+            command_success_count: 0,
+            command_last_success: false,
             extra: Vec::new(),
         }
     }
@@ -8231,7 +8256,10 @@ const CONTAINER_NBT_KEYS: &[&str] = &[
     "BeaconPrimary", "BeaconSecondary", "BeaconLevels",
     "DisabledSlots", "Patterns", "IsMovable",
     "CampfireTimers", "LastInteractedSlot", "CraftingTicks",
-    "CrafterTriggered", "velors:extra",
+    "CrafterTriggered", "Command", "CommandBlockMode",
+    "LastOutput", "TrackOutput", "Conditional",
+    "NeedsRedstone", "ExecuteOnFirstTick", "TickDelay",
+    "SuccessCount", "LastSuccess", "velors:extra",
 ];
 
 impl ContainerRecord {
@@ -8316,6 +8344,29 @@ impl ContainerRecord {
         put("CraftingTicks", nbt::Tag::Int(self.crafting_ticks));
         put("CrafterTriggered",
             nbt::Tag::Byte(i8::from(self.crafter_triggered)));
+        // Command-block state: written only for that kind,
+        // so every other record stays byte-identical.
+        if self.kind == "CommandBlock" {
+            put("Command", nbt::Tag::string(&self.command_text));
+            put("CommandBlockMode",
+                nbt::Tag::Int(self.command_block_mode.min(2) as i32));
+            put("LastOutput",
+                nbt::Tag::string(&self.command_last_output));
+            put("TrackOutput",
+                nbt::Tag::Byte(i8::from(self.command_track_output)));
+            put("Conditional",
+                nbt::Tag::Byte(i8::from(self.command_conditional)));
+            put("NeedsRedstone",
+                nbt::Tag::Byte(i8::from(self.command_needs_redstone)));
+            put("ExecuteOnFirstTick", nbt::Tag::Byte(
+                i8::from(self.command_execute_on_first_tick)));
+            put("TickDelay",
+                nbt::Tag::Long(i64::from(self.command_tick_delay)));
+            put("SuccessCount",
+                nbt::Tag::Int(self.command_success_count));
+            put("LastSuccess",
+                nbt::Tag::Byte(i8::from(self.command_last_success)));
+        }
         if !self.extra.is_empty() {
             put("velors:extra", extra_to_nbt(&self.extra));
         }
@@ -8444,6 +8495,20 @@ impl ContainerRecord {
             crafting_ticks: clamp_i32(
                 i64_of("CraftingTicks").unwrap_or(0)),
             crafter_triggered: bool_of("CrafterTriggered", false),
+            command_text: opt_str("Command").unwrap_or_default(),
+            command_block_mode: i64_of("CommandBlockMode")
+                .unwrap_or(0).clamp(0, 2) as u32,
+            command_last_output:
+                opt_str("LastOutput").unwrap_or_default(),
+            command_track_output: bool_of("TrackOutput", true),
+            command_conditional: bool_of("Conditional", false),
+            command_needs_redstone: bool_of("NeedsRedstone", true),
+            command_execute_on_first_tick:
+                bool_of("ExecuteOnFirstTick", false),
+            command_tick_delay: nbt_u32(map, "TickDelay", 0),
+            command_success_count: clamp_i32(
+                i64_of("SuccessCount").unwrap_or(0)),
+            command_last_success: bool_of("LastSuccess", false),
             extra,
         })
     }
@@ -12565,6 +12630,42 @@ mod tests {
             "{restored:?}");
         assert!(remaining.is_empty(), "{remaining:?}");
         let _ = std::fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn command_block_record_nbt_roundtrip() {
+        let rec = ContainerRecord {
+            kind: "CommandBlock".into(),
+            dimension: 1,
+            x: 10,
+            y: 64,
+            z: -2,
+            command_text: "say hi;there".into(),
+            command_block_mode: 1,
+            command_last_output: "hi".into(),
+            command_track_output: false,
+            command_conditional: true,
+            command_needs_redstone: false,
+            command_execute_on_first_tick: true,
+            command_tick_delay: 40,
+            command_success_count: 7,
+            command_last_success: true,
+            ..ContainerRecord::default()
+        };
+        let bytes = encode_containers_nbt(
+            std::slice::from_ref(&rec), &[]).unwrap();
+        let (back, _, errors) = decode_containers_nbt(&bytes).unwrap();
+        assert!(errors.is_empty(), "{errors:?}");
+        assert_eq!(back, vec![rec]);
+        // Absent keys decode to the vanilla defaults.
+        let bare = ContainerRecord {
+            kind: "CommandBlock".into(),
+            ..ContainerRecord::default()
+        };
+        let back = ContainerRecord::from_nbt(&bare.to_nbt()).unwrap();
+        assert!(back.command_needs_redstone);
+        assert!(back.command_track_output);
+        assert!(!back.command_conditional);
     }
 
     #[test]
