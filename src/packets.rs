@@ -5086,7 +5086,10 @@ pub fn parse_command_block_update_packet(payload: &[u8])
     let name = reader.string()?;
     let filtered_name = reader.string()?;
     let should_track_output = reader.bool()?;
-    let tick_delay = reader.le32()?;
+    // TickDelay is a signed int32 on the wire; a negative
+    // value from a modified client means no delay, never
+    // a four-billion-tick wait.
+    let tick_delay = reader.lei32()?.max(0) as u32;
     let execute_on_first_tick = reader.bool()?;
     Some(CommandBlockUpdateData {
         block, position, mode, needs_redstone, conditional,
