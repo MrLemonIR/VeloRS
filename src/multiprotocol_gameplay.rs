@@ -3884,6 +3884,67 @@ fn translate_mob_equipment_inbound(
     Some(w.finish())
 }
 
+/// CommandBlockUpdate (0x4E) normalised to the native 766
+/// shape. Two family deltas: the block position carries a
+/// signed-y BlockPos from protocol 944 (unsigned-y before,
+/// like every other block position), and protocol 2259
+/// appends a trailing `LastOutputIsRawMessage` bool the
+/// native parser does not read, so it is consumed and
+/// dropped here. Everything else (mode, redstone/condition
+/// flags, the four strings, TrackOutput, TickDelay,
+/// ExecuteOnFirstTick) is version-stable across the
+/// supported range.
+fn translate_command_block_update(
+    protocol: u32,
+    packet: &[u8],
+    payload_at: usize,
+) -> Option<Vec<u8>> {
+    let mut r = Reader::new(packet);
+    r.pos = payload_at;
+    let block = r.bool()?;
+    let (position, mode, needs_redstone, conditional, runtime) =
+        if block {
+            let pos = read_block_pos_for(&mut r, protocol)?;
+            let mode = r.varuint32()?;
+            let needs_redstone = r.bool()?;
+            let conditional = r.bool()?;
+            (Some(pos), mode, needs_redstone, conditional, 0u64)
+        } else {
+            (None, 0u32, false, false, r.varuint()?)
+        };
+    let command = r.string()?;
+    let last_output = r.string()?;
+    let name = r.string()?;
+    let filtered_name = r.string()?;
+    let should_track_output = r.bool()?;
+    let tick_delay = r.lei32()?;
+    let execute_on_first_tick = r.bool()?;
+    if protocol >= 2259 {
+        // LastOutputIsRawMessage: present on the wire,
+        // no native field to carry it into.
+        let _last_output_is_raw = r.bool()?;
+    }
+    let mut w = Writer::new();
+    w.packet(PK_COMMAND_BLOCK_UPDATE);
+    w.bool(block);
+    if let Some(pos) = position {
+        w.block_pos(pos.0, pos.1, pos.2);
+        w.varuint32(mode);
+        w.bool(needs_redstone);
+        w.bool(conditional);
+    } else {
+        w.varuint(runtime);
+    }
+    w.string(&command);
+    w.string(&last_output);
+    w.string(&name);
+    w.string(&filtered_name);
+    w.bool(should_track_output);
+    w.lei32(tick_delay);
+    w.bool(execute_on_first_tick);
+    Some(w.finish())
+}
+
 /// Inbound translation entry point. `None` drops the packet;
 /// the native handlers only ever see native-shaped bytes.
 pub fn translate_inbound(
@@ -3935,6 +3996,10 @@ pub fn translate_inbound(
         }
         PK_COMMAND_REQUEST => {
             translate_command_request(protocol, packet, payload_at)
+        }
+        PK_COMMAND_BLOCK_UPDATE => {
+            translate_command_block_update(
+                protocol, packet, payload_at)
         }
         PK_INTERACT => {
             translate_interact(protocol, packet, payload_at)
@@ -4225,6 +4290,77 @@ mod gameplay_tests {
             .unwrap();
         assert_eq!(req.command, "/say hi");
         assert_eq!(req.origin.origin, 0);
+    }
+
+    #[test]
+    fn command_block_update_translates_all_families() {
+        // Build the packet in each family's shape and
+        // check the native handler parser reads back the
+        // same fields: unsigned-y position before 944,
+        // signed-y from 944, trailing
+        // LastOutputIsRawMessage bool from 2259.
+        for protocol in [685, 766, 944, 2225, 2259] {
+            let mut w = Writer::new();
+            w.packet(PK_COMMAND_BLOCK_UPDATE);
+            w.bool(true);
+            write_block_pos_for(&mut w, protocol, (3, -5, 7));
+            w.varuint32(2); // chain
+            w.bool(false); // always active
+            w.bool(true); // conditional
+            w.string("say hi");
+            w.string("hi");
+            w.string("gate");
+            w.string("");
+            w.bool(true); // track output
+            w.lei32(40); // tick delay
+            w.bool(true); // execute on first tick
+            if protocol >= 2259 {
+                w.bool(true); // LastOutputIsRawMessage
+            }
+            let packet = w.finish();
+            let adapter = SessionAdapter::for_protocol(protocol);
+            assert!(inbound_allowed(
+                &adapter, PK_COMMAND_BLOCK_UPDATE));
+            let out = if protocol == 766 {
+                packet.clone()
+            } else {
+                translate_inbound(&adapter, &packet)
+                    .expect("translated")
+            };
+            let parsed = crate::packets::
+                parse_command_block_update_packet(&out[1..])
+                .expect("native parse");
+            assert!(parsed.block);
+            assert_eq!(parsed.position, Some((3, -5, 7)));
+            assert_eq!(parsed.mode, 2);
+            assert!(!parsed.needs_redstone);
+            assert!(parsed.conditional);
+            assert_eq!(parsed.command, "say hi");
+            assert_eq!(parsed.last_output, "hi");
+            assert_eq!(parsed.name, "gate");
+            assert!(parsed.should_track_output);
+            assert_eq!(parsed.tick_delay, 40);
+            assert!(parsed.execute_on_first_tick);
+        }
+        // Minecart form passes through the same path.
+        let mut w = Writer::new();
+        w.packet(PK_COMMAND_BLOCK_UPDATE);
+        w.bool(false);
+        w.varuint(42);
+        w.string("say cart");
+        w.string("");
+        w.string("");
+        w.string("");
+        w.bool(true);
+        w.lei32(0);
+        w.bool(false);
+        let adapter = SessionAdapter::for_protocol(944);
+        let out = translate_inbound(&adapter, &w.finish()).unwrap();
+        let parsed = crate::packets::
+            parse_command_block_update_packet(&out[1..]).unwrap();
+        assert!(!parsed.block);
+        assert_eq!(parsed.minecart_runtime_id, 42);
+        assert_eq!(parsed.command, "say cart");
     }
 
     #[test]
