@@ -10639,6 +10639,9 @@ struct Game {
     /// Unknown keys from loaded player records, preserved on
     /// re-save (keyed by lowercase username).
     player_save_extra: HashMap<String, Vec<(String, String)>>,
+    ranks: crate::ranksystem::RankStore,
+    native_forms: HashMap<u64, (String, crate::ranksystem::forms::FormRequest)>,
+    next_native_form_id: u64,
     /// BH-hooks held-use lifecycle (animations item 17):
     /// per-player PoseState driven by apply_use/clear_use,
     /// the classified UseKind, and crossbow-loaded. Player
@@ -12616,6 +12619,9 @@ impl Game {
             shulker_contents: HashMap::new(),
             trade_sessions: HashMap::new(),
             player_save_extra: HashMap::new(),
+            ranks: crate::ranksystem::RankStore::load(&cfg.data_dir),
+            native_forms: HashMap::new(),
+            next_native_form_id: 1u64 << 40,
             use_pose: HashMap::new(),
             swing_gates: HashMap::new(),
             use_start_tick: HashMap::new(),
@@ -21998,12 +22004,12 @@ impl Game {
             PK_COMMAND_REQUEST if self.in_play(addr) =>
                 self.handle_command_request(addr, payload),
             PK_MODAL_FORM_RESPONSE => {
-                // Plugin form answer (gated: no pending forms =
-                // no parse cost / no snapshot).
-                if self.plugins.has_pending_forms() {
-                    if let Some((form_id, response)) =
-                        parse_modal_form_response(payload)
-                    {
+                if let Some((form_id, response)) =
+                    parse_modal_form_response(payload)
+                {
+                    if self.native_forms.contains_key(&form_id) {
+                        self.rank_form_response(addr, form_id, response);
+                    } else if self.plugins.has_pending_forms() {
                         self.plugin_snapshot();
                         let player = self.plugin_player_json(addr);
                         if self.plugins.handle_form_response(
@@ -22490,6 +22496,7 @@ impl Game {
                  version; refusing to load or overwrite it");
             return;
         }
+        self.rank_on_join(addr);
         // A saved creative/spectator record must not hand a
         // non-operator privileged gamemode on rejoin (e.g.
         // from the old everyone-is-op default, or after a
@@ -25298,7 +25305,11 @@ impl Game {
             return;
         }
         log_line(format!("[chat] <{}> {}", username, message));
-        self.broadcast(text_packet(&message, Some(&username)), None, None);
+        if let Some(formatted) = self.rank_chat_message(&username, &message) {
+            self.broadcast(text_packet(&formatted, None), None, None);
+        } else {
+            self.broadcast(text_packet(&message, Some(&username)), None, None);
+        }
         self.fire_plugin_after("player.chat", json!({
             "player": self.plugin_player_json(addr),
             "message": message,
@@ -58224,6 +58235,9 @@ impl Game {
         self.tick_weather_cycle();
         self.tick_chunk_unload();
         self.tick_autosave();
+        if self.total_ticks % 20 == 0 {
+            self.tick_rank_expiry();
+        }
         if !self.scheduled.is_empty() {
             let now = self.total_ticks;
             let (due, pending): (Vec<_>, Vec<_>) =
@@ -69230,6 +69244,8 @@ impl Game {
                 if !is_op
                     && !self.plugins.has_permission(
                         &player_name, "velors.plugins", false)
+                    && !self.rank_has_permission(
+                        &player_name, "velors.plugins", false)
                 {
                     return commands::CommandResult {
                         success: false,
@@ -69251,12 +69267,18 @@ impl Game {
                     effects: Vec::new(),
                 };
             }
+            if head == "ranksystem" || head == "ranks" {
+                return self.ranksystem_command(
+                    addr, &player_name, is_op, &rest_owned);
+            }
             if let Some((plugin_id, cmd)) =
                 self.plugins.find_command(&head)
             {
                 if let Some(node) = &cmd.permission {
                     if !self.plugins.has_permission(
                         &player_name, node, is_op)
+                        && !self.rank_has_permission(
+                            &player_name, node, is_op)
                     {
                         return commands::CommandResult {
                             success: false,
@@ -69458,6 +69480,838 @@ impl Game {
             }
         }
         result
+    }
+
+    fn rank_settings(&self) -> crate::ranksystem::Settings {
+        crate::ranksystem::Settings::from_config(&self.config())
+    }
+
+    fn rank_data_dir(&self) -> std::path::PathBuf {
+        self.config().data_dir
+    }
+
+    fn rank_has_permission(&self, player: &str, node: &str, is_op: bool) -> bool {
+        if !self.rank_settings().enabled {
+            return false;
+        }
+        self.ranks.has_permission(player, node, is_op)
+    }
+
+    fn rank_msg(
+        template: &str,
+        pairs: &[(&str, &str)],
+    ) -> String {
+        let mut out = template.to_string();
+        for (key, value) in pairs {
+            out = out.replace(&format!("{{%{}}}", key), value);
+        }
+        out
+    }
+
+    fn rank_addr_by_name(&self, name: &str) -> Option<SocketAddr> {
+        self.players
+            .iter()
+            .find(|(_, p)| p.username().eq_ignore_ascii_case(name))
+            .map(|(addr, _)| *addr)
+    }
+
+    fn rank_chat_message(&self, username: &str, message: &str) -> Option<String> {
+        let settings = self.rank_settings();
+        if !settings.enabled || !settings.chat_enabled {
+            return None;
+        }
+        let view = self.ranks.session_view(username, username);
+        let mut out = self.ranks.format_with_tags(&settings.chat_format, &view);
+        if out.contains("{message}") {
+            out = out.replace("{message}", message);
+        }
+        Some(out)
+    }
+
+    fn rank_nametag_for(&self, name: &str, display_name: &str) -> Option<String> {
+        let settings = self.rank_settings();
+        if !settings.enabled || !settings.nametag_enabled {
+            return None;
+        }
+        let view = self.ranks.session_view(name, display_name);
+        Some(self.ranks.format_with_tags(&settings.nametag_format, &view))
+    }
+
+    fn rank_refresh_nametag(&mut self, user: &str) {
+        let Some(addr) = self.rank_addr_by_name(user) else {
+            return;
+        };
+        let name = self.players.get(&addr)
+            .map(|p| p.username().to_string()).unwrap_or_default();
+        let nametag = self.rank_nametag_for(user, &name);
+        let (packet, world, dimension) = {
+            let Some(player) = self.players.get_mut(&addr) else {
+                return;
+            };
+            player.state.nametag_override = nametag;
+            (set_actor_data_packet(&player.state),
+                player.world.clone(), player.dimension)
+        };
+        self.broadcast_in(&world, packet, None, Some(dimension));
+    }
+
+    fn rank_refresh_all_nametags(&mut self) {
+        let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();
+        for addr in addrs {
+            if let Some(player) = self.players.get(&addr) {
+                let name = player.username().to_lowercase();
+                self.rank_refresh_nametag(&name);
+            }
+        }
+    }
+
+    fn rank_on_join(&mut self, addr: SocketAddr) {
+        let name = self.players.get(&addr)
+            .map(|p| p.username().to_string()).unwrap_or_default();
+        if name.is_empty() {
+            return;
+        }
+        let key = name.to_lowercase();
+        if let Some(nametag) = self.rank_nametag_for(&key, &name) {
+            if let Some(player) = self.players.get_mut(&addr) {
+                player.state.nametag_override = Some(nametag);
+            }
+        }
+    }
+
+    fn rank_save_users(&mut self) {
+        let data_dir = self.rank_data_dir();
+        self.ranks.save_users(&data_dir);
+    }
+
+    fn rank_save_ranks(&mut self) {
+        let data_dir = self.rank_data_dir();
+        self.ranks.save_ranks(&data_dir);
+    }
+
+    fn rank_set_rank(
+        &mut self,
+        user: &str,
+        rank: &str,
+        expires: Option<i64>,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.set_rank(user, rank, expires)?;
+        self.rank_save_users();
+        self.fire_plugin_after("ranksystem.user_rank_set", json!({
+            "user": user.to_lowercase(),
+            "rank": rank.to_lowercase(),
+            "expires": expires,
+        }));
+        self.rank_refresh_nametag(user);
+        Ok(())
+    }
+
+    fn rank_remove_rank(
+        &mut self,
+        user: &str,
+        rank: &str,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.remove_rank(user, rank)?;
+        self.rank_save_users();
+        self.fire_plugin_after("ranksystem.user_rank_remove", json!({
+            "user": user.to_lowercase(),
+            "rank": rank.to_lowercase(),
+        }));
+        self.rank_refresh_nametag(user);
+        Ok(())
+    }
+
+    fn rank_set_permission(
+        &mut self,
+        user: &str,
+        node: &str,
+        expires: Option<i64>,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.set_permission(user, node, expires)?;
+        self.rank_save_users();
+        self.fire_plugin_after("ranksystem.user_permission_set", json!({
+            "user": user.to_lowercase(),
+            "node": node,
+            "expires": expires,
+        }));
+        Ok(())
+    }
+
+    fn rank_remove_permission(
+        &mut self,
+        user: &str,
+        node: &str,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.remove_permission(user, node)?;
+        self.rank_save_users();
+        self.fire_plugin_after("ranksystem.user_permission_remove", json!({
+            "user": user.to_lowercase(),
+            "node": node,
+        }));
+        Ok(())
+    }
+
+    fn rank_create_rank(
+        &mut self,
+        name: &str,
+        permissions: &[String],
+        inheritance: &[String],
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.create_rank(name, "", "", "", "", "", permissions, inheritance)?;
+        self.rank_save_ranks();
+        self.rank_refresh_all_nametags();
+        Ok(())
+    }
+
+    fn rank_delete_rank(
+        &mut self,
+        name: &str,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.delete_rank(name)?;
+        self.rank_save_ranks();
+        self.rank_refresh_all_nametags();
+        Ok(())
+    }
+
+    fn rank_edit_rank(
+        &mut self,
+        name: &str,
+        field: &str,
+        value: &str,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.edit_rank(name, field, value)?;
+        self.rank_save_ranks();
+        self.rank_refresh_all_nametags();
+        Ok(())
+    }
+
+    fn rank_set_default(
+        &mut self,
+        name: &str,
+    ) -> Result<(), crate::ranksystem::store::RankError> {
+        self.ranks.set_default_rank(name)?;
+        self.rank_save_ranks();
+        Ok(())
+    }
+
+    fn tick_rank_expiry(&mut self) {
+        let settings = self.rank_settings();
+        if !settings.enabled {
+            return;
+        }
+        let events = self.ranks.tick_expiry(crate::ranksystem::unix_now());
+        if events.is_empty() {
+            return;
+        }
+        self.rank_save_users();
+        for event in events {
+            match event.kind {
+                crate::ranksystem::store::ExpiryKind::Rank => {
+                    self.fire_plugin_after("ranksystem.user_rank_expire", json!({
+                        "user": event.user,
+                        "rank": event.name,
+                    }));
+                    self.fire_plugin_after("ranksystem.user_rank_remove", json!({
+                        "user": event.user,
+                        "rank": event.name,
+                    }));
+                    if settings.expire_notification {
+                        let text = Self::rank_msg(
+                            crate::ranksystem::messages::USER_RANK_EXPIRE_NOTIFY,
+                            &[("rank", &event.name)]);
+                        if let Some(addr) = self.rank_addr_by_name(&event.user) {
+                            if let Some(player) = self.players.get(&addr) {
+                                player.send_packet(text_packet(&text, None));
+                            }
+                        }
+                    }
+                    self.rank_refresh_nametag(&event.user);
+                }
+                crate::ranksystem::store::ExpiryKind::Permission => {
+                    self.fire_plugin_after(
+                        "ranksystem.user_permission_expire", json!({
+                            "user": event.user,
+                            "node": event.name,
+                        }));
+                    self.fire_plugin_after(
+                        "ranksystem.user_permission_remove", json!({
+                            "user": event.user,
+                            "node": event.name,
+                        }));
+                    if settings.expire_notification {
+                        let text = Self::rank_msg(
+                            crate::ranksystem::messages::USER_PERMISSION_EXPIRE_NOTIFY,
+                            &[("permission", &event.name)]);
+                        if let Some(addr) = self.rank_addr_by_name(&event.user) {
+                            if let Some(player) = self.players.get(&addr) {
+                                player.send_packet(text_packet(&text, None));
+                            }
+                        }
+                    }
+                }
+            }
+        }
+    }
+
+    fn rank_gate(
+        &self,
+        sender: &str,
+        is_op: bool,
+        node: &str,
+    ) -> Result<(), String> {
+        if self.rank_has_permission(sender, node, is_op) {
+            Ok(())
+        } else {
+            Err(format!(
+                "You do not have permission to use this command ({})", node))
+        }
+    }
+
+    fn rank_result_ok(&self, messages: Vec<String>) -> commands::CommandResult {
+        commands::CommandResult {
+            success: true,
+            messages: messages.into_iter().map(|m| (true, m)).collect(),
+            effects: Vec::new(),
+        }
+    }
+
+    fn rank_result_err(&self, messages: Vec<String>) -> commands::CommandResult {
+        commands::CommandResult {
+            success: false,
+            messages: messages.into_iter().map(|m| (false, m)).collect(),
+            effects: Vec::new(),
+        }
+    }
+
+    fn rank_cmd_help(&self) -> commands::CommandResult {
+        self.rank_result_ok(vec![
+            "§2--- RankSystem commands ---".to_string(),
+            "§e/ranksystem list §7- list all ranks".to_string(),
+            "§e/ranksystem create <name> §7- create a rank".to_string(),
+            "§e/ranksystem delete <name> §7- delete a rank".to_string(),
+            "§e/ranksystem edit <rank> <field> <value> §7- edit a rank              (fields: nametag-prefix, nametag-color, chat-prefix, chat-color,              chat-format, add-permission, remove-permission, add-inheritance,              remove-inheritance)".to_string(),
+            "§e/ranksystem default <name> §7- set the default rank".to_string(),
+            "§e/ranksystem setrank <user> <rank> [duration] §7- set a user rank              (duration: y M w d h m units)".to_string(),
+            "§e/ranksystem removerank <user> <rank> §7- remove a user rank".to_string(),
+            "§e/ranksystem setpermission <user> <node> [duration]".to_string(),
+            "§e/ranksystem removepermission <user> <node>".to_string(),
+            "§e/ranksystem rankinfo <name> §7- rank details".to_string(),
+            "§e/ranksystem userinfo <user> §7- user details".to_string(),
+            "§e/ranksystem permissions §7- permission node info".to_string(),
+            "§e/ranksystem manage §7- open the manager form".to_string(),
+            "§e/ranksystem credits §7- about this module".to_string(),
+        ])
+    }
+
+    fn rank_cmd_rankinfo(&self, rank: &str) -> commands::CommandResult {
+        let Some(info) = self.ranks.get_rank(rank).cloned() else {
+            let text = Self::rank_msg(
+                crate::ranksystem::messages::RANK_NOT_FOUND, &[("rank", rank)]);
+            return self.rank_result_err(vec![text]);
+        };
+        let default_marker = if crate::ranksystem::Rank::key(rank) == self.ranks.default_rank {
+            " §7(default)"
+        } else {
+            ""
+        };
+        self.rank_result_ok(vec![
+            format!("§2--- {}{} ---", info.name, default_marker),
+            format!("§7Nametag: §r{}{}§r", info.nametag_prefix, info.nametag_name_color),
+            format!("§7Chat: §r{}{}§r{}§r <message>",
+                info.chat_prefix, info.chat_name_color, info.chat_format),
+            format!("§7Permissions ({}): {}",
+                info.permissions.len(),
+                if info.permissions.is_empty() { "none".to_string() }
+                else { info.permissions.join(", ") }),
+            format!("§7Inheritance: {}",
+                if info.inheritance.is_empty() { "none".to_string() }
+                else { info.inheritance.join(", ") }),
+        ])
+    }
+
+    fn rank_cmd_userinfo(&self, user: &str) -> commands::CommandResult {
+        let store = &self.ranks;
+        let ranks: Vec<String> = store
+            .user(user)
+            .map(|u| {
+                u.ranks.iter().map(|r| {
+                    match r.expires {
+                        Some(seconds) => format!(
+                            "§f- §b{} §7(expires {})", r.name,
+                            crate::ranksystem::time_text(seconds.max(0))),
+                        None => format!("§f- §b{} §7(permanent)", r.name),
+                    }
+                }).collect::<Vec<String>>()
+            }).unwrap_or_default();
+        let perms: Vec<String> = store
+            .user(user)
+            .map(|u| {
+                u.permissions.iter().map(|p| {
+                    match p.expires {
+                        Some(seconds) => format!(
+                            "§f- §e{} §7(expires {})", p.node,
+                            crate::ranksystem::time_text(seconds.max(0))),
+                        None => format!("§f- §e{} §7(permanent)", p.node),
+                    }
+                }).collect::<Vec<String>>()
+            }).unwrap_or_default();
+        let effective = store.effective_permissions(user);
+        self.rank_result_ok(vec![
+            format!("§2--- User {} ---", user),
+            if ranks.is_empty() {
+                "§7Ranks: §fdefault only".to_string()
+            } else {
+                format!("§7Ranks:
+{}", ranks.join("
+"))
+            },
+            if perms.is_empty() {
+                "§7Personal permissions: §fnone".to_string()
+            } else {
+                format!("§7Personal permissions:
+{}", perms.join("
+"))
+            },
+            format!("§7Effective permission nodes: §f{}", effective.len()),
+            format!("§7Highest rank: §b{}", store.highest_rank(user).name),
+        ])
+    }
+
+    fn ranksystem_command(
+        &mut self,
+        addr: SocketAddr,
+        sender: &str,
+        is_op: bool,
+        args: &[String],
+    ) -> commands::CommandResult {
+        let sub = args.first().map(|a| a.to_lowercase()).unwrap_or_default();
+        let rest = &args[1.min(args.len())..];
+        match sub.as_str() {
+            "" => self.rank_result_err(vec![
+                crate::ranksystem::messages::NO_SUBCOMMAND.to_string()]),
+            "help" => self.rank_cmd_help(),
+            "credits" => self.rank_result_ok(vec![
+                crate::ranksystem::messages::CREDITS_TEXT.to_string()]),
+            "list" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.list") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let mut lines = vec!["§2--- Ranks (highest first) ---".to_string()];
+                for rank in self.ranks.ranks_in_order() {
+                    let marker = if crate::ranksystem::Rank::key(&rank.name) == self.ranks.default_rank {
+                        " §7(default)"
+                    } else {
+                        ""
+                    };
+                    lines.push(format!("§f- §b{}{} §7(permissions: {})",
+                        rank.name, marker, rank.permissions.len()));
+                }
+                self.rank_result_ok(lines)
+            }
+            "create" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.create") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let Some(name) = rest.first() else {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem create <name>".to_string()]);
+                };
+                match self.rank_create_rank(name, &[], &[]) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_CREATED, &[("rank", name)])]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_ALREADY_EXISTS,
+                        &[("rank", name)])]),
+                }
+            }
+            "delete" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.delete") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let Some(name) = rest.first() else {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem delete <name>".to_string()]);
+                };
+                match self.rank_delete_rank(name) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_DELETE_SUCCESS,
+                        &[("rank", name)])]),
+                    Err(crate::ranksystem::store::RankError::IsDefault) => self
+                        .rank_result_err(vec![
+                            crate::ranksystem::messages::RANK_DELETE_DEFAULT.to_string()]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_NOT_FOUND, &[("rank", name)])]),
+                }
+            }
+            "edit" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.edit") {
+                    return self.rank_result_err(vec![text]);
+                }
+                if rest.len() < 3 {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem edit <rank> <field> <value>".to_string(),
+                        "Fields: nametag-prefix, nametag-color, chat-prefix,                          chat-color, chat-format, add-permission,                          remove-permission, add-inheritance, remove-inheritance"
+                            .to_string(),
+                    ]);
+                }
+                let (name, field) = (&rest[0], &rest[1]);
+                let value = rest[2..].join(" ");
+                match self.rank_edit_rank(name, field, &value) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_EDIT_SUCCESS,
+                        &[("rank", name)])]),
+                    Err(crate::ranksystem::store::RankError::UnknownField) => self
+                        .rank_result_err(vec![format!(
+                            "§cUnknown edit field: {}", field)]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_NOT_FOUND,
+                        &[("rank", name)])]),
+                }
+            }
+            "default" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.edit") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let Some(name) = rest.first() else {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem default <name>".to_string()]);
+                };
+                match self.rank_set_default(name) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_SET_DEFAULT_SUCCESS,
+                        &[("rank", name)])]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_NOT_FOUND,
+                        &[("rank", name)])]),
+                }
+            }
+            "setrank" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.setrank") {
+                    return self.rank_result_err(vec![text]);
+                }
+                if rest.len() < 2 {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem setrank <user> <rank> [duration]".to_string()]);
+                }
+                let (user, rank) = (&rest[0], &rest[1]);
+                let expires = match rest.get(2) {
+                    None => None,
+                    Some(text) => match crate::ranksystem::parse_duration(text) {
+                        Some(seconds) => Some(seconds),
+                        None => return self.rank_result_err(vec![
+                            crate::ranksystem::messages::TIME_INVALID.to_string(),
+                            crate::ranksystem::messages::TIME_ARGUMENTS.to_string(),
+                        ]),
+                    },
+                };
+                match self.rank_set_rank(user, rank, expires) {
+                    Ok(()) => {
+                        let time = match expires {
+                            Some(seconds) => crate::ranksystem::time_text(
+                                (seconds - crate::ranksystem::unix_now()).max(0)),
+                            None => "permanent".to_string(),
+                        };
+                        self.rank_result_ok(vec![Self::rank_msg(
+                            crate::ranksystem::messages::USER_RANK_SET_SUCCESS,
+                            &[("rank", rank), ("user", user), ("time", &time)])])
+                    }
+                    Err(crate::ranksystem::store::RankError::AlreadyHasRank) => self
+                        .rank_result_err(vec![Self::rank_msg(
+                            crate::ranksystem::messages::USER_RANK_SET_ALREADY,
+                            &[("rank", rank), ("user", user)])]),
+                    Err(crate::ranksystem::store::RankError::IsDefault) => self
+                        .rank_result_err(vec![
+                            crate::ranksystem::messages::RANK_DEFAULT_REFUSE_ASSIGN
+                                .to_string()]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::RANK_NOT_FOUND,
+                        &[("rank", rank)])]),
+                }
+            }
+            "removerank" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.removerank") {
+                    return self.rank_result_err(vec![text]);
+                }
+                if rest.len() < 2 {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem removerank <user> <rank>".to_string()]);
+                }
+                let (user, rank) = (&rest[0], &rest[1]);
+                match self.rank_remove_rank(user, rank) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::USER_RANK_REMOVE_SUCCESS,
+                        &[("rank", rank), ("user", user)])]),
+                    Err(crate::ranksystem::store::RankError::IsDefault) => self
+                        .rank_result_err(vec![
+                            crate::ranksystem::messages::RANK_DEFAULT_REFUSE_REMOVE
+                                .to_string()]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::USER_RANK_REMOVE_NO_RANK,
+                        &[("rank", rank), ("user", user)])]),
+                }
+            }
+            "setpermission" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.setpermission") {
+                    return self.rank_result_err(vec![text]);
+                }
+                if rest.len() < 2 {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem setpermission <user> <node> [duration]"
+                            .to_string()]);
+                }
+                let (user, node) = (&rest[0], &rest[1]);
+                let expires = match rest.get(2) {
+                    None => None,
+                    Some(text) => match crate::ranksystem::parse_duration(text) {
+                        Some(seconds) => Some(seconds),
+                        None => return self.rank_result_err(vec![
+                            crate::ranksystem::messages::TIME_INVALID.to_string(),
+                            crate::ranksystem::messages::TIME_ARGUMENTS.to_string(),
+                        ]),
+                    },
+                };
+                match self.rank_set_permission(user, node, expires) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::USER_PERMISSION_SET_SUCCESS,
+                        &[("permission", node), ("user", user)])]),
+                    Err(crate::ranksystem::store::RankError::AlreadyHasPermission) => self
+                        .rank_result_err(vec![format!(
+                            "§c{} already has the {} permission!", user, node)]),
+                    Err(_) => self.rank_result_err(vec![format!(
+                        "§cInvalid permission node: {}", node)]),
+                }
+            }
+            "removepermission" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.removepermission") {
+                    return self.rank_result_err(vec![text]);
+                }
+                if rest.len() < 2 {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem removepermission <user> <node>".to_string()]);
+                }
+                let (user, node) = (&rest[0], &rest[1]);
+                match self.rank_remove_permission(user, node) {
+                    Ok(()) => self.rank_result_ok(vec![Self::rank_msg(
+                        crate::ranksystem::messages::USER_PERMISSION_REMOVE_SUCCESS,
+                        &[("permission", node), ("user", user)])]),
+                    Err(_) => self.rank_result_err(vec![Self::rank_msg(
+                        crate::ranksystem::messages::USER_PERMISSION_REMOVE_NO_PERMISSION,
+                        &[("permission", node), ("user", user)])]),
+                }
+            }
+            "rankinfo" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.rankinfo") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let Some(name) = rest.first() else {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem rankinfo <name>".to_string()]);
+                };
+                self.rank_cmd_rankinfo(name)
+            }
+            "userinfo" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.userinfo") {
+                    return self.rank_result_err(vec![text]);
+                }
+                let Some(user) = rest.first() else {
+                    return self.rank_result_err(vec![
+                        "Usage: /ranksystem userinfo <user>".to_string()]);
+                };
+                self.rank_cmd_userinfo(user)
+            }
+            "permissions" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.permissions") {
+                    return self.rank_result_err(vec![text]);
+                }
+                self.rank_result_ok(vec![
+                    "§2--- Permission nodes ---".to_string(),
+                    "§7Rank permissions apply to plugin command nodes;                      operators bypass them.".to_string(),
+                    "§7ranksystem.command.* covers every /ranksystem subcommand;                      individual nodes: list, create, delete, edit, setrank,                      removerank, setpermission, removepermission, permissions,                      rankinfo, userinfo, manage".to_string(),
+                    "§7Ranks inherit permissions from their inheritance list                      (transitively)".to_string(),
+                    format!("§7Global permissions: §f{}",
+                        if self.ranks.global_permissions.is_empty() {
+                            "none".to_string()
+                        } else {
+                            self.ranks.global_permissions.join(", ")
+                        }),
+                ])
+            }
+            "manage" => {
+                if let Err(text) = self.rank_gate(sender, is_op, "ranksystem.command.manage") {
+                    return self.rank_result_err(vec![text]);
+                }
+                self.rank_open_form(addr, crate::ranksystem::forms::FormRequest::Manage);
+                self.rank_result_ok(vec!["§7Opening the RankSystem manager...".to_string()])
+            }
+            _ => self.rank_result_err(vec![
+                crate::ranksystem::messages::UNKNOWN_SUBCOMMAND.to_string()]),
+        }
+    }
+
+    fn rank_open_form(
+        &mut self,
+        addr: SocketAddr,
+        form: crate::ranksystem::forms::FormRequest,
+    ) {
+        let Some(player) = self.players.get(&addr) else {
+            return;
+        };
+        let name = player.username().to_lowercase();
+        let form_id = self.next_native_form_id;
+        self.next_native_form_id += 1;
+        if self.next_native_form_id >= u64::MAX {
+            self.next_native_form_id = 1u64 << 40;
+        }
+        let body = form.body(&self.ranks).to_string();
+        self.native_forms.insert(form_id, (name, form));
+        player.send_packet(modal_form_request_packet(form_id, &body));
+    }
+
+    fn rank_form_response(
+        &mut self,
+        addr: SocketAddr,
+        form_id: u64,
+        response: Json,
+    ) {
+        let Some((owner, request)) = self.native_forms.remove(&form_id) else {
+            return;
+        };
+        let viewer = self.players.get(&addr)
+            .map(|p| p.username().to_lowercase()).unwrap_or_default();
+        if viewer != owner {
+            return;
+        }
+        let next = self.rank_form_apply(&request, &response);
+        if let Some(next) = next {
+            self.rank_open_form(addr, next);
+        }
+    }
+
+    fn rank_form_apply(
+        &mut self,
+        request: &crate::ranksystem::forms::FormRequest,
+        response: &Json,
+    ) -> Option<crate::ranksystem::forms::FormRequest> {
+        use crate::ranksystem::forms::FormRequest;
+        if response.is_null() {
+            return None;
+        }
+        let index = |r: &Json| -> Option<usize> {
+            r.as_u64().map(|v| v as usize)
+        };
+        let field_at = |r: &Json, i: usize| -> Option<String> {
+            r.as_array()?.get(i)?.as_str().map(|s| s.to_string())
+        };
+        match request {
+            FormRequest::Manage => match index(response)? {
+                0 => Some(FormRequest::RanksList),
+                1 => Some(FormRequest::UserInput),
+                _ => None,
+            }
+            FormRequest::RanksList => {
+                let ranks = self.ranks.ranks_in_order();
+                let rank = ranks.get(index(response)?)?.name.clone();
+                Some(FormRequest::RankInfo { rank })
+            }
+            FormRequest::RankInfo { rank } => match index(response)? {
+                0 => Some(FormRequest::RankEditor { rank: rank.clone() }),
+                1 => Some(FormRequest::ConfirmDeleteRank { rank: rank.clone() }),
+                2 => Some(FormRequest::RanksList),
+                _ => None,
+            }
+            FormRequest::RankEditor { rank } => {
+                let values = response.as_array()?;
+                if values.len() < 5 {
+                    return Some(FormRequest::RankInfo { rank: rank.clone() });
+                }
+                let fields = [
+                    "nametag-prefix", "nametag-color",
+                    "chat-prefix", "chat-color", "chat-format",
+                ];
+                for (i, field) in fields.iter().enumerate() {
+                    let value = values.get(i)
+                        .and_then(|v| v.as_str()).unwrap_or("");
+                    let _ = self.rank_edit_rank(rank, field, value);
+                }
+                Some(FormRequest::RankInfo { rank: rank.clone() })
+            }
+            FormRequest::ConfirmDeleteRank { rank } => {
+                if response.as_bool().unwrap_or(false) {
+                    let _ = self.rank_delete_rank(rank);
+                    Some(FormRequest::RanksList)
+                } else {
+                    Some(FormRequest::RankInfo { rank: rank.clone() })
+                }
+            }
+            FormRequest::UserInput => {
+                let user = field_at(response, 0)?.trim().to_lowercase();
+                if user.is_empty() {
+                    return Some(FormRequest::UserInput);
+                }
+                Some(FormRequest::UserMenu { user })
+            }
+            FormRequest::UserMenu { user } => match index(response)? {
+                0 => Some(FormRequest::SelectRank { user: user.clone() }),
+                1 => Some(FormRequest::RemoveRank { user: user.clone() }),
+                2 => Some(FormRequest::SetPermission { user: user.clone() }),
+                3 => Some(FormRequest::RemovePermission { user: user.clone() }),
+                4 => Some(FormRequest::UserInfo { user: user.clone() }),
+                5 => Some(FormRequest::Manage),
+                _ => None,
+            }
+            FormRequest::SelectRank { user } => {
+                let candidates: Vec<String> = self.ranks
+                    .ranks_in_order()
+                    .iter()
+                    .filter(|rank| {
+                        crate::ranksystem::Rank::key(&rank.name) != self.ranks.default_rank
+                            && !self.ranks.has_rank(user, &rank.name)
+                    })
+                    .map(|rank| rank.name.clone())
+                    .collect();
+                let rank = candidates.get(index(response)?)?.clone();
+                let _ = self.rank_set_rank(user, &rank, None);
+                Some(FormRequest::UserMenu { user: user.clone() })
+            }
+            FormRequest::RemoveRank { user } => {
+                let entries: Vec<String> = self.ranks
+                    .user(user)
+                    .map(|u| u.ranks.iter().map(|r| r.name.clone()).collect())
+                    .unwrap_or_default();
+                let rank = entries.get(index(response)?)?.clone();
+                let _ = self.rank_remove_rank(user, &rank);
+                Some(FormRequest::UserMenu { user: user.clone() })
+            }
+            FormRequest::SetPermission { user } => {
+                let node = field_at(response, 0)?.trim().to_string();
+                if node.is_empty() {
+                    return Some(FormRequest::SetPermission { user: user.clone() });
+                }
+                let duration = field_at(response, 1).unwrap_or_default();
+                let expires = if duration.trim().is_empty() {
+                    None
+                } else {
+                    match crate::ranksystem::parse_duration(&duration) {
+                        Some(seconds) => Some(seconds),
+                        None => {
+                            return Some(FormRequest::SetPermission { user: user.clone() })
+                        }
+                    }
+                };
+                let _ = self.rank_set_permission(user, &node, expires);
+                Some(FormRequest::UserMenu { user: user.clone() })
+            }
+            FormRequest::RemovePermission { user } => {
+                let nodes = self.ranks.user_permission_nodes(user);
+                let node = nodes.get(index(response)?)?.clone();
+                let _ = self.rank_remove_permission(user, &node);
+                Some(FormRequest::UserMenu { user: user.clone() })
+            }
+            FormRequest::UserInfo { user } => match index(response)? {
+                0 => Some(FormRequest::UserMenu { user: user.clone() }),
+                _ => None,
+            }
+        }
     }
 
     fn apply_command_effect(&mut self, sender: SocketAddr, effect: Effect) {

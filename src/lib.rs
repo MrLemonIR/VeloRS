@@ -263,6 +263,7 @@ pub mod player;
 pub mod plugin_wasm;
 pub mod plugins;
 pub mod raknet;
+pub mod ranksystem;
 pub mod rcon;
 pub mod redstone;
 pub mod registry;

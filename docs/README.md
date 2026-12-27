@@ -8,6 +8,7 @@ Documentation for velors, the fast multithreaded Minecraft Bedrock Edition serve
 - Tutorials: [Python](tutorials/plugin-python.md) · [Go](tutorials/plugin-go.md) · [PHP](tutorials/plugin-php.md) · [Rust](tutorials/plugin-rust.md)
 - [CONFIGURATION.md](CONFIGURATION.md) — every `server.properties` key
 - [LANGUAGES.md](LANGUAGES.md) — Persian, Arabic and English text handling
+- [RANKS.md](RANKS.md) — native ranks, permissions, chat/nametag formats and the /ranksystem manager
 - [MOB_AI.md](MOB_AI.md) — selectable mob-AI engines and plugin AI profiles
 - [ARCHITECTURE.md](../ARCHITECTURE.md) — module layout and threading model
 - [MULTIVERSION_MATRIX.md](../MULTIVERSION_MATRIX.md) — latest-version and multi-version client support

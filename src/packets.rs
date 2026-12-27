@@ -785,6 +785,7 @@ pub struct PlayerState {
     /// client-settings packet, so this only changes at
     /// login (see server.rs `apply_player_locale`).
     pub locale: String,
+    pub nametag_override: Option<String>,
     pub skin: SkinClaims,
     pub last_auth_tick: u64,
     /// 072-animations pose state (metadata flags): without
@@ -845,6 +846,7 @@ impl Default for PlayerState {
             dimensions: (0.6, 1.8),
             build_platform: 0,
             locale: String::new(),
+            nametag_override: None,
             skin: SkinClaims::default(),
             last_auth_tick: 0,
             use_flags: 0, blocking: false, sleeping: false,
@@ -3161,7 +3163,7 @@ pub fn entity_metadata_bytes(player: &PlayerState, full: bool) -> Vec<u8> {
         w.varuint(META_KEY_TARGET_EID);
         w.varuint(META_TYPE_LONG); w.varint(0);
         w.varuint(4); w.varuint(4);
-        w.string(&player.username); // NAMETAG
+        w.string(player.nametag_override.as_deref().unwrap_or(&player.username));
         w.varuint(84); w.varuint(4); w.string("");
         // SCORE_TAG above; COLOR, PLAYER_FLAGS:
         // AIR/MAX_AIR (7/42) are written above for both
