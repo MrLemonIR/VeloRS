@@ -112,7 +112,7 @@
 //! runtime-id encoder behind
 //! block-network-ids-are-hashes=false.
 //!
-//! Full-key census (154 PROPERTIES, re-grepped this lane
+//! Full-key census (155 PROPERTIES, re-grepped this lane
 //! src/ outside this file, field + typed-getter uses):
 //! every key reaches a consumer except the five above.
 //! `flat-biome` / `checkerboard-biomes` are routed by
@@ -994,7 +994,7 @@ pub const ALL_PARSE_ONLY_KEYS: [&str; 25] = [
 /// sums to its whole (25 BDS = 14 parse-only + 5
 /// unconsumed + 6 wired/excluded; 35 gamerules = 4
 /// parse-only + 31 live, 7 veto disjoint from the
-/// census; 154 = 25 census + 129 excluded; 22
+/// census; 155 = 25 census + 130 excluded; 22
 /// restart = 1 BDS + 21 non-BDS, disjoint from the
 /// census), and every deliberately excluded key
 /// (wired BDS six, reverse-class five, difficulty,
@@ -1128,7 +1128,7 @@ const _: () = {
         true
     }
     // Literal counts named in the module census prose.
-    assert!(PROPERTIES.len() == 154);
+    assert!(PROPERTIES.len() == 155);
     assert!(BDS_KEYS.len() == 25);
     assert!(BDS_RESTART_KEYS.len() == 1);
     assert!(BDS_KEYS.len() - BDS_RESTART_KEYS.len() == 24);
@@ -1257,7 +1257,7 @@ const _: () = {
             - CONFIG_VETO_GAMERULE_KEYS.len()
             == 28
     );
-    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 129);
+    assert!(PROPERTIES.len() - ALL_PARSE_ONLY_KEYS.len() == 130);
     assert!(RESTART_PROPERTIES.len() == 27);
     assert!(
         intersection_count(RESTART_PROPERTIES, &BDS_KEYS) == 1
@@ -1433,7 +1433,7 @@ const _: () = {
         );
         i += 1;
     }
-    // 154 PROPERTIES = 25 census + 129 excluded,
+    // 155 PROPERTIES = 25 census + 130 excluded,
     // counted elementwise over PROPERTIES itself, so
     // the census cannot trade a member for a
     // non-property or a duplicate and keep the sum.
@@ -1446,7 +1446,7 @@ const _: () = {
         i += 1;
     }
     assert!(in_census == 25);
-    assert!(PROPERTIES.len() - in_census == 129);
+    assert!(PROPERTIES.len() - in_census == 130);
     // The one BDS restart key is server-portv6 by
     // name (already pinned wired + restart above),
     // not merely some single BDS key.
@@ -1897,6 +1897,16 @@ pub struct Config {
     pub online_mode: bool,
     pub white_list: bool,
     pub op_all_players: bool,
+    /// Comma-separated proxy IPs allowed to log
+    /// players in (`trusted-proxy-ips`). Empty (the
+    /// default) keeps plain offline behaviour: any
+    /// address may log in and forwarded proxy login
+    /// extras are taken as-is. When set, only logins
+    /// from a listed address are accepted, so a
+    /// downstream server behind an authenticating
+    /// proxy cannot be joined directly with a spoofed
+    /// name/UUID. Read live at login (no restart).
+    pub trusted_proxy_ips: String,
     pub allow_cheats: bool,
     // -- World
     pub level_name: String,
@@ -2185,6 +2195,7 @@ impl Default for Config {
             online_mode: false,
             white_list: false,
             op_all_players: false,
+            trusted_proxy_ips: String::new(),
             allow_cheats: false,
             level_name: "world".into(),
             world_seed: WORLD_SEED,
@@ -2351,6 +2362,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Server identity & access", "online-mode", "Xbox Live authentication is NOT implemented/unverified: online-mode=true is rejected fail-closed with a named config error, because logins would stay offline and identity would not be verified. false (the default) is explicit offline mode and must not be described as secure/authenticated."),
     ("Server identity & access", "white-list", "Only players in whitelist.txt (or ops) may join. BDS name allow-list is accepted as an alias."),
     ("Server identity & access", "op-all-players", "Give every joining player operator permission. Default false: only players listed in ops.txt (or opped by an operator/console) are operators. true is an explicit opt-in for a private server only -- on a public server it hands creative and every operator command to anyone who joins. BDS default-player-permission-level=operator|member|visitor is accepted and maps onto this."),
+    ("Server identity & access", "trusted-proxy-ips", "Comma-separated IP addresses of an authenticating proxy (e.g. WaterdogPE) allowed to log players in, e.g. trusted-proxy-ips=127.0.0.1. Empty (default) is plain offline mode: any address may log in with a claimed name. When set, logins from any other address are refused, so players cannot bypass the proxy and spoof a name/UUID (including an operator name) by connecting directly. Set this whenever the server sits behind a proxy; the proxy address itself must be firewalled to the real proxy. Applies on /reload."),
     ("Server identity & access", "allow-cheats", "In-game commands for non-operators (false = non-ops are refused built-in in-game commands; operators are NOT affected and can still run in-game commands, and /plugins + plugin commands are handled before this gate). Per-command permission still applies when true: this key alone does not grant operator commands."),
     ("World", "level-name", "World folder name under worlds/ (autosave snapshot lives there)."),
     ("World", "level-seed", "World generation seed. Empty = random i64 seed for a new world, persisted in worlds/<level-name>/seed.txt and reused on later starts (delete seed.txt + keep empty for a fresh random world). A value (number, or text hashed like vanilla) pins that exact world. Changing it needs a restart + fresh chunks."),
@@ -3018,6 +3030,28 @@ impl Config {
             Ok(())
         }
     }
+    /// May a login from `ip` proceed under
+    /// `trusted-proxy-ips`? An empty list is plain
+    /// offline mode (any address). A non-empty list
+    /// accepts only listed addresses; unparsable
+    /// entries (only reachable by a direct field
+    /// write -- apply validates) match nothing, so a
+    /// configured-but-broken list fails closed
+    /// instead of reopening direct logins.
+    pub fn proxy_login_allowed(
+        &self,
+        ip: std::net::IpAddr,
+    ) -> bool {
+        if self.trusted_proxy_ips.trim().is_empty() {
+            return true;
+        }
+        self.trusted_proxy_ips
+            .split(',')
+            .filter_map(|part| {
+                part.trim().parse::<std::net::IpAddr>().ok()
+            })
+            .any(|listed| listed == ip)
+    }
     /// [`BDS_KEYS`] whose current value differs from the BDS
     /// vanilla default, in key order (startup log: shows at
     /// a glance which BDS behaviours the operator changed).
@@ -3210,6 +3244,8 @@ impl Config {
             "online-mode" => effective.online_mode.to_string(),
             "white-list" => effective.white_list.to_string(),
             "op-all-players" => effective.op_all_players.to_string(),
+            "trusted-proxy-ips" =>
+                effective.trusted_proxy_ips.clone(),
             "allow-cheats" => effective.allow_cheats.to_string(),
             "level-name" => effective.level_name.clone(),
             "level-seed" => if effective.seed_specified {
@@ -3422,6 +3458,25 @@ impl Config {
                 };
             }
             "op-all-players" => { self.op_all_players = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
+            "trusted-proxy-ips" => {
+                // Validate every entry now: a typo must
+                // be a named config error, never a
+                // silently empty list that reopens
+                // direct logins.
+                let mut ips: Vec<String> = Vec::new();
+                for part in v.split(',') {
+                    let part = part.trim();
+                    if part.is_empty() {
+                        continue;
+                    }
+                    let ip: std::net::IpAddr = part
+                        .parse()
+                        .map_err(|_| bad(key, v,
+                            "comma-separated IP addresses"))?;
+                    ips.push(ip.to_string());
+                }
+                self.trusted_proxy_ips = ips.join(",");
+            }
             "allow-cheats" => { self.allow_cheats = parse_bool(v).ok_or_else(|| bad(key, v, "true|false"))?; }
             "level-name" => { self.level_name = v.to_string(); }
             "level-seed" => {
@@ -4162,7 +4217,7 @@ impl Config {
         out.push_str("# non-default value below is named on load/reload, not dropped.\n");
         // One clamped snapshot for the whole file:
         // value_of(key) here re-cloned and re-clamped
-        // the entire Config for each of the 154 keys.
+        // the entire Config for each of the 155 keys.
         let (effective, bds) = self.effective_snapshot();
         let mut section = "";
         for (sec, key, comment) in PROPERTIES {
@@ -9735,6 +9790,36 @@ mod tests {
     }
 
     #[test]
+    fn trusted_proxy_ips_gate_direct_logins() {
+        use std::net::IpAddr;
+        let ip = |s: &str| s.parse::<IpAddr>().unwrap();
+        let mut c = Config::default();
+        // Default empty: plain offline, any address.
+        assert!(c.proxy_login_allowed(ip("203.0.113.7")));
+        assert_eq!(c.value_of("trusted-proxy-ips").unwrap(), "");
+        // Configured: only the listed proxy may log in.
+        c.apply("trusted-proxy-ips", "127.0.0.1, ::1")
+            .unwrap();
+        assert_eq!(c.trusted_proxy_ips, "127.0.0.1,::1");
+        assert!(c.proxy_login_allowed(ip("127.0.0.1")));
+        assert!(c.proxy_login_allowed(ip("::1")));
+        assert!(!c.proxy_login_allowed(ip("203.0.113.7")));
+        // A typo is a config error and keeps the list.
+        assert!(c.apply("trusted-proxy-ips", "localhost")
+            .is_err());
+        assert_eq!(c.trusted_proxy_ips, "127.0.0.1,::1");
+        // Clearing reopens plain offline mode.
+        c.apply("trusted-proxy-ips", "").unwrap();
+        assert!(c.proxy_login_allowed(ip("203.0.113.7")));
+        // Direct field write of garbage fails closed.
+        c.trusted_proxy_ips = "not-an-ip".into();
+        assert!(!c.proxy_login_allowed(ip("127.0.0.1")));
+        // Rendered file carries the key.
+        assert!(Config::default().render_properties()
+            .contains("trusted-proxy-ips="));
+    }
+
+    #[test]
     fn bh_config_wire_only_warns_and_scan_gates_pinned() {
         // texturepack-required=true and
         // block-network-ids-are-hashes=false are the
@@ -9856,7 +9941,7 @@ mod tests {
         }
         // Overlap with the parse-only census is
         // exactly the four forwarded-but-unenforced
-        // gamerules; census stays 25/154. Order here
+        // gamerules; census stays 25/155. Order here
         // is GAMERULE_PROPERTY_KEYS/PROPERTIES order
         // (function-command-limit precedes
         // max-command-chain-length there), not census order.
@@ -10043,7 +10128,7 @@ mod tests {
         // must still render as the effective canonical
         // value for every key, not just BDS/persistence:
         // the rendered file re-parses with no errors and
-        // to exactly the same value_of for all 154 keys.
+        // to exactly the same value_of for all 155 keys.
         let mut c = Config::default();
         c.server_ip = "localhost".into();
         c.log_level = "banana".into();
