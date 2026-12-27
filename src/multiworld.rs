@@ -826,6 +826,15 @@ impl Multiworld {
         // different generator than the operator selected.
         world.set_worldgenerator(self.main_world.worldgenerator());
         world.set_strict_engines(self.main_world.strict_engines());
+        // Same fatal-generation behaviour as the main
+        // world: a generation refusal/panic in an extra
+        // world requests graceful shutdown, never a
+        // fallback engine or an abort with no save.
+        if let Some(handler) =
+            self.main_world.fatal_generation_handler()
+        {
+            world.set_fatal_generation_handler(handler);
+        }
         if let Some(store) = imported_store {
             // Imported chunks authoritative from here on:
             // World::chunk checks the store before any
@@ -879,9 +888,16 @@ impl Multiworld {
                 // back to the generator default spawn and
                 // say so. Chunk streaming itself keeps the
                 // main world's exact-engine behaviour.
+                // Suppression is scoped to this search
+                // only: without it the inherited
+                // fatal-generation handler would request
+                // shutdown for a failure this caller
+                // deliberately recovers from.
                 let computed = std::panic::catch_unwind(
                     std::panic::AssertUnwindSafe(|| {
-                        spawn_for(&world, settings.generator)
+                        world.with_fatal_generation_suppressed(
+                            || spawn_for(
+                                &world, settings.generator))
                     }));
                 entry.settings.spawn = Some(match computed {
                     Ok(spawn) => spawn,

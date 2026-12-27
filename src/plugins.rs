@@ -10,8 +10,10 @@
 //!   load there, the server keeps running.
 //! * **native cdylib, versioned C ABI** (`libloading`) — the Rust
 //!   (recommended) path, also usable from C. TRUSTED ONLY: a native
-//!   plugin shares the server address space, a segfault/panic in it
-//!   kills velors (`panic = "abort"`), and it cannot be unloaded —
+//!   plugin shares the server address space, a segfault in it
+//!   kills velors (a panic is caught at the SDK ABI boundary
+//!   only when the plugin itself is built `panic = "unwind"`),
+//!   and it cannot be unloaded —
 //!   disable marks it inactive, reload needs a server restart.
 //! * **WASM** (`src/plugin_wasm.rs`, wasmi interpreter) — one
 //!   `.wasm` file, sandboxed: fuel-capped handlers (a hung
@@ -491,7 +493,7 @@ use std::collections::{HashMap, HashSet};
 use std::ffi::{c_char, c_void, CStr, CString};
 use std::io::{BufRead, BufReader, Write};
 use std::path::{Path, PathBuf};
-use std::process::{Child, ChildStdin, Command, Stdio};
+use std::process::{Child, Command, Stdio};
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex, OnceLock};
 use std::time::{Duration, Instant};
@@ -6122,7 +6124,7 @@ struct Service {
 /// Due tick for a plugin-supplied delay/period. The values
 /// come straight from plugin JSON, so `now + delay` must
 /// never overflow (panic in debug, wrap-to-immediate in
-/// release — and this crate ships `panic = "abort"`): an
+/// release): an
 /// absurd delay saturates to effectively-never instead of
 /// crashing the server or firing at once. `u64::MAX` itself
 /// stays reserved as the async-task sentinel
@@ -6334,10 +6336,20 @@ pub struct HostCallbacks {
 
 struct Proc {
     child: Child,
-    writer: Arc<Mutex<ChildStdin>>,
+    /// Bounded queue to the dedicated stdin writer thread.
+    /// The tick thread only `try_send`s: a plugin that stops
+    /// reading stdin fills this queue and the write fails
+    /// (strike/disable path) instead of blocking the tick
+    /// thread on a full OS pipe forever.
+    writer: flume::Sender<String>,
     lines: flume::Receiver<String>,
     next_id: u64,
 }
+
+/// Queued RPC lines per subprocess plugin before writes
+/// fail closed. Lines can carry a full player snapshot, so
+/// this stays small; a healthy plugin drains continuously.
+const PLUGIN_STDIN_QUEUE: usize = 32;
 
 /// One subprocess RPC line may be at most this large.
 /// `BufRead::lines` buffered a line with no newline
@@ -6572,9 +6584,30 @@ fn spawn_subprocess(m: &Manifest, dir: &Path,
         let _ = child.wait();
         return Err(e.to_string());
     }
+    let (writer, writer_rx) =
+        flume::bounded::<String>(PLUGIN_STDIN_QUEUE);
+    let in_thread = std::thread::Builder::new()
+        .name(format!("velors-plugin-{}-in", m.id))
+        .spawn(move || {
+            let mut stdin = stdin;
+            while let Ok(line) = writer_rx.recv() {
+                if writeln!(stdin, "{}", line).is_err()
+                    || stdin.flush().is_err()
+                {
+                    return;
+                }
+            }
+            // Queue closed (plugin disabled/dropped): stdin
+            // drops here, signalling EOF to the child.
+        });
+    if let Err(e) = in_thread {
+        let _ = child.kill();
+        let _ = child.wait();
+        return Err(e.to_string());
+    }
     Ok(Proc {
         child,
-        writer: Arc::new(Mutex::new(stdin)),
+        writer,
         lines: rx,
         next_id: 1,
     })
@@ -6584,10 +6617,18 @@ fn python_exe() -> String {
     if cfg!(windows) { "python".into() } else { "python3".into() }
 }
 
-fn proc_write(writer: &Arc<Mutex<ChildStdin>>, value: &Json) -> Result<(), String> {
-    let mut w = writer.lock().map_err(|_| "stdin lock poisoned")?;
-    writeln!(w, "{}", value).map_err(|e| format!("write to plugin: {}", e))?;
-    w.flush().map_err(|e| format!("flush to plugin: {}", e))
+fn proc_write(
+    writer: &flume::Sender<String>,
+    value: &Json,
+) -> Result<(), String> {
+    writer.try_send(value.to_string()).map_err(|e| match e {
+        flume::TrySendError::Full(_) => {
+            "write to plugin: stdin queue full (plugin not              reading)".to_string()
+        }
+        flume::TrySendError::Disconnected(_) => {
+            "write to plugin: stdin writer closed".to_string()
+        }
+    })
 }
 
 // ---------------------------------------------------------------------------
@@ -8910,6 +8951,11 @@ impl PluginManager {
             }
             let cancelled = data.get("cancelled")
                 .and_then(|c| c.as_bool()).unwrap_or(false);
+            // Bukkit/Paper semantics: ignore_cancelled=true
+            // means "do not call me for a cancelled event";
+            // the default (false) handlers still run and may
+            // un-cancel. (Audit P1-69 claimed this inverted;
+            // it matches the field name and Bukkit.)
             if cancelled && listener.ignore_cancelled {
                 continue;
             }
@@ -16844,6 +16890,69 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(dir.join("plugins")).unwrap();
         dir
+    }
+
+    #[test]
+    fn proc_write_full_queue_fails_instead_of_blocking() {
+        // A plugin that stops reading stdin must not block
+        // the tick thread: the bounded writer queue fills
+        // and writes fail closed.
+        let (tx, _rx) = flume::bounded::<String>(2);
+        assert!(proc_write(&tx, &json!({"n": 1})).is_ok());
+        assert!(proc_write(&tx, &json!({"n": 2})).is_ok());
+        let err = proc_write(&tx, &json!({"n": 3})).unwrap_err();
+        assert!(err.contains("queue full"), "{err}");
+    }
+
+    #[test]
+    fn ignore_cancelled_skips_cancelled_events() {
+        // Bukkit semantics: ignore_cancelled=true handlers
+        // are not called once the event is cancelled;
+        // default handlers still run.
+        let dir = temp_dir("ignore-cancelled");
+        let pdir = dir.join("plugins").join("demo");
+        std::fs::create_dir_all(&pdir).unwrap();
+        let sdk = std::path::Path::new(env!("CARGO_MANIFEST_DIR"))
+            .join("sdk/python/velors.py");
+        std::fs::copy(&sdk, pdir.join("velors.py")).unwrap();
+        std::fs::write(pdir.join("main.py"), r#"
+from velors import Plugin, on
+class Demo(Plugin):
+    @on("player.chat", priority="low")
+    def cancel(self, e):
+        if "block" in e.message:
+            e.cancelled = True
+    @on("player.chat", priority="high", ignore_cancelled=True)
+    def skipped(self, e):
+        e.message = e.message + "-high"
+    @on("player.chat", priority="highest")
+    def seen(self, e):
+        e.message = e.message + "-seen"
+if __name__ == "__main__":
+    Demo().run()
+"#).unwrap();
+        std::fs::write(pdir.join("velors-plugin.toml"), r#"
+id = "demo"
+name = "Demo"
+version = "1.0.0"
+api = "0.1"
+[runtime]
+kind = "subprocess"
+entry = "main.py"
+"#).unwrap();
+        let mut mgr = PluginManager::new(dir.clone(), true);
+        mgr.load_all();
+        assert!(mgr.has_listeners("player.chat", "before"));
+        let out = mgr.fire_before("player.chat", json!({
+            "player": {"id": 1, "name": "Steve", "op": false},
+            "message": "hi", "cancelled": false}));
+        assert_eq!(out["message"], "hi-high-seen");
+        let out = mgr.fire_before("player.chat", json!({
+            "player": {"id": 1, "name": "Steve", "op": false},
+            "message": "block this", "cancelled": false}));
+        assert_eq!(out["cancelled"], true);
+        assert_eq!(out["message"], "block this-seen");
+        let _ = std::fs::remove_dir_all(&dir);
     }
 
     #[test]
