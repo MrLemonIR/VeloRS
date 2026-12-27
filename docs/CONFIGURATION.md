@@ -165,6 +165,20 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `command-blocks-enabled` | `true` | Operator interaction with command blocks (gamerule commandblocksenabled, forwarded to clients; Bedrock default true). **Interaction-gate only:** false blocks operator interaction, but command-block execution is not wired yet, so true does not make command blocks run. |
 | `entity-visibility-distance` | `96` (Android `64`) | Distance in blocks at which mobs are shown to players (hidden beyond +16). |
 | `item-despawn-seconds` | `300` | Seconds before dropped items despawn (vanilla 300; 0 = never; clamped to at most 86400). |
+## Rank system
+
+Native ranks/permissions module (`src/ranksystem/`, see RANKS.md). Rank
+definitions live in `ranksystem/ranks.json` and user data in
+`ranksystem/users.json` under the data dir.
+
+| Property | Default | Description |
+|---|---|---|
+| `rank-system-enabled` | `true` | Master switch for the ranksystem module (rank permissions, /ranksystem, chat/nametag formatting, expiry ticker). |
+| `rank-chat-enabled` | `true` | Apply rank chat formatting to player chat. |
+| `rank-chat-format` | `{chat_ranks_prefix}{chat_name-color}{name}{chat_format}{message}` | Chat template; tags: {chat_ranks_prefix} {chat_highest-rank_prefix} {chat_name-color} {name} {display_name} {message}. |
+| `rank-nametag-enabled` | `true` | Apply rank nametag formatting above player heads. |
+| `rank-nametag-format` | `{nametag_ranks_prefix}{nametag_name-color}{name}` | Nametag template; tags: {nametag_ranks_prefix} {nametag_highest-rank_prefix} {nametag_name-color} {name} {display_name}. |
+| `rank-expire-notification` | `true` | Notify a player when their temporary rank or permission expires. |
 ## Gamerules (all 35 Bedrock rules)
 
 Every Bedrock gamerule has a `server.properties` property at its vanilla
