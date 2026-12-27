@@ -15928,15 +15928,12 @@ impl Game {
             self.apply_world_entry_settings(addr);
             return Ok(());
         }
-        // Point the player at the target world BEFORE the
-        // change sequence so its chunk queue streams from
-        // the target World.
-        if let Some(player) = self.players.get_mut(&addr) {
-            player.world = world_name.to_string();
-        }
-        self.change_dimension_inner(
+        if !self.change_dimension_inner(
             addr, dimension, position, false, None, None, 0,
-            true, &from_world);
+            world_name)
+        {
+            return Err("world change cancelled or no longer valid".into());
+        }
         self.apply_world_entry_settings(addr);
         if from_dim == dimension {
             // Same dimension number: the snapshot diff
@@ -15976,6 +15973,13 @@ impl Game {
                     "[multiworld] [!] evacuating player from \
                      {name:?} failed: {e}"));
             }
+        }
+        // An evacuation can be cancelled, and a plugin can
+        // move another player here while handling a transfer.
+        if self.players.values().any(|p| p.world == name) {
+            log_line(format!(
+                "[multiworld] kept {name:?} loaded: still occupied"));
+            return;
         }
         let result = self.multiworld.lock().unwrap()
             .unload(name);
@@ -48712,19 +48716,16 @@ impl Game {
         pitch: Option<f32>,
         portal_cooldown: i32,
     ) {
-        let from_world = self.players.get(&addr)
-            .map(|p| p.world.clone()).unwrap_or_default();
+        let Some(world) = self.players.get(&addr)
+            .map(|p| p.world.clone()) else { return; };
         self.change_dimension_inner(
             addr, dimension, position, respawn, yaw, pitch,
-            portal_cooldown, false, &from_world);
+            portal_cooldown, &world);
     }
 
-    /// `force_sequence`: run the full ChangeDimension +
-    /// chunk-resend stagger even when the dimension number
-    /// is unchanged (cross-world teleport between two
-    /// overworlds). `from_world` is the world the player
-    /// is leaving (player.world already points at the
-    /// target on that path).
+    /// Cross-world hops need the full sequence even between
+    /// two overworlds. Keep the player in the source world
+    /// until the before hook accepts the transfer.
     #[allow(clippy::too_many_arguments)]
     fn change_dimension_inner(
         &mut self,
@@ -48735,10 +48736,15 @@ impl Game {
         yaw: Option<f32>,
         pitch: Option<f32>,
         portal_cooldown: i32,
-        force_sequence: bool,
-        from_world: &str,
-    ) {
-        let old = self.players.get(&addr).map(|p| p.dimension).unwrap_or(0);
+        to_world: &str,
+    ) -> bool {
+        let Some(player) = self.players.get(&addr) else {
+            return false;
+        };
+        let old = player.dimension;
+        let from_world = player.world.clone();
+        let runtime = player.runtime_id();
+        let switching = from_world != to_world;
         // Never arrive above the nether roof: a stale
         // spawnpoint/portal/command target at y>=127 puts
         // the player over solid bedrock where they cannot
@@ -48749,7 +48755,7 @@ impl Game {
         let position = if dimension == dimensions::DIM_NETHER
             && position.1 > 126.0
         {
-            let floor = self.world_for(addr).surface_height(
+            let floor = self.world_arc_for_name(to_world).surface_height(
                 position.0.floor() as i32,
                 position.2.floor() as i32,
                 dimension,
@@ -48758,9 +48764,9 @@ impl Game {
         } else {
             position
         };
-        if dimension == old && !force_sequence {
+        if dimension == old && !switching {
             self.teleport(addr, position, yaw, pitch);
-            return;
+            return true;
         }
         // 072-plugin player.dimension_change (before cancellable;
         // heavy packets remain staggered, black-screen rule)
@@ -48771,9 +48777,7 @@ impl Game {
                 "player.dimension_change", json!({
                     "player": self.plugin_player_json(addr),
                     "from_world": from_world,
-                    "to_world": self.players.get(&addr)
-                        .map(|p| p.world.clone())
-                        .unwrap_or_default(),
+                    "to_world": to_world,
                     "from_dimension": old,
                     "to_dimension": dimension,
                     "position": {"x": position.0, "y": position.1,
@@ -48782,8 +48786,24 @@ impl Game {
             if ev.get("cancelled").and_then(|c| c.as_bool())
                 .unwrap_or(false)
             {
-                return;
+                return false;
             }
+        }
+        // Before hooks drain queued plugin actions. A disconnect,
+        // nested hop or target unload supersedes this transfer.
+        if switching && !self.multiworld.lock().unwrap().is_loaded(to_world) {
+            return false;
+        }
+        let Some(player) = self.players.get_mut(&addr) else {
+            return false;
+        };
+        if player.runtime_id() != runtime || player.world != from_world
+            || player.dimension != old
+        {
+            return false;
+        }
+        if switching {
+            player.world = to_world.to_string();
         }
         // BH managed lane (EndDragonFight): every route into
         // the End (portal, command, plugin) runs the fight
@@ -48799,7 +48819,6 @@ impl Game {
         // Remove old-dimension actors from the client; tell old
         // dimension players this player left.
         let mut removals: Vec<Vec<u8>> = Vec::new();
-        let runtime = self.players.get(&addr).unwrap().runtime_id();
         let others: Vec<SocketAddr> = self
             .players
             .values()
@@ -48903,6 +48922,7 @@ impl Game {
             dimension_name(dimension),
             position
         ));
+        true
     }
 
     /// 072 dimension-change stagger steps (see packets::

@@ -12065,12 +12065,14 @@ impl PluginManager {
                 let name = Self::host_text(
                     call, args, "name", 64, true)?;
                 let registry = self.multiworld_registry()?;
+                let players = self.world_player_counts()
+                    .get(&name).copied().unwrap_or(0);
                 let (doc, was_loaded) = {
                     let mut mw = registry.lock().unwrap();
                     let was_loaded = mw.is_loaded(&name)
                         && !mw.is_main(&name);
                     mw.load(&name)?;
-                    (mw.world_json(&name, 0), was_loaded)
+                    (mw.world_json(&name, players), was_loaded)
                 };
                 let doc = doc.ok_or_else(|| format!(
                     "not_found: world {name:?}"))?;
@@ -12222,10 +12224,12 @@ impl PluginManager {
                             .into());
                 };
                 let registry = self.multiworld_registry()?;
+                let players = self.world_player_counts()
+                    .get(&name).copied().unwrap_or(0);
                 let doc = {
                     let mut mw = registry.lock().unwrap();
                     mw.set(&name, &key, value)?;
-                    mw.world_json(&name, 0)
+                    mw.world_json(&name, players)
                 };
                 // Occupants get the new gamemode/difficulty/
                 // pvp immediately, not only on next entry.

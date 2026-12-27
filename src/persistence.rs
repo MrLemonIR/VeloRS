@@ -4469,6 +4469,39 @@ pub fn decode_block_edits(
     Ok((edits, biomes, errors))
 }
 
+/// Load an extra world's complete KV snapshot. A partial decode
+/// would permanently drop the bad rows at the next autosave.
+/// Keep the validated bytes for exact clones and backup repair.
+pub(crate) fn read_world_edits(path: &Path) -> Result<
+    Option<(Vec<BlockEdit>, Vec<BiomeOverride>, Recovered)>, String>
+{
+    let found = read_decoded_checked(path, |bytes| {
+        let text = std::str::from_utf8(bytes)
+            .map_err(|e| e.to_string())?;
+        let (edits, biomes, errors) = decode_block_edits(text)?;
+        // An empty snapshot still carries a version. The legacy
+        // decoder tolerates unknown lines, including a torn header.
+        if edits.is_empty() && biomes.is_empty()
+            && !text.trim_start_matches('\u{feff}').lines()
+                .any(|line| line.starts_with("version="))
+        {
+            return Err("unrecognised block edits file".into());
+        }
+        if let Some(first) = errors.first() {
+            return Err(first.clone());
+        }
+        Ok((edits, biomes))
+    })?;
+    Ok(found.map(|copy| {
+        let (edits, biomes) = copy.value;
+        (edits, biomes, Recovered {
+            bytes: copy.bytes,
+            source: copy.source,
+            main_error: copy.main_error,
+        })
+    }))
+}
+
 // ---------------------------------------------------------------------------
 // World snapshot set (manifest = commit point)
 // ---------------------------------------------------------------------------

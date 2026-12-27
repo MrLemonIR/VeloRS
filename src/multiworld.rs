@@ -845,34 +845,33 @@ impl Multiworld {
         // the main world's block-edits.txt).
         let edits_path =
             self.world_dir(name).join("block-edits.txt");
-        if let Ok(text) = std::fs::read_to_string(&edits_path) {
-            match persistence::decode_block_edits(&text) {
-                Ok((edits, biomes, errors)) => {
-                    for e in &edits {
-                        world.set_block(
-                            e.x, e.y, e.z, e.dimension,
-                            &e.name, e.runtime_id);
-                    }
-                    for b in &biomes {
-                        world.set_biome_override(
-                            b.x, b.y, b.z, b.dimension, b.biome);
-                    }
-                    if !edits.is_empty() || !biomes.is_empty() {
-                        crate::log_line(format!(
-                            "[multiworld] {name}: restored {} \
-                             block edits, {} biome overrides{}",
-                            edits.len(), biomes.len(),
-                            if errors.is_empty() {
-                                String::new()
-                            } else {
-                                format!(" ({} bad entries)",
-                                        errors.len())
-                            }));
-                    }
-                }
-                Err(e) => crate::log_line(format!(
-                    "[multiworld] [!] {name}: block edits not \
-                     loaded: {e}")),
+        if let Some((edits, biomes, copy)) =
+            persistence::read_world_edits(&edits_path)
+                .map_err(|e| format!("io_error: {name}: {e}"))?
+        {
+            if copy.source == persistence::RecoverySource::Backup {
+                // Repair without rotating the damaged file over
+                // the only valid copy on the next save.
+                persistence::atomic_write(&edits_path, &copy.bytes,
+                    persistence::AtomicOptions { backup: false })
+                    .map_err(|e| format!("io_error: {name}: {e}"))?;
+                crate::log_line(format!(
+                    "[multiworld] {name}: recovered edits from backup ({})",
+                    copy.main_error.as_deref().unwrap_or("missing main")));
+            }
+            for e in &edits {
+                world.set_block(e.x, e.y, e.z, e.dimension,
+                                &e.name, e.runtime_id);
+            }
+            for b in &biomes {
+                world.set_biome_override(
+                    b.x, b.y, b.z, b.dimension, b.biome);
+            }
+            world.mark_all_edits_saved();
+            if !edits.is_empty() || !biomes.is_empty() {
+                crate::log_line(format!(
+                    "[multiworld] {name}: restored {} block edits, {} biome overrides",
+                    edits.len(), biomes.len()));
             }
         }
         // First load computes the real spawn so list/
@@ -960,8 +959,14 @@ impl Multiworld {
             return Err(format!(
                 "invalid_argument: world {name:?} is still importing"));
         }
-        if self.entries.remove(name).is_none() {
-            return Err(format!("not_found: world {name:?}"));
+        let entry = self.entries.remove(name)
+            .ok_or_else(|| format!("not_found: world {name:?}"))?;
+        // Never erase the folder while the durable registry
+        // still says this world exists. Retain the live World
+        // until the operation succeeds.
+        if let Err(e) = self.persist() {
+            self.entries.insert(name.to_string(), entry);
+            return Err(e);
         }
         let dir = self.world_dir(name);
         // Defence in depth: only ever remove exactly
@@ -969,12 +974,16 @@ impl Multiworld {
         if dir.parent() == Some(self.worlds_dir.as_path())
             && dir.file_name()
                 .map(|f| f == name).unwrap_or(false)
-            && dir.exists()
         {
-            std::fs::remove_dir_all(&dir)
-                .map_err(|e| format!("io_error: {e}"))?;
+            if let Err(e) = std::fs::remove_dir_all(&dir) {
+                if e.kind() != std::io::ErrorKind::NotFound {
+                    self.entries.insert(name.to_string(), entry);
+                    self.persist().map_err(|rollback| format!(
+                        "io_error: {e}; restoring registry failed: {rollback}"))?;
+                    return Err(format!("io_error: {e}"));
+                }
+            }
         }
-        self.persist()?;
         crate::log_line(format!(
             "[multiworld] world {name:?} deleted"));
         Ok(())
@@ -1016,6 +1025,29 @@ impl Multiworld {
         };
         settings.name = to.to_string();
         let imported = settings.generator == Generator::Imported;
+        // Clone rollback owns the entire destination directory.
+        // Never merge into a folder that predates this operation.
+        let dst = self.world_dir(to);
+        match std::fs::symlink_metadata(&dst) {
+            Ok(_) => return Err(format!(
+                "already_exists: clone destination {to:?} exists")),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("io_error: {e}")),
+        }
+        let live = if self.is_main(from) {
+            Some(self.main_world.clone())
+        } else {
+            self.loaded_world(from)
+        };
+        // Validate an unloaded source before registering anything.
+        let saved = if live.is_none() {
+            let path = self.world_dir(from).join("block-edits.txt");
+            persistence::read_world_edits(&path)
+                .map_err(|e| format!("io_error: {from}: {e}"))?
+                .map(|(_, _, copy)| copy.bytes)
+        } else {
+            None
+        };
         let created = self.create(settings)?;
         if imported {
             // Clone copies the native store: the whole
@@ -1046,28 +1078,14 @@ impl Multiworld {
         // loaded (or main), else its edits file verbatim.
         let target_edits =
             self.world_dir(to).join("block-edits.txt");
-        let live: Option<Arc<World>> = if self.is_main(from) {
-            None
-        } else {
-            self.loaded_world(from)
-        };
-        let copied = if self.is_main(from) {
-            let (edits, biomes) = self.main_world.edits_snapshot();
-            std::fs::write(
-                &target_edits,
-                persistence::encode_block_edits(&edits, &biomes))
-        } else if let Some(world) = live {
+        let copied = if let Some(world) = live {
             let (edits, biomes) = world.edits_snapshot();
-            std::fs::write(
-                &target_edits,
+            std::fs::write(&target_edits,
                 persistence::encode_block_edits(&edits, &biomes))
+        } else if let Some(bytes) = saved {
+            std::fs::write(&target_edits, bytes)
         } else {
-            let src = self.world_dir(from).join("block-edits.txt");
-            if src.exists() {
-                std::fs::copy(&src, &target_edits).map(|_| ())
-            } else {
-                Ok(())
-            }
+            Ok(())
         };
         if let Err(e) = copied {
             // Roll back the registration: a clone without
@@ -1094,9 +1112,16 @@ impl Multiworld {
                  its gamemode/difficulty/pvp/spawn come from \
                  server.properties and the live server state"));
         }
+        // A pending import replaces the placeholder settings
+        // on completion. Do not acknowledge writes it will lose.
+        if self.is_importing(name) {
+            return Err(format!(
+                "invalid_argument: world {name:?} is still importing"));
+        }
         let Some(entry) = self.entries.get_mut(name) else {
             return Err(format!("not_found: world {name:?}"));
         };
+        let previous = entry.settings.clone();
         let s = &mut entry.settings;
         match key {
             "gamemode" => {
@@ -1168,7 +1193,12 @@ impl Multiworld {
                  autoload|spawn)")),
         }
         let out = entry.settings.clone();
-        self.persist()?;
+        if let Err(e) = self.persist() {
+            if let Some(entry) = self.entries.get_mut(name) {
+                entry.settings = previous;
+            }
+            return Err(e);
+        }
         Ok(out)
     }
 
@@ -2074,6 +2104,119 @@ mod tests {
         }
     }
 
+    fn registry_for_test(tag: &str) -> Multiworld {
+        let mut mw = Multiworld::new(temp_config(tag), main_info(),
+            Arc::new(World::new(42)), None);
+        mw.create(settings("arena", Generator::Void)).unwrap();
+        mw
+    }
+
+    #[test]
+    fn registry_write_failure_keeps_live_settings() {
+        let mut mw = registry_for_test("set-failure");
+        // A directory at the backup path makes the atomic write
+        // fail, even when the tests run as root.
+        std::fs::create_dir(persistence::backup_path(
+            &mw.registry_path())).unwrap();
+        assert!(mw.set("arena", "pvp", &json!(false)).is_err());
+        assert_eq!(mw.settings("arena").unwrap().pvp, None);
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
+    fn registry_write_failure_keeps_world_and_files() {
+        let mut mw = registry_for_test("delete-failure");
+        mw.load("arena").unwrap();
+        let marker = mw.world_dir("arena").join("marker");
+        std::fs::write(&marker, "keep").unwrap();
+        std::fs::remove_file(persistence::backup_path(
+            &mw.registry_path())).ok();
+        std::fs::create_dir(persistence::backup_path(
+            &mw.registry_path())).unwrap();
+        assert!(mw.delete("arena").is_err());
+        assert!(mw.is_loaded("arena"));
+        assert_eq!(std::fs::read_to_string(marker).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
+    fn unloaded_clone_and_load_recover_edits() {
+        let mut mw = registry_for_test("clone-edits");
+        let world = mw.load("arena").unwrap();
+        let gold = crate::registry::registry()
+            .runtime_id("minecraft:gold_block", &[]);
+        world.set_block(1, 64, 1, 0, "minecraft:gold_block", gold);
+        mw.save_edits("arena").unwrap();
+        mw.unload("arena").unwrap();
+        let edits = mw.world_dir("arena").join("block-edits.txt");
+        std::fs::write(&edits, [0xff]).unwrap();
+        mw.clone_world("arena", "copy").unwrap();
+        let copy = mw.load("copy").unwrap();
+        assert_eq!(copy.block_name(1, 64, 1, 0), "minecraft:gold_block");
+        let restored = mw.load("arena").unwrap();
+        assert_eq!(restored.block_name(1, 64, 1, 0), "minecraft:gold_block");
+        assert_eq!(std::fs::read(&edits).unwrap(),
+                   std::fs::read(persistence::backup_path(&edits)).unwrap());
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
+    fn clone_leaves_unregistered_destination_intact() {
+        let mut mw = registry_for_test("clone-destination");
+        let dest = mw.world_dir("other");
+        std::fs::create_dir_all(&dest).unwrap();
+        let edits = dest.join("block-edits.txt");
+        std::fs::write(&edits, "keep").unwrap();
+        assert!(mw.clone_world("world", "other").is_err());
+        assert!(mw.settings("other").is_none());
+        assert_eq!(std::fs::read_to_string(edits).unwrap(), "keep");
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
+    fn refuse_unreadable_or_newer_edits_without_overwriting() {
+        let mut mw = registry_for_test("refuse-edits");
+        let path = mw.world_dir("arena").join("block-edits.txt");
+        let backup = persistence::backup_path(&path);
+        for bad in [&[0xff][..], b"", b"truncated", b"edit=broken\n",
+                    b"version=99\n"] {
+            std::fs::write(&path, bad).unwrap();
+            assert!(mw.load("arena").is_err());
+            assert!(!mw.is_loaded("arena"));
+            mw.save_all_edits();
+            assert_eq!(std::fs::read(&path).unwrap(), bad);
+        }
+        let good = persistence::encode_block_edits(&[], &[]);
+        std::fs::write(&backup, &good).unwrap();
+        assert!(mw.load("arena").is_err());
+        std::fs::write(&path, &good).unwrap();
+        std::fs::write(&backup, "version=99\n").unwrap();
+        assert!(mw.load("arena").is_err());
+        assert!(mw.clone_world("arena", "copy").is_err());
+        assert!(mw.settings("copy").is_none());
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
+    fn occupied_world_reports_players_on_load_and_set() {
+        let mut mw = registry_for_test("occupants");
+        mw.load("arena").unwrap();
+        let dir = mw.base_config.data_dir.clone();
+        let mut mgr = crate::plugins::PluginManager::new(dir.clone(), true);
+        mgr.set_multiworld(Arc::new(std::sync::Mutex::new(mw)));
+        mgr.set_snapshot(json!([
+            {"id": 1, "name": "Alex", "world": "arena"},
+            {"id": 2, "name": "Steve", "world": "world"}
+        ]), json!({}));
+        for method in ["worlds.get", "worlds.load", "worlds.set"] {
+            let doc = mgr.handle_host_call("demo", method, &json!({
+                "name": "arena", "key": "pvp", "value": false
+            })).unwrap();
+            assert_eq!(doc["players"], 1, "{method}");
+        }
+        let _ = std::fs::remove_dir_all(dir);
+    }
+
     #[test]
     fn name_validation_rejects_escapes() {
         for bad in ["", "../etc", "a/b", "a\\b", "a b", ".",
@@ -2386,9 +2529,12 @@ mod tests {
         // Import by bare archive name from imports/.
         let doc = mw.import_world("park", None).unwrap();
         assert_eq!(doc["queued"], true);
+        assert!(mw.set("park", "pvp", &json!(false)).is_err());
         assert_eq!(doc["source"], "imports/park.mcworld");
         wait_imports(&mut mw);
+        mw.set("park", "pvp", &json!(false)).unwrap();
         let doc = mw.world_json("park", 0).unwrap();
+        assert_eq!(doc["pvp"], false);
         assert_eq!(doc["generator"], "imported");
         assert!(doc["imported"].is_object());
         // Source archive untouched by import and delete.
