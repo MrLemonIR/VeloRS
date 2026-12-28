@@ -1,0 +1,7 @@
+# RankSystem plugin configuration.
+# Rank given to players with no explicit assignment.
+default_rank = "Guest"
+# Format every chat line with the sender's rank prefix.
+chat_enabled = true
+# Placeholders: {prefix} {rank} {name} {message}
+chat_format = "{prefix} {name}: {message}"

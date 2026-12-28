@@ -1,0 +1,42 @@
+id = "ranksystem"
+name = "RankSystem"
+version = "1.0.0"
+api = "0.1"
+authors = ["RealityRoham"]
+description = "Ranks with chat prefixes, inheritance and per-rank permissions"
+
+# Single-file install: this manifest and the default config are
+# embedded in the binary (descriptor, see src/lib.rs). The user
+# drops ONE file into plugins/ — ranksystem.wasm (any
+# platform), ranksystem.so on Linux, ranksystem.dll on
+# Windows — and restarts. On first load the plugin folder
+# plugins/ranksystem/ is created with config.toml and data/.
+[runtime]
+kind = "native"
+entry = "ranksystem.so"
+entry_windows = "ranksystem.dll"
+entry_wasm = "ranksystem.wasm"
+single_file = true
+
+[[commands]]
+name = "rank"
+description = "RankSystem: list, inspect and manage ranks"
+usage = "/rank <help|list|info|set|create|delete|prefix|addperm|removeperm|inherit> [args...]"
+permission = "ranksystem.use"
+params = ["args:message:optional"]
+
+[permissions."ranksystem.use"]
+description = "Run /rank list and /rank info"
+default = "everyone"
+
+[permissions."ranksystem.admin"]
+description = "Manage ranks with /rank set/create/delete/prefix/addperm/removeperm/inherit"
+default = "op"
+children = ["ranksystem.use"]
+
+[capabilities]
+chat_send = true
+player_read = true
+kv = true
+config = true
+"permissions.admin" = true

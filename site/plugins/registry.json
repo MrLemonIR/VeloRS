@@ -131,6 +131,61 @@
    ],
    "updated": "2026-12-26",
    "version": "1.0.0"
+  },
+  {
+   "author": "RealityRoham",
+   "category": "Admin",
+   "cover_url": "https://velors-mc.github.io/VeloRS/plugins/ranksystem/cover.svg",
+   "description": "Ranks with coloured chat prefixes, inheritance and per-rank permissions — managed in game with /rank. One file: ranksystem.wasm (any OS), .so or .dll.",
+   "download": {
+    "files": [
+     {
+      "encoding": "base64",
+      "label": "Wasm",
+      "name": "ranksystem.wasm",
+      "platform": "wasm",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/ranksystem-rust/dist/ranksystem.wasm.b64"
+     },
+     {
+      "encoding": "base64",
+      "label": "Linux",
+      "name": "ranksystem.so",
+      "platform": "linux",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/ranksystem-rust/dist/ranksystem.so.b64"
+     },
+     {
+      "encoding": "base64",
+      "label": "Windows",
+      "name": "ranksystem.dll",
+      "platform": "windows",
+      "ready": true,
+      "url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/ranksystem-rust/dist/ranksystem.dll.b64"
+     }
+    ],
+    "kind": "single-file"
+   },
+   "download_url": "https://velors-mc.github.io/VeloRS/plugins/ranksystem/#download",
+   "icon_url": "https://velors-mc.github.io/VeloRS/plugins/ranksystem/icon.svg",
+   "language": "Rust",
+   "license": "LGPL-3.0-or-later",
+   "name": "RankSystem",
+   "readme_url": "https://raw.githubusercontent.com/velors-mc/VeloRS/main/examples/plugins/ranksystem-rust/README.md",
+   "repository": "https://github.com/velors-mc/VeloRS/tree/main/examples/plugins/ranksystem-rust",
+   "screenshots": [
+    "https://velors-mc.github.io/VeloRS/plugins/ranksystem/cover.svg"
+   ],
+   "slug": "ranksystem",
+   "status": "reviewed",
+   "tags": [
+    "ranks",
+    "permissions",
+    "chat-prefix",
+    "admin"
+   ],
+   "updated": "2026-12-28",
+   "version": "1.0.0"
   }
  ]
 }

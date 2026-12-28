@@ -97,4 +97,10 @@
   <changefreq>weekly</changefreq>
   <priority>0.85</priority>
  </url>
+ <url>
+  <loc>https://velors-mc.github.io/VeloRS/plugins/ranksystem/</loc>
+  <lastmod>2026-12-28</lastmod>
+  <changefreq>weekly</changefreq>
+  <priority>0.85</priority>
+ </url>
 </urlset>

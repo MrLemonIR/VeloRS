@@ -1,0 +1,25 @@
+[package]
+name = "ranksystem-rust"
+version = "1.0.0"
+edition = "2021"
+description = "RankSystem plugin for velors (Rust): ranks, chat prefixes, inheritance and per-rank permissions"
+
+# Standalone package: not a member of the server workspace
+# above it in the tree, so `cargo build --release` works
+# right here in the plugin folder.
+[workspace]
+
+[lib]
+name = "ranksystem"
+# cdylib is the shipped single file (ranksystem.so on Linux,
+# ranksystem.dll on Windows, ranksystem.wasm anywhere);
+# rlib lets `cargo test` run the logic tests.
+crate-type = ["cdylib", "rlib"]
+
+[dependencies]
+velors-plugin-sdk = { path = "../../../sdk/rust" }
+
+[profile.release]
+panic = "unwind"
+strip = "symbols"
+codegen-units = 1
