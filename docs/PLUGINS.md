@@ -20,7 +20,7 @@ few lines, no boilerplate.
 | Rust → WASM | one `.wasm` file, sandboxed (`sdk/rust`, same source) | everywhere incl. Android | ✅ trap = strike | ✅ transactional |
 | Python | subprocess JSON-RPC (`sdk/python/velors.py`) | desktop (python3) | ✅ process | ✅ transactional |
 | Go | subprocess JSON-RPC (`sdk/go`) | desktop (binary or `go run`) | ✅ process | ✅ transactional |
-| PHP | subprocess JSON-RPC (`sdk/php/Velors.php`) | desktop (php 8+) | ✅ process | ✅ transactional |
+| PHP | subprocess JSON-RPC (`sdk/php/src/`, PSR-4) | desktop (php 8+) | ✅ process | ✅ transactional |
 
 Subprocess and native plugins are **trusted code** (like Bukkit
 jars): they run with the server user's filesystem/network access.
@@ -252,10 +252,13 @@ from velors import Plugin, on, command
 
 `// velors-plugin: {...}` works for PHP/JS/Go, `/* ... */` too.
 A broken header is a load error (never silent defaults). For
-single-file Python/PHP the server materialises the SDK
-(`velors.py` / `Velors.php`) into the data folder, so
-`from velors import Plugin` / `require 'Velors.php'` just works;
-the subprocess cwd is the data folder and
+single-file Python/PHP the server materialises the SDK into the plugin
+folder (`velors.py` for Python; `Velors.php` plus
+`lib/velors/php-sdk/autoload.php` and `lib/velors/php-sdk/src/` for PHP),
+so `from velors import Plugin` /
+`require 'Velors.php'` just works;
+the subprocess working directory is the plugin folder (plugin data
+files live under `data/`) and
 `VELORS_PLUGIN_DIR` / `VELORS_DATA_DIR` / `VELORS_PLUGIN_FILE`
 are set in the environment. See
 `examples/plugins/hello-single.py`. (A `.go` source file runs via

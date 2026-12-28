@@ -11,8 +11,23 @@ Example: `examples/plugins/hello-php/`.
 plugins/my-plugin/
   velors-plugin.toml   # runtime.entry = "main.php"
   main.php
-  Velors.php           # copy from sdk/php/Velors.php
-  config.default.toml  # optional
+  Velors.php                 # backward-compatible SDK bootstrap
+  src/                       # your plugin's own PHP classes
+  lib/
+    velors/
+      php-sdk/
+        autoload.php          # PSR-4 autoloader
+        src/
+          Attributes/On.php
+          Attributes/Command.php
+          Plugin/PluginBase.php
+          Player/Player.php
+          World/World.php
+          Inventory/Inventory.php
+          Event/Event.php
+          Logging/Logger.php
+          Scheduling/Scheduler.php
+  config.default.toml        # optional
 ```
 
 ## 2. Code
@@ -22,7 +37,8 @@ plugins/my-plugin/
 declare(strict_types=1);
 require __DIR__ . '/Velors.php';
 
-use Velors\{PluginBase, On, Command};
+use Velors\Attributes\{On, Command};
+use Velors\Plugin\PluginBase;
 
 final class MyPlugin extends PluginBase {
     public function onEnable(): void {
@@ -65,8 +81,12 @@ final class MyPlugin extends PluginBase {
 
 ## 3. Run it
 
-Copy into `plugins/`, restart or `/plugins reload` (PHP 8+ must be
-on PATH as `php`). Config: `$this->config` / `$this->getConfig()`.
+Copy the whole folder into `plugins/`, restart or `/plugins reload`
+(PHP 8+ must be on PATH as `php`). `Velors.php` is a small compatibility
+bootstrap; classes live in separate PSR-4 files under `lib/velors/php-sdk/src/`,
+leaving the plugin's own `src/` directory available for application code. New
+plugins should use the namespaced classes shown above. Legacy `Velors\PluginBase`,
+`Velors\On`, and related root-level names remain supported. Config: `$this->config` / `$this->getConfig()`.
 State: `$this->kvGet/kvSet`. stdout is the protocol channel — use
 `$this->logger`, not `echo`.
 

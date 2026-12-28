@@ -3,10 +3,10 @@ declare(strict_types=1);
 
 require __DIR__ . '/Velors.php';
 
-use Velors\Command;
-use Velors\Event;
-use Velors\On;
-use Velors\PluginBase;
+use Velors\Attributes\Command;
+use Velors\Attributes\On;
+use Velors\Event\Event;
+use Velors\Plugin\PluginBase;
 
 final class ScoreHud extends PluginBase {
 

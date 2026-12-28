@@ -17,7 +17,7 @@ A ScoreHud-style sidebar scoreboard plugin for [VeloRS](https://github.com/velor
 
 ## Install
 
-**One line:** download `scorehud.php`, drop it into `plugins/`, restart — done. The manifest, default config and PHP SDK are embedded in that one file; on first load the server creates `plugins/scorehud/` (`config.toml` + `data/`) automatically. No zip, no sidecar files. (The folder form — copy `plugins/scorehud/` into `plugins/` — still works.) Requires PHP 8.0+ on the host.
+**One line:** download `scorehud.php`, drop it into `plugins/`, restart — done. The manifest, default config and PHP SDK are embedded in that one file; on first load the server creates `plugins/scorehud/` (`config.toml` + `data/`) automatically. No zip, no sidecar files. (The folder form — copy the entire `plugins/scorehud/` directory, including `Velors.php` and `lib/velors/php-sdk/`, into `plugins/` — still works.) Requires PHP 8.0+ on the host.
 
 ## Configuration
 

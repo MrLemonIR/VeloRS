@@ -15,7 +15,8 @@ PHP and Python require their language runtime on the server. Subprocess plugins 
 ```php
 <?php
 require __DIR__ . '/Velors.php';
-use Velors\{PluginBase, On, Command};
+use Velors\Attributes\{On, Command};
+use Velors\Plugin\PluginBase;
 
 final class Lobby extends PluginBase {
     #[On('player.join', phase: 'after')]

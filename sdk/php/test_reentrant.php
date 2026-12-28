@@ -1,7 +1,8 @@
 <?php
 declare(strict_types=1);
 require __DIR__ . '/Velors.php';
-use Velors\{PluginBase, On, Command};
+use Velors\Attributes\{On, Command};
+use Velors\Plugin\PluginBase;
 final class ReentrantTest extends PluginBase {
     #[On('world.spawn_change', phase: 'after')]
     public function after($event): void {
