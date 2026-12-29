@@ -1973,6 +1973,9 @@ pub struct PlayerView {
     pub shield_ready: bool,
     pub strength: i32,
     pub weakness: i32,
+    /// Blocks fallen so far (mace smash bonus); filled by
+    /// player::Player::view from Player::fall_distance.
+    pub fall_distance: f64,
 }
 impl PlayerView {
     pub fn new(runtime_id: i64, position: DVec3) -> Self {
@@ -1997,6 +2000,7 @@ impl PlayerView {
             shield_ready: false,
             strength: 0,
             weakness: 0,
+            fall_distance: 0.0,
         }
     }
     pub fn look_vector(&self) -> DVec3 {
@@ -2116,7 +2120,11 @@ pub enum EntityEvent {
     /// (Velors `damage_reduction` via `gameplay::damage_after_armor`);
     /// knockback away from `from`.
     PlayerDamage { player_id: i64, amount: f64, cause: String,
-                   knockback_from: Option<DVec3>, knockback_strength: f64 },
+                   knockback_from: Option<DVec3>, knockback_strength: f64,
+                   /// Who dealt it (mob melee/projectile/explosion
+                   /// source), for the vanilla death message
+                   /// attribution. `None` = environmental.
+                   attacker: Option<TargetRef> },
     PlayerEffect { player_id: i64, name: String, amplifier: i32, ticks: i64 },
     PlayerTeleport { player_id: i64, position: DVec3, damage: f64 },
     /// Mob-on-mob damage. Applied by `tick_mobs` post-phase; from
@@ -3970,6 +3978,7 @@ fn plugin_ai_tick(e: &mut Mob, players: &[PlayerView],
                                                 knockback_from:
                                                     Some(e.position),
                                                 knockback_strength: 0.4,
+                                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                                             });
                                     } else {
                                         events.push(
@@ -4490,6 +4499,41 @@ pub fn normalize_entity_kind(kind: &str) -> String {
     format!("minecraft:{}", mapped)
 }
 
+/// English display name for an entity short id, as in the
+/// vanilla language file (`entity.<id>.name`). Most ids are
+/// plain title-case words; the exceptions are ids whose
+/// vanilla name differs from the id words.
+pub fn entity_display_name(short: &str) -> String {
+    match short {
+        "evocation_illager" => return "Evoker".into(),
+        "tnt" | "primed_tnt" => return "Block of TNT".into(),
+        "tnt_minecart" => return "Minecart with TNT".into(),
+        "end_crystal" | "ender_crystal" => {
+            return "End Crystal".into();
+        }
+        "thrown_trident" => return "Trident".into(),
+        "xp_orb" | "experience_orb" => {
+            return "Experience Orb".into();
+        }
+        _ => {}
+    }
+    short
+        .split('_')
+        .filter(|word| !word.is_empty())
+        .map(|word| {
+            let mut chars = word.chars();
+            match chars.next() {
+                Some(first) => first
+                    .to_uppercase()
+                    .collect::<String>()
+                    + chars.as_str(),
+                None => String::new(),
+            }
+        })
+        .collect::<Vec<_>>()
+        .join(" ")
+}
+
 impl Mob {
     pub fn new(runtime_id: i64, kind: &str, position: DVec3,
                dimension: i32) -> Self {
@@ -4777,20 +4821,21 @@ impl Mob {
     /// name when set, else the capitalized entity short name
     /// ("Wolf", "Cat", ...).
     pub fn pet_death_name(&self) -> String {
+        self.display_name()
+    }
+
+    /// Vanilla display name for death messages: the custom
+    /// name when set, else the entity's English name
+    /// ("Cave Spider", "Ender Dragon", ...). Bedrock sends
+    /// this as a plain death-message parameter; the client
+    /// only localizes the surrounding translation key.
+    pub fn display_name(&self) -> String {
         if let Some(name) = &self.custom_name {
-            return name.clone();
-        }
-        let short = self.short.replace('_', " ");
-        let mut chars = short.chars();
-        match chars.next() {
-            Some(c) => {
-                let mut out =
-                    c.to_uppercase().collect::<String>();
-                out.push_str(chars.as_str());
-                out
+            if !name.is_empty() {
+                return name.clone();
             }
-            None => short,
         }
+        entity_display_name(&self.short)
     }
     /// Health attribute triple (min, current, max) for the
     /// server's mob UpdateAttributes packet, sent on MobHurt /
@@ -6307,6 +6352,16 @@ pub struct Projectile {
     /// Solid cell the arrow stuck into; when that cell
     /// stops being solid the arrow falls loose.
     pub stuck_cell: Option<[i32; 3]>,
+    /// Crossbow Piercing: extra entities this arrow may
+    /// pass through (level = count), and who it already hit.
+    pub piercing: i32,
+    pub pierced: Vec<i64>,
+    /// Bow Punch level (extra knockback on hit).
+    pub punch: i32,
+    /// Fishing hook latched onto an entity (reel pulls it).
+    pub hooked: Option<TargetRef>,
+    /// Flame arrow burn ticks on hit (0 = none).
+    pub fire_ticks: i64,
     pub dead: bool,
     pub rng: Rng,
 }
@@ -6332,6 +6387,8 @@ impl Projectile {
             homing_target: None, firework: None, trident,
             pickup, arrow_item: "minecraft:arrow".into(),
             shake_ticks: 0, in_ground_ticks: 0, stuck_cell: None,
+            piercing: 0, pierced: Vec::new(), punch: 0,
+            hooked: None, fire_ticks: 0,
             dead: false,
             rng: Rng::new((runtime_id as u64).wrapping_mul(0xA24B_AED4_963E_E407)),
         }
@@ -7717,7 +7774,29 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
     -> (f64, Vec<EntityEvent>)
 {
     let mut events = Vec::new();
-    if e.dead || amount <= 0.0 {
+    if e.dead || amount < 0.0 {
+        return (0.0, events);
+    }
+    if amount == 0.0 {
+        // Snowball/egg: no damage, but the hit still knocks
+        // back and aggros (vanilla ThrownItemProjectile).
+        if let Some((kx, kz)) = knockback {
+            let resist = e.knockback_resistance.clamp(0.0, 1.0);
+            e.velocity[0] += kx * (1.0 - resist);
+            e.velocity[1] += 0.2 * (1.0 - resist);
+            e.velocity[2] += kz * (1.0 - resist);
+            events.push(EntityEvent::MobMotion {
+                id: e.runtime_id, velocity: e.velocity,
+            });
+        }
+        if let Some(src) = source {
+            e.last_hurt_by = Some(src);
+            if matches!(src, TargetRef::Player(_)) {
+                e.player_credit_until = ctx.tick + 100;
+                e.target = Some(src);
+                e.angry = true;
+            }
+        }
         return (0.0, events);
     }
     // Vanilla end crystal: 1 HP and no armor/invulnerability
@@ -8119,6 +8198,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
                     cause: "thorns".into(),
                     knockback_from: Some(e.position),
                     knockback_strength: 0.0,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
             Some(TargetRef::Mob(mid)) => {
@@ -8955,6 +9035,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                     cause: "wind_burst".into(),
                     knockback_from: Some(pos),
                     knockback_strength: strength,
+                    attacker: source,
                 });
             }
         }
@@ -9116,6 +9197,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                 player_id: p.runtime_id, amount: dmg,
                 cause: "explosion".into(), knockback_from: Some(pos),
                 knockback_strength: impact,
+                attacker: source,
             });
         }
     }
@@ -9311,7 +9393,19 @@ pub fn player_attack_mob(e: &mut Mob, player: &PlayerView,
         player.held_item.as_deref(), &player.held_enchants, critical,
         player.sprinting, player.strength, player.weakness,
         crate::inventory::gameplay::mob_target_class(&e.short));
-    let dmg = result.damage;
+    // Mace smash: fall-distance bonus + Density, only while
+    // actually falling (not on ground); server negates the
+    // attacker's fall damage + Wind Burst after a landed hit.
+    let mace_bonus = if player.held_item.as_deref()
+        == Some("minecraft:mace") && !player.on_ground
+    {
+        crate::inventory::items::mace_fall_bonus(player.fall_distance)
+            + crate::inventory::items::mace_density_bonus(
+                crate::inventory::gameplay::enchant_level(
+                    &player.held_enchants, "density"),
+                player.fall_distance)
+    } else { 0.0 };
+    let dmg = result.damage + mace_bonus;
     let mut events = Vec::new();
     if critical {
         events.push(EntityEvent::Particle {
@@ -12661,6 +12755,7 @@ fn apply_passive_events(
                                 cause: "bee".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: 0.4,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                             if *poison_ticks > 0 {
                                 events.push(EntityEvent::PlayerEffect {
@@ -12715,6 +12810,7 @@ fn apply_passive_events(
                                 cause: "goat".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: *knockback,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                         }
                         TargetRef::Mob(mid) => {
@@ -12870,6 +12966,7 @@ fn apply_passive_events(
                                 cause: "pufferfish".into(),
                                 knockback_from: Some(pos),
                                 knockback_strength: 0.2,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)),
                             });
                             events.push(EntityEvent::PlayerEffect {
                                 player_id: pid,
@@ -13110,6 +13207,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                                         cause: "goat".into(),
                                         knockback_from: Some(pos),
                                         knockback_strength: kb,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)),
                                     });
                             }
                             e.fuse = 0;
@@ -13417,6 +13515,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                             cause: "ravager".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 1.0,
+                            attacker: Some(TargetRef::Mob(e.runtime_id)),
                         });
                     }
                 }
@@ -13441,6 +13540,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                             cause: "ravager".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.9,
+                            attacker: Some(TargetRef::Mob(e.runtime_id)),
                         });
                     }
                 }
@@ -14140,6 +14240,7 @@ fn tick_evoker_spell_state(e: &mut Mob, players: &[PlayerView],
                                             .into(),
                                     knockback_from: Some(pos),
                                     knockback_strength: 0.4,
+                                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                                 }),
                         TargetRef::Mob(mid) =>
                             events.push(
@@ -16534,7 +16635,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                         amount: melee,
                                         cause: e.short.clone(),
                                         knockback_from: Some(pos),
-                                        knockback_strength: 0.2 });
+                                        knockback_strength: 0.2,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)) });
                             }
                             if magic > 0.0 {
                                 events.push(
@@ -16543,7 +16645,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                         amount: magic,
                                         cause: "magic".into(),
                                         knockback_from: None,
-                                        knockback_strength: 0.0 });
+                                        knockback_strength: 0.0,
+                                        attacker: Some(TargetRef::Mob(e.runtime_id)) });
                             }
                         }
                         TargetRef::Mob(mid) => {
@@ -17421,6 +17524,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                     cause: e.short.clone(),
                                     knockback_from: Some(pos),
                                     knockback_strength: 0.4,
+                                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                                 }),
                             TargetRef::Mob(mid) => events.push(
                                 EntityEvent::MobDamage {
@@ -17792,9 +17896,10 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                             EntityEvent::PlayerDamage {
                                 player_id: pid,
                                 amount: crate::mob_hostile::WARDEN_SONIC_DAMAGE,
-                                cause: "warden".into(),
+                                cause: "sonic_boom".into(),
                                 knockback_from: Some(pos),
-                                knockback_strength: 0.6 }),
+                                knockback_strength: 0.6,
+                                attacker: Some(TargetRef::Mob(e.runtime_id)) }),
                         TargetRef::Mob(mid) => events.push(
                             EntityEvent::MobDamage {
                                 target_id: mid,
@@ -17854,6 +17959,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                                 knockback_from: Some(pos),
                                 knockback_strength:
                                     if e.short == "hoglin" { 0.9 } else { 0.4 },
+                                attacker: Some(TargetRef::Mob(
+                                    e.runtime_id)),
                             });
                             // Husk hunger / wither-skeleton
                             // wither (zombie_family core).
@@ -19329,6 +19436,7 @@ fn tick_dragon_machine(e: &mut Mob, players: &[PlayerView],
                     cause: "ender_dragon".into(),
                     knockback_from: Some(e.position),
                     knockback_strength: 0.8,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
         }
@@ -19436,6 +19544,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
                     cause: atk.cause.clone(),
                     knockback_from: Some(e.position),
                     knockback_strength: atk.knockback,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             } else {
                 events.push(EntityEvent::MobDamage {
@@ -19569,9 +19678,10 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
             if let Some((pid, _)) = best {
                 events.push(EntityEvent::PlayerDamage {
                     player_id: pid, amount: 6.0,
-                    cause: "magic".into(),
+                    cause: "indirect_magic".into(),
                     knockback_from: Some(sp.pos),
                     knockback_strength: 0.4,
+                    attacker: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
             continue;
@@ -20007,6 +20117,7 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
                         cause: "ender_dragon".into(),
                         knockback_from: Some(e.position),
                         knockback_strength: 0.8,
+                        attacker: Some(TargetRef::Mob(e.runtime_id)),
                     });
                 }
             }
@@ -21467,6 +21578,75 @@ fn projectile_collision(
     }
 }
 
+
+/// Segment vs AABB entry parameter t in [0,1] (slab method).
+/// Vanilla clips the whole per-tick move; endpoint-only tests
+/// tunnelled at arrow speed (3 blocks/tick) through mobs and
+/// 1-block walls.
+fn segment_box_t(from: DVec3, to: DVec3, min: DVec3, max: DVec3)
+    -> Option<f64>
+{
+    let mut tmin = 0.0f64;
+    let mut tmax = 1.0f64;
+    for axis in 0..3 {
+        let d = to[axis] - from[axis];
+        if d.abs() < 1e-12 {
+            if from[axis] < min[axis] || from[axis] > max[axis] {
+                return None;
+            }
+        } else {
+            let mut t1 = (min[axis] - from[axis]) / d;
+            let mut t2 = (max[axis] - from[axis]) / d;
+            if t1 > t2 { std::mem::swap(&mut t1, &mut t2); }
+            tmin = tmin.max(t1);
+            tmax = tmax.min(t2);
+            if tmin > tmax { return None; }
+        }
+    }
+    Some(tmin)
+}
+
+/// First solid cell the segment enters (voxel DDA), with the
+/// entry parameter. The start cell is skipped (a projectile
+/// spawned touching a block must not instantly stick).
+fn segment_block_hit(world: &dyn BlockAccess, dim: i32,
+                     from: DVec3, to: DVec3)
+    -> Option<(f64, (i32, i32, i32))>
+{
+    let mut cell = [from[0].floor() as i32, from[1].floor() as i32,
+                    from[2].floor() as i32];
+    let step = [0, 1, 2].map(|a| {
+        if to[a] > from[a] { 1 } else if to[a] < from[a] { -1 } else { 0 }
+    });
+    let mut t_max = [f64::INFINITY; 3];
+    let mut t_delta = [f64::INFINITY; 3];
+    for a in 0..3 {
+        let d = to[a] - from[a];
+        if d != 0.0 {
+            t_delta[a] = (1.0 / d).abs();
+            let boundary = if step[a] > 0 {
+                cell[a] as f64 + 1.0
+            } else {
+                cell[a] as f64
+            };
+            t_max[a] = ((boundary - from[a]) / d).abs();
+        }
+    }
+    loop {
+        let axis = (0..3).min_by(|&a, &b| {
+            t_max[a].partial_cmp(&t_max[b])
+                .unwrap_or(std::cmp::Ordering::Equal)
+        })?;
+        let t = t_max[axis];
+        if t > 1.0 || !t.is_finite() { return None; }
+        cell[axis] += step[axis];
+        t_max[axis] += t_delta[axis];
+        if world.is_solid(cell[0], cell[1], cell[2], dim) {
+            return Some((t, (cell[0], cell[1], cell[2])));
+        }
+    }
+}
+
 fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                        players: &[PlayerView], mobs: &[Mob],
                        ctx: &TickContext, gate_enabled: bool,
@@ -21520,6 +21700,38 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
             }
         }
         return;
+    }
+    if e.kind == "minecraft:fishing_hook" {
+        if let Some(hooked) = e.hooked {
+            let at = match hooked {
+                TargetRef::Player(pid) => players.iter()
+                    .find(|p| p.runtime_id == pid && !p.dead
+                          && p.dimension == e.dimension)
+                    .map(|p| [p.position[0], p.position[1] + 1.0,
+                              p.position[2]]),
+                TargetRef::Mob(mid) => mobs.iter()
+                    .find(|m| m.runtime_id == mid && !m.dead
+                          && m.dimension == e.dimension)
+                    .map(|m| [m.position[0],
+                              m.position[1] + m.height() * 0.5,
+                              m.position[2]]),
+            };
+            match at {
+                Some(at) => {
+                    e.position = at;
+                    e.velocity = [0.0; 3];
+                    events.push(EntityEvent::ProjectileMoved {
+                        id: e.runtime_id, position: at,
+                        on_ground: false,
+                    });
+                    return;
+                }
+                None => { e.hooked = None; e.in_ground = false; }
+            }
+        } else if e.in_ground {
+            // Hook resting on ground/block: stays until reel.
+            return;
+        }
     }
     if e.in_ground {
         if e.trident.is_some() {
@@ -21668,7 +21880,12 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
         | "minecraft:shulker_bullet"
         | "minecraft:wither_skull"
         | "minecraft:wither_skull_dangerous" => 0.0,
-        "minecraft:arrow" | "minecraft:splash_potion" => 0.05,
+        // Thrown potion (splash AND lingering) 0.05, XP
+        // bottle 0.07, arrow/trident 0.05 (trident flight
+        // applies its own), snowball/egg/pearl/hook 0.03.
+        "minecraft:arrow" | "minecraft:splash_potion"
+        | "minecraft:lingering_potion" => 0.05,
+        "minecraft:xp_bottle" => 0.07,
         _ => 0.03,
     };
     let mut drag = 0.99;
@@ -21679,6 +21896,11 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
         &*world.block_name(pos[0].floor() as i32, pos[1].floor() as i32,
                            pos[2].floor() as i32, e.dimension),
         "minecraft:water" | "minecraft:flowing_water");
+    if in_water && e.kind != "minecraft:fishing_hook"
+        && e.firework.is_none()
+    {
+        drag = 0.6; // vanilla projectile water inertia
+    }
     if e.kind == "minecraft:fishing_hook" && in_water {
         vy *= 0.5;
         vy += 0.02; // bob on the surface
@@ -21761,7 +21983,17 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
     // no hit -- it passes entities and slides along walls (below).
     let firework_passes = e.firework
         .is_some_and(|r| !r.explodes_on_hit());
-    // player hit
+    // Swept collision: nearest hit along the whole move
+    // segment among players, mobs and blocks (vanilla clip).
+    // Endpoint-only tests tunnelled at arrow/trident speed.
+    let mut best: Option<(f64, Option<TargetRef>,
+                          Option<(i32, i32, i32)>)> = None;
+    let mut consider = |t: f64, target: Option<TargetRef>,
+                        cell: Option<(i32, i32, i32)>| {
+        if best.as_ref().map(|(bt, _, _)| t < *bt).unwrap_or(true) {
+            best = Some((t, target, cell));
+        }
+    };
     if !firework_passes && (!thrower_is_mob
         || matches!(e.kind.as_str(), "minecraft:fireball"
                     | "minecraft:small_fireball"
@@ -21772,7 +22004,9 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                     | "minecraft:splash_potion" | "minecraft:arrow"))
     {
         for p in players {
-            if !p.spawned || p.dead || p.dimension != e.dimension {
+            if !p.spawned || p.dead || p.dimension != e.dimension
+                || e.pierced.contains(&p.runtime_id)
+            {
                 continue;
             }
             if e.thrower == Some(TargetRef::Player(p.runtime_id))
@@ -21780,10 +22014,6 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
             {
                 continue;
             }
-            // Velors ServerPlayer PvP dispatch: a player-owned
-            // AbstractArrow (arrow or thrown trident) cannot hit a
-            // player (self included) when PvP is off; it passes
-            // through instead of dealing damage.
             if !velors_world::player_hurt::bedrock_abstract_arrow_pvp_allows(
                     &e.kind,
                     matches!(e.thrower, Some(TargetRef::Player(_))),
@@ -21791,133 +22021,107 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
             {
                 continue;
             }
-            // 072-gamemode: spectator passed through always;
-            // creative not hit by mob projectiles.
             if !crate::inventory::gameplay::projectile_can_hit_player(
                     p.gamemode, p.dead)
                 && (thrower_is_mob || p.gamemode == 3)
             {
                 continue;
             }
-            // Tridents swept-test the move segment against the
-            // player box (velors trident::segment_box); other
-            // projectiles keep the endpoint test.
-            let hit_player = if e.trident.is_some() {
-                velors_gameplay::trident::BedrockTrident::swept_hit(
-                    pos, next,
-                    [p.position[0] - 0.4, p.position[1] - 0.2,
-                     p.position[2] - 0.4],
-                    [p.position[0] + 0.4,
-                     p.position[1] + PLAYER_HEIGHT,
-                     p.position[2] + 0.4])
-            } else {
-                (next[0] - p.position[0]).abs() < 0.4
-                    && (next[2] - p.position[2]).abs() < 0.4
-                    && p.position[1] - 0.2 <= next[1]
-                    && next[1] <= p.position[1] + PLAYER_HEIGHT
-            };
-            if hit_player {
-                projectile_collision(
-                    e, Some(TargetRef::Player(p.runtime_id)),
-                    None, next, world, players, mobs, ctx,
-                    gate_enabled, events);
-                return;
+            if let Some(t) = segment_box_t(pos, next,
+                [p.position[0] - 0.4, p.position[1] - 0.2,
+                 p.position[2] - 0.4],
+                [p.position[0] + 0.4,
+                 p.position[1] + PLAYER_HEIGHT,
+                 p.position[2] + 0.4])
+            {
+                consider(t, Some(TargetRef::Player(p.runtime_id)), None);
             }
         }
     }
-    // mob hit
-    for m in mobs {
-        if firework_passes
-            || e.thrower == Some(TargetRef::Mob(m.runtime_id)) || m.dead
-            || m.dimension != e.dimension
-            || m.short == "xp_orb" || m.short == "experience_orb"
-        {
-            continue;
-        }
-        let half = m.width() / 2.0 + 0.15;
-        let hit_mob = if e.trident.is_some() {
-            velors_gameplay::trident::BedrockTrident::swept_hit(
-                pos, next,
+    if !firework_passes {
+        for m in mobs {
+            if e.thrower == Some(TargetRef::Mob(m.runtime_id)) || m.dead
+                || m.dimension != e.dimension
+                || m.short == "xp_orb" || m.short == "experience_orb"
+                || e.pierced.contains(&m.runtime_id)
+            {
+                continue;
+            }
+            let half = m.width() / 2.0 + 0.15;
+            if let Some(t) = segment_box_t(pos, next,
                 [m.position[0] - half, m.position[1] - 0.2,
                  m.position[2] - half],
                 [m.position[0] + half, m.position[1] + m.height(),
                  m.position[2] + half])
-        } else {
-            (next[0] - m.position[0]).abs() < half
-                && (next[2] - m.position[2]).abs() < half
-                && m.position[1] - 0.2 <= next[1]
-                && next[1] <= m.position[1] + m.height()
-        };
-        if hit_mob {
-            projectile_collision(
-                e, Some(TargetRef::Mob(m.runtime_id)), None,
-                next, world, players, mobs, ctx,
-                gate_enabled, events);
-            return;
+            {
+                consider(t, Some(TargetRef::Mob(m.runtime_id)), None);
+            }
         }
     }
-    if world.is_solid(next[0].floor() as i32, next[1].floor() as i32,
-                      next[2].floor() as i32, e.dimension)
+    if let Some((t, cell)) =
+        segment_block_hit(world, e.dimension, pos, next)
     {
-        if firework_passes {
-            // Wall slide: axis-resolve the move so the rocket keeps
-            // rising beside the wall; the X/Z shortfall fed to
-            // advance sets velorstal_collision, dropping next
-            // tick's thrust to 1.0. Expiry still blasts once.
-            let solid = |x: f64, y: f64, z: f64| world.is_solid(
-                x.floor() as i32, y.floor() as i32,
-                z.floor() as i32, e.dimension);
-            let mut moved = [
-                if solid(next[0], pos[1], pos[2]) { 0.0 } else { vx },
-                if solid(pos[0], next[1], pos[2]) { 0.0 } else { vy },
-                if solid(pos[0], pos[1], next[2]) { 0.0 } else { vz },
-            ];
-            if solid(pos[0] + moved[0], pos[1] + moved[1],
-                     pos[2] + moved[2]) {
-                moved = [0.0, moved[1], 0.0];
-                if solid(pos[0], pos[1] + moved[1], pos[2]) {
-                    moved = [0.0; 3];
-                }
+        consider(t, None, Some(cell));
+    }
+    if let Some((t, target, cell)) = best {
+        let hit_pos = [pos[0] + (next[0] - pos[0]) * t,
+                       pos[1] + (next[1] - pos[1]) * t,
+                       pos[2] + (next[2] - pos[2]) * t];
+        if firework_passes && target.is_none() {
+    if firework_passes {
+        // Wall slide: axis-resolve the move so the rocket keeps
+        // rising beside the wall; the X/Z shortfall fed to
+        // advance sets velorstal_collision, dropping next
+        // tick's thrust to 1.0. Expiry still blasts once.
+        let solid = |x: f64, y: f64, z: f64| world.is_solid(
+            x.floor() as i32, y.floor() as i32,
+            z.floor() as i32, e.dimension);
+        let mut moved = [
+            if solid(next[0], pos[1], pos[2]) { 0.0 } else { vx },
+            if solid(pos[0], next[1], pos[2]) { 0.0 } else { vy },
+            if solid(pos[0], pos[1], next[2]) { 0.0 } else { vz },
+        ];
+        if solid(pos[0] + moved[0], pos[1] + moved[1],
+                 pos[2] + moved[2]) {
+            moved = [0.0, moved[1], 0.0];
+            if solid(pos[0], pos[1] + moved[1], pos[2]) {
+                moved = [0.0; 3];
             }
-            e.position = [pos[0] + moved[0], pos[1] + moved[1],
-                          pos[2] + moved[2]];
-            let expired = e.firework.as_mut()
-                .is_some_and(|r| r.advance([vx, vy, vz], moved));
-            if expired {
-                let rocket = e.firework.unwrap();
-                firework_blast_damage(e, &rocket, e.position, world,
-                                      players, mobs, events);
-                e.dead = true;
-                events.push(EntityEvent::FireworkBlast {
-                    id: e.runtime_id, position: e.position,
-                    dimension: e.dimension,
-                });
-                events.push(EntityEvent::RemoveProjectile {
-                    id: e.runtime_id });
-            } else {
-                events.push(EntityEvent::ProjectileMoved {
-                    id: e.runtime_id, position: e.position,
-                    on_ground: e.on_ground,
-                });
+        }
+        e.position = [pos[0] + moved[0], pos[1] + moved[1],
+                      pos[2] + moved[2]];
+        let expired = e.firework.as_mut()
+            .is_some_and(|r| r.advance([vx, vy, vz], moved));
+        if expired {
+            let rocket = e.firework.unwrap();
+            firework_blast_damage(e, &rocket, e.position, world,
+                                  players, mobs, events);
+            e.dead = true;
+            events.push(EntityEvent::FireworkBlast {
+                id: e.runtime_id, position: e.position,
+                dimension: e.dimension,
+            });
+            events.push(EntityEvent::RemoveProjectile {
+                id: e.runtime_id });
+        } else {
+            events.push(EntityEvent::ProjectileMoved {
+                id: e.runtime_id, position: e.position,
+                on_ground: e.on_ground,
+            });
+        }
+        return;
+    }
+        }
+        if let Some(cell) = cell {
+            if let Some(tr) = &mut e.trident {
+                tr.stuck_cell = Some([cell.0, cell.1, cell.2]);
             }
-            return;
-        }
-        // Trident stick watches this solid endpoint cell for
-        // shouldFall (carried position stays at the pre-move point).
-        if let Some(t) = &mut e.trident {
-            t.stuck_cell = Some(next.map(|c| c.floor() as i32));
-        }
-        // Lane 36: same watch for a sticking arrow, so
-        // removing the block drops it loose again.
-        if e.kind == "minecraft:arrow" {
-            e.stuck_cell = Some(next.map(|c| c.floor() as i32));
+            if e.kind == "minecraft:arrow" {
+                e.stuck_cell = Some([cell.0, cell.1, cell.2]);
+            }
         }
         projectile_collision(
-            e, None,
-            Some((next[0].floor() as i32,
-                  next[1].floor() as i32,
-                  next[2].floor() as i32)),
-            pos, world, players, mobs, ctx,
+            e, target, cell, hit_pos, world, players, mobs, ctx,
             gate_enabled, events);
         return;
     }
@@ -22091,6 +22295,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                             cause: "wither".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.3,
+                            attacker: thrower,
                         });
                         if let Some((name, amplifier, ticks)) =
                             e.effect.clone()
@@ -22134,6 +22339,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         cause: "fireball".into(),
                         knockback_from: Some(pos),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
@@ -22163,6 +22369,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     events.push(EntityEvent::PlayerDamage {
                         player_id: pid, amount: 4.0, cause: "shulker".into(),
                         knockback_from: None, knockback_strength: 0.0,
+                        attacker: thrower,
                     });
                     events.push(EntityEvent::PlayerEffect {
                         player_id: pid, name: "levitation".into(),
@@ -22233,6 +22440,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         cause: "trident".into(),
                         knockback_from: Some(pos),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
@@ -22311,6 +22519,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                             cause: "wind_charge".into(),
                             knockback_from: Some(pos),
                             knockback_strength: 0.4,
+                            attacker: thrower,
                         });
                     }
                     Some(TargetRef::Mob(mid))
@@ -22361,10 +22570,12 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     if p.dimension == dim && dist(p.position, pos) < 4.0 {
                         if name == "instant_damage" {
                             events.push(EntityEvent::PlayerDamage {
-                                player_id: p.runtime_id, amount: 6.0,
+                                player_id: p.runtime_id,
+                                amount: 6.0 * 2f64.powi(amplifier),
                                 cause: "magic".into(),
                                 knockback_from: None,
                                 knockback_strength: 0.0,
+                                attacker: thrower,
                             });
                         } else {
                             events.push(EntityEvent::PlayerEffect {
@@ -22401,7 +22612,9 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                 if name == "instant_damage" {
                     if let Some(TargetRef::Mob(mid)) = target {
                         events.push(EntityEvent::MobDamage {
-                            target_id: mid, amount: 6.0, source: thrower,
+                            target_id: mid,
+                            amount: 6.0 * 2f64.powi(amplifier),
+                            source: thrower,
                             cause: "magic".into(), knockback: None,
                         });
                     }
@@ -22425,7 +22638,9 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     events.push(EntityEvent::PlayerDamage {
                         player_id: pid, amount: dmg, cause: "arrow".into(),
                         knockback_from: Some(pos),
-                        knockback_strength: 0.3,
+                        knockback_strength: 0.3
+                            + crate::inventory::items::punch_knockback(e.punch),
+                        attacker: thrower,
                     });
                     // Tipped arrow (stray slowness /
                     // bogged poison from the bow core):
@@ -22438,7 +22653,22 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                             player_id: pid, name,
                             amplifier, ticks });
                     }
-                    remove(e, events);
+                    if e.fire_ticks > 0 {
+                        events.push(EntityEvent::PlayerEffect {
+                            player_id: pid, name: "fire".into(),
+                            amplifier: 0, ticks: e.fire_ticks });
+                    }
+                    if e.piercing > 0 {
+                        e.piercing -= 1;
+                        e.pierced.push(pid);
+                        e.position = pos;
+                        events.push(EntityEvent::ProjectileMoved {
+                            id: e.runtime_id, position: pos,
+                            on_ground: false,
+                        });
+                    } else {
+                        remove(e, events);
+                    }
                 }
                 Some(TargetRef::Mob(mid)) => {
                     if target_mob_short.as_deref() == Some("enderman") {
@@ -22452,8 +22682,11 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     events.push(EntityEvent::MobDamage {
                         target_id: mid, amount: dmg, source: thrower,
                         cause: "arrow".into(),
-                        knockback: Some((e.velocity[0] / norm * 0.4,
-                                         e.velocity[2] / norm * 0.4)),
+                        knockback: Some((
+                            e.velocity[0] / norm * (0.4
+                                + crate::inventory::items::punch_knockback(e.punch)),
+                            e.velocity[2] / norm * (0.4
+                                + crate::inventory::items::punch_knockback(e.punch)))),
                     });
                     if let Some((name, amplifier, ticks)) =
                         e.effect.clone()
@@ -22461,7 +22694,21 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         events.push(EntityEvent::MobEffect {
                             id: mid, name, amplifier, ticks });
                     }
-                    remove(e, events);
+                    if e.fire_ticks > 0 {
+                        events.push(EntityEvent::MobFire {
+                            id: mid, ticks: e.fire_ticks });
+                    }
+                    if e.piercing > 0 {
+                        e.piercing -= 1;
+                        e.pierced.push(mid);
+                        e.position = pos;
+                        events.push(EntityEvent::ProjectileMoved {
+                            id: e.runtime_id, position: pos,
+                            on_ground: false,
+                        });
+                    } else {
+                        remove(e, events);
+                    }
                 }
                 None => {
                     // Lane 36: the stuck arrow itself is
@@ -22504,11 +22751,16 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         player_id: pid, amount: 0.0, cause: kind.clone(),
                         knockback_from: Some(e.position),
                         knockback_strength: 0.3,
+                        attacker: thrower,
                     });
                 }
                 Some(TargetRef::Mob(mid)) => {
-                    let dmg = if target_mob_short.as_deref()
-                        == Some("blaze") { 3.0 } else { 0.5 };
+                    // Vanilla: snowball 3 vs blaze only,
+                    // egg/snowball 0 vs everything else
+                    // (knockback still applies, damage_mob).
+                    let dmg = if kind == "minecraft:snowball"
+                        && target_mob_short.as_deref()
+                            == Some("blaze") { 3.0 } else { 0.0 };
                     let norm = (e.velocity[0].powi(2)
                                 + e.velocity[2].powi(2)).sqrt().max(1e-9);
                     events.push(EntityEvent::MobDamage {
@@ -22547,7 +22799,8 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                         player_id: pid, amount: 1.0,
                         cause: "llama".into(),
                         knockback_from: Some(pos),
-                        knockback_strength: 0.2 }),
+                        knockback_strength: 0.2,
+                        attacker: thrower }),
                 Some(TargetRef::Mob(mid)) => events.push(
                     EntityEvent::MobDamage {
                         target_id: mid, amount: 1.0, source: thrower,
@@ -22576,6 +22829,20 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                 });
             }
             remove(e, events);
+        }
+        "minecraft:fishing_hook" => {
+            // Hook latches onto an entity or rests on the
+            // ground; reel (server) removes/pulls it. It is
+            // never consumed by the hit itself.
+            e.position = pos;
+            e.velocity = [0.0; 3];
+            e.hooked = target;
+            e.in_ground = target.is_none();
+            e.on_ground = target.is_none();
+            events.push(EntityEvent::ProjectileMoved {
+                id: e.runtime_id, position: pos,
+                on_ground: e.on_ground,
+            });
         }
         _ => remove(e, events),
     }
@@ -22627,6 +22894,7 @@ fn firework_blast_damage(
                 cause: "fireworks".into(),
                 knockback_from: Some(centre),
                 knockback_strength: 0.3,
+                attacker: None,
             });
         }
     }
@@ -37361,6 +37629,67 @@ mod tests {
         assert!(projs[0].dead);
         assert!(ev.iter().any(|e| matches!(e,
             EntityEvent::RemoveProjectile { .. })));
+    }
+    #[test]
+    fn projectile_swept_collision_and_vanilla_hit_rules() {
+        // Full-draw arrow speed is 3 blocks/tick: endpoint-only
+        // collision tunnels through a zombie (width 0.6) and a
+        // 1-block wall. Vanilla clips the whole move segment.
+        let world = FlatWorld::new();
+        let ctx = night_ctx(0);
+        let zombie = spawn_mob(2, "zombie",
+            [0.5, 64.0, 2.5], 0, false, false, None, None);
+        let mut projs = vec![Projectile::new(90,
+            "minecraft:arrow", [0.5, 65.0, 0.5],
+            [0.0, 0.0, 3.0], Some(TargetRef::Player(9)), 9.0, 0)];
+        projs[0].age = 10;
+        let ev = tick_projectiles(&mut projs, &world, &[],
+                                  &[zombie], &ctx);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::MobDamage { target_id: 2, .. })),
+            "arrow tunnelled through zombie: {ev:?} pos={:?}",
+            projs[0].position);
+        // 1-block wall at z=2, arrow steps z 0.5 -> 3.5.
+        let mut walled = FlatWorld::new();
+        walled.walls.insert((0, 65, 2));
+        let mut projs = vec![Projectile::new(91,
+            "minecraft:arrow", [0.5, 65.5, 0.5],
+            [0.0, 0.0, 3.0], Some(TargetRef::Player(9)), 9.0, 0)];
+        projs[0].age = 10;
+        let ev = tick_projectiles(&mut projs, &walled, &[], &[], &ctx);
+        assert!(projs[0].in_ground
+            && projs[0].position[2] < 2.0,
+            "arrow tunnelled through wall: pos={:?} ev={ev:?}",
+            projs[0].position);
+        // Snowball: 0 damage to a zombie (knockback only),
+        // 3 to a blaze. Egg: 0 to both.
+        for (kind, mob, want) in [
+            ("minecraft:snowball", "zombie", 0.0),
+            ("minecraft:snowball", "blaze", 3.0),
+            ("minecraft:egg", "zombie", 0.0),
+        ] {
+            let target = spawn_mob(3, mob,
+                [0.5, 64.0, 2.5], 0, false, false, None, None);
+            let mut projs = vec![Projectile::new(92, kind,
+                [0.5, 65.0, 1.6], [0.0, 0.0, 1.5],
+                Some(TargetRef::Player(9)), 0.0, 0)];
+            projs[0].age = 10;
+            let ev = tick_projectiles(&mut projs, &world, &[],
+                                      &[target], &ctx);
+            let dmg = ev.iter().find_map(|e| match e {
+                EntityEvent::MobDamage { amount, .. } => Some(*amount),
+                _ => None,
+            });
+            assert_eq!(dmg, Some(want), "{kind} vs {mob}: {ev:?}");
+        }
+        // Fishing hook hitting ground/mob stays alive for reel
+        // (vanilla hook latches / rests; it is not consumed).
+        let mut projs = vec![Projectile::new(93,
+            "minecraft:fishing_hook", [0.5, 64.6, 0.5],
+            [0.0, -1.2, 0.0], Some(TargetRef::Player(9)), 0.0, 0)];
+        projs[0].age = 10;
+        let _ = tick_projectiles(&mut projs, &world, &[], &[], &ctx);
+        assert!(!projs[0].dead, "hook removed on ground hit");
     }
     #[test]
     fn lane49_projectile_hit_intent_and_transform_gate() {
