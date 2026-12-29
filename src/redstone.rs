@@ -4240,7 +4240,8 @@ impl RedstoneEngine {
                     self.daylight_cells.remove(&(dim, pos));
                     continue;
                 }
-                let signal = daylight_signal(ctx.time_of_day, inverted);
+                let signal = daylight_detector_signal(
+                    &*world, dim, pos, ctx.time_of_day, inverted);
                 if view.int("redstone_signal", -1) != signal as i64 {
                     self.write_signal_state(world, dim, pos, &view,
                                             signal);
@@ -4630,7 +4631,8 @@ impl RedstoneEngine {
                 // see the same value this recompute.
                 let inverted = views[p].short()
                     == "daylight_detector_inverted";
-                let signal = daylight_signal(
+                let signal = daylight_detector_signal(
+                    &*world, dim, *p,
                     self.velors_ctx.time_of_day, inverted);
                 if views[p].int("redstone_signal", -1)
                     != signal as i64 {
@@ -7888,6 +7890,22 @@ pub fn daylight_signal_from_sky(sky_light: i32, sky_darken: i32,
     };
     ((effective as f64 * cos + 0.5).floor() as i32)
         .clamp(0, 15)
+}
+/// Daylight detector power for a live world: real sky light +
+/// sky darkening + sun-angle shaping when the world has a light
+/// engine (`has_light_engine`), otherwise the legacy time-only
+/// [`daylight_signal`] approximation. Keeps mock/test worlds
+/// (constant `light()`) on their historical time-only curve.
+pub fn daylight_detector_signal(world: &dyn BlockWorld, dim: i32,
+                                pos: Pos, time_of_day: i64,
+                                inverted: bool) -> i32 {
+    if !world.has_light_engine() {
+        return daylight_signal(time_of_day, inverted);
+    }
+    let sky = world.sky_light(dim, pos).clamp(0, 15);
+    let darken = crate::block_tick::sky_darkening(time_of_day);
+    let sun_cos = crate::block_tick::daylight_sun_cos(time_of_day);
+    daylight_signal_from_sky(sky, darken, inverted, sun_cos)
 }
 /// Slime-block bounce: landing velocity reflected at full
 /// magnitude unless sneaking (Velors piston_push
@@ -16369,5 +16387,71 @@ mod tests_bh_wave51_daylight_from_sky {
             10, 3, false, 0.5), 4);
         assert_eq!(daylight_signal_from_sky(
             5, 9, false, 1.0), 0);
+    }
+}
+
+#[cfg(all(test, feature = "core-tests"))]
+mod tests_lighting_daylight_wiring {
+    use super::*;
+
+    struct SkyWorld {
+        sky: i32,
+        real: bool,
+    }
+    impl BlockWorld for SkyWorld {
+        fn block(&self, _dim: i32, _pos: Pos) -> BlockView {
+            BlockView::new("minecraft:air")
+        }
+        fn set_block(&mut self, _dim: i32, _pos: Pos,
+                     _view: &BlockView) {}
+        fn sky_light(&self, _dim: i32, _pos: Pos) -> i32 {
+            self.sky
+        }
+        fn light(&self, _dim: i32, _pos: Pos) -> i32 {
+            self.sky
+        }
+        fn has_light_engine(&self) -> bool {
+            self.real
+        }
+    }
+
+    #[test]
+    fn daylight_detector_uses_real_sky_when_available() {
+        let pos = (0, 64, 0);
+        // Mock world without a light engine keeps the old
+        // time-only curve (midnight inverted = 15).
+        let mock = SkyWorld { sky: 15, real: false };
+        assert_eq!(daylight_detector_signal(
+            &mock, 0, pos, 6000, false), 15);
+        assert_eq!(daylight_detector_signal(
+            &mock, 0, pos, 18000, false), 0);
+        assert_eq!(daylight_detector_signal(
+            &mock, 0, pos, 18000, true), 15);
+        // Real sky light at noon is shaped by the sun cosine.
+        let noon = SkyWorld { sky: 15, real: true };
+        assert_eq!(daylight_detector_signal(
+            &noon, 0, pos, 6000, false), 15);
+        assert_eq!(daylight_detector_signal(
+            &noon, 0, pos, 6000, true), 0);
+        // Roof shade reduces the effective sky light.
+        let shade = SkyWorld { sky: 14, real: true };
+        assert_eq!(daylight_detector_signal(
+            &shade, 0, pos, 6000, false), 14);
+        // Afternoon sun cosine (~0.707 at 15:00 = 9000):
+        // floor(15 * 0.707 + 0.5) = 11.
+        assert_eq!(daylight_detector_signal(
+            &noon, 0, pos, 9000, false), 11);
+        // Midnight: effective sky = 15 - 11 = 4; sun cosine
+        // is negative so normal = 0, inverted = 15 - 4 = 11.
+        assert_eq!(daylight_detector_signal(
+            &noon, 0, pos, 18000, false), 0);
+        assert_eq!(daylight_detector_signal(
+            &noon, 0, pos, 18000, true), 11);
+        // No sky light: normal 0, inverted 15 even at noon.
+        let dark = SkyWorld { sky: 0, real: true };
+        assert_eq!(daylight_detector_signal(
+            &dark, 0, pos, 6000, false), 0);
+        assert_eq!(daylight_detector_signal(
+            &dark, 0, pos, 6000, true), 15);
     }
 }

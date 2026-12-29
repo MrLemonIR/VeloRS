@@ -1022,6 +1022,21 @@ pub trait BlockAccess: Send + Sync {
     fn near_structure(&self, _name: &str, _dimension: i32, _x: i32, _z: i32) -> bool {
         false
     }
+    /// Whether this world serves real engine light through
+    /// [`BlockAccess::light_at`] (production `World`). Default
+    /// `false`: name-only test/mock impls keep the surface/time
+    /// fallback exactly as before.
+    fn has_real_light(&self) -> bool {
+        false
+    }
+    /// Raw `(sky, block)` light channels 0..=15 at a cell, when
+    /// a real light engine is available. `None` means "no real
+    /// light data" (never "light 0"): callers keep their old
+    /// approximation in that case.
+    fn light_at(&self, _x: i32, _y: i32, _z: i32,
+                _dimension: i32) -> Option<(i32, i32)> {
+        None
+    }
 }
 
 /// Python `is_solid_block_name`: registry solidity, scaffolding/cobweb
@@ -7328,9 +7343,13 @@ fn sky_exposed(e: &Mob, world: &dyn BlockAccess) -> bool {
     if e.dimension != DIM_OVERWORLD {
         return false;
     }
-    let surface = world.surface_height(e.position[0].floor() as i32,
-                                       e.position[2].floor() as i32,
-                                       e.dimension);
+    let bx = e.position[0].floor() as i32;
+    let by = e.position[1].floor() as i32;
+    let bz = e.position[2].floor() as i32;
+    if let Some((sky, _)) = world.light_at(bx, by, bz, e.dimension) {
+        return sky >= 15;
+    }
+    let surface = world.surface_height(bx, bz, e.dimension);
     e.position[1] >= surface as f64 - 1.0
 }
 
@@ -7343,6 +7362,12 @@ fn sky_exposed(e: &Mob, world: &dyn BlockAccess) -> bool {
 /// Glass/ice let sky light through (vanilla undead still
 /// burn under them); leaves and other solid blocks shade.
 fn daylight_shade_above(e: &Mob, world: &dyn BlockAccess) -> bool {
+    // Real sky light already sees placed roofs (and glass/ice
+    // transparency); the column scan is only the heightmap
+    // fallback's stand-in.
+    if world.has_real_light() {
+        return false;
+    }
     let (bx, bz) = (e.position[0].floor() as i32,
                     e.position[2].floor() as i32);
     let head = e.position[1].floor() as i32 + 2;
@@ -22346,11 +22371,45 @@ pub fn tick_xp_orbs(orbs: &mut [XpOrb], world: &dyn BlockAccess,
 // `_find_ground`, `_natural_spawn_tick`, `_try_natural_spawn`)
 // ---------------------------------------------------------------------------
 
-/// Approximate light level (Python `_light_level`).
+/// Light level at a cell for spawning (Python `_light_level`):
+/// real sky/block channels when the world has a light engine,
+/// otherwise the legacy surface/time + emissive approximation.
 pub fn light_level(world: &dyn BlockAccess, x: i32, y: i32, z: i32,
                    dimension: i32, ctx: &TickContext) -> i32 {
     if !ctx.lighting {
         return 15; // lighting module off: full daylight everywhere
+    }
+    if let Some((sky, block)) = world.light_at(x, y, z, dimension) {
+        let block = block.clamp(0, 15);
+        if dimension == DIM_NETHER {
+            // Nether has no sky channel; keep the old ambient
+            // floor and let real emitters raise it.
+            return block.max(7);
+        }
+        if dimension == DIM_END {
+            return block.max(crate::block_tick::END_AMBIENT_FLOOR);
+        }
+        if dimension == DIM_OVERWORLD {
+            let darken = crate::block_tick::sky_darkening(
+                ctx.time_of_day as i64);
+            // Combined sky light after darkening: open sky is
+            // 15 by day and 4 at midnight (sky_darkening max 11).
+            // The simplified spawn table below treats 0 as
+            // "dark enough for hostiles"; collapse the fully
+            // night-darkened sky band to 0 while keeping any
+            // block light (or brighter sky) exact, so night
+            // surface hostiles still spawn and a torch at night
+            // (block light > 0) still prevents them.
+            let mut sky_eff = (sky - darken).clamp(0, 15);
+            if sky_eff <= 4 {
+                sky_eff = 0;
+            }
+            if ctx.weather == Weather::Thunder {
+                sky_eff = sky_eff.min(7);
+            }
+            return sky_eff.max(block).clamp(0, 15);
+        }
+        return block;
     }
     let mut base = if dimension == DIM_NETHER {
         7
@@ -36683,5 +36742,130 @@ mod tests {
             EntityEvent::ProjectileHitIntent(_))));
         assert!(events.iter().any(|e| matches!(e,
             EntityEvent::PlayerDamage { .. })));
+    }
+}
+
+#[cfg(all(test, feature = "core-tests"))]
+mod tests_lighting_wiring {
+    use super::*;
+
+    struct LightMock {
+        sky: i32,
+        block: i32,
+        roof: bool,
+    }
+    impl BlockAccess for LightMock {
+        fn block_name(&self, _x: i32, y: i32, _z: i32,
+                      _dimension: i32) -> Cow<'_, str> {
+            if self.roof && y >= 65 {
+                Cow::Borrowed("minecraft:stone")
+            } else {
+                Cow::Borrowed("minecraft:air")
+            }
+        }
+        fn surface_height(&self, _x: i32, _z: i32,
+                          _dimension: i32) -> i32 {
+            63
+        }
+        fn has_real_light(&self) -> bool { true }
+        fn light_at(&self, _x: i32, _y: i32, _z: i32,
+                    _dimension: i32) -> Option<(i32, i32)> {
+            Some((self.sky, self.block))
+        }
+    }
+
+    struct FallbackMock {
+        roof: bool,
+    }
+    impl BlockAccess for FallbackMock {
+        fn block_name(&self, _x: i32, y: i32, _z: i32,
+                      _dimension: i32) -> Cow<'_, str> {
+            if self.roof && y >= 65 {
+                Cow::Borrowed("minecraft:stone")
+            } else {
+                Cow::Borrowed("minecraft:air")
+            }
+        }
+        fn surface_height(&self, _x: i32, _z: i32,
+                          _dimension: i32) -> i32 {
+            63
+        }
+    }
+
+    fn ctx_at(time_of_day: i32, weather: Weather)
+        -> TickContext {
+        TickContext {
+            time_of_day,
+            weather,
+            ..TickContext::default()
+        }
+    }
+
+    #[test]
+    fn spawn_light_uses_real_channels_with_night_hostiles() {
+        let day = LightMock { sky: 15, block: 0, roof: false };
+        assert_eq!(light_level(
+            &day, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(6000, Weather::Clear)), 15);
+        // Midnight open sky: sky_darkening 11 -> effective 4,
+        // collapsed to 0 so the hostiles-at-0 table still
+        // spawns night monsters; a torch still blocks them.
+        assert_eq!(light_level(
+            &day, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(18000, Weather::Clear)), 0);
+        let torch = LightMock { sky: 15, block: 3, roof: false };
+        assert_eq!(light_level(
+            &torch, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(18000, Weather::Clear)), 3);
+        // Thunder caps the sky contribution at 7.
+        assert_eq!(light_level(
+            &day, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(6000, Weather::Thunder)), 7);
+        // Nether keeps its ambient floor; End keeps 4.
+        assert_eq!(light_level(
+            &day, 0, 64, 0, DIM_NETHER,
+            &ctx_at(6000, Weather::Clear)), 7);
+        assert_eq!(light_level(
+            &day, 0, 64, 0, DIM_END,
+            &ctx_at(6000, Weather::Clear)), 4);
+        // Real night spawn light feeds the hostile table.
+        let light = light_level(
+            &day, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(18000, Weather::Clear));
+        let types = spawn_types(
+            DIM_OVERWORLD, crate::worldgen::BIOME_PLAINS,
+            light, false, false, false);
+        assert!(types.iter().any(|(n, _)| *n == "zombie"));
+    }
+
+    #[test]
+    fn spawn_light_falls_back_when_world_has_no_engine() {
+        let w = FallbackMock { roof: false };
+        assert_eq!(light_level(
+            &w, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(6000, Weather::Clear)), 15);
+        assert_eq!(light_level(
+            &w, 0, 64, 0, DIM_OVERWORLD,
+            &ctx_at(18000, Weather::Clear)), 0);
+    }
+
+    #[test]
+    fn sky_exposed_and_roof_shade_use_real_sky() {
+        let mut zombie = Mob::new(
+            1, "minecraft:zombie", [0.5, 64.0, 0.5], 0);
+        zombie.dimension = DIM_OVERWORLD;
+        let open = LightMock { sky: 15, block: 0, roof: false };
+        assert!(sky_exposed(&zombie, &open));
+        let roofed = LightMock { sky: 14, block: 0, roof: true };
+        assert!(!sky_exposed(&zombie, &roofed));
+        // Real sky data owns the roof answer; the fallback
+        // column scan must not re-scan a second time.
+        assert!(!daylight_shade_above(&zombie, &roofed));
+        // Fallback world still uses heightmap + column scan.
+        let fallback = FallbackMock { roof: true };
+        assert!(sky_exposed(&zombie, &fallback));
+        assert!(daylight_shade_above(&zombie, &fallback));
+        let glass = FallbackMock { roof: false };
+        assert!(!daylight_shade_above(&zombie, &glass));
     }
 }

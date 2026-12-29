@@ -88,6 +88,9 @@ despawn.
   are not rolled; can-pick-up-loot is rolled but pickup
   behaviour is not implemented yet.
 - Pillagers spawn via `/summon` only (no patrols/raids yet).
-- Light is a surface/time model, not full light propagation.
+- Spawn light, daylight exposure and daylight detectors read the real
+  sky/block light cache (`LightCache`, local BFS light approximation);
+  places outside its model (roofs beyond the 15-block box margin,
+  shape-aware opacity) still approximate.
 - Bedrock population caps are approximated by category caps.
 - Drowned swim by floating + melee pathing, not true swimming.

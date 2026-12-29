@@ -107,7 +107,7 @@ desktop values; on Android `view-distance=4`, `mob-cap-multiplier=0.7`,
 | `decoration-enabled` | `true` | Surface plants: grass, flowers, coral, kelp, snow layers, cactus... |
 | `mob-ai-enabled` | `true` | Mob AI ticking. Off = mobs freeze (no movement, targeting or attacks). |
 | `mob-spawning-enabled` | `true` | Natural mob spawning (also gated by gamerule domobspawning). |
-| `lighting-enabled` | `true` | Light-level calculation for spawning. Off = everywhere counts as full daylight. |
+| `lighting-enabled` | `true` | Real sky/block light cache for spawning, mob daylight exposure and daylight detectors. Spawning toggle: off = spawn light everywhere counts as full daylight. |
 | `weather-enabled` | `true` | Weather system. Off = weather locked to clear, /weather refused. |
 | `autosave-enabled` | `true` | Periodic autosave snapshot to worlds/<level-name>/. |
 | `entities-enabled` | `true` | Item/projectile/XP-orb entity ticking (mob AI has its own toggle). |

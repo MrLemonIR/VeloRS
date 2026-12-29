@@ -162,9 +162,10 @@
 //! "server-READY, not live" and "`src/server.rs` still has zero
 //! `LightCache`/`LightWorld` references" -- both stale, do not
 //! resurrect them): [`LightCache`] + [`LightWorld`] ARE live on
-//! the engine path. `Game` owns `light_cache: LightCache`
-//! (`server.rs` field + `LightCache::default()` in `Game::new`)
-//! and every `EngineWorld` construction is wrapped in
+//! the engine path. `World` owns `light_cache: Arc<LightCache>`
+//! and `Game` holds a clone of the same `Arc` (so entity
+//! `BlockAccess::light_at` and the live engines share one
+//! cache) and every `EngineWorld` construction is wrapped in
 //! `LightWorld::new(&mut ew, &self.light_cache,
 //! self.time_of_day)` -- one wrap per `EngineWorld`
 //! construction (grep `LightWorld::new` in `server.rs` for
@@ -200,10 +201,13 @@
 //! `sky_visible` holds (occlusion above the 15-block margin is
 //! not modelled), and there are no incremental relight queues
 //! -- a miss recomputes the whole 46^3 box; (b) consumers
-//! outside the engine path do not read this light yet --
-//! mob-spawn light, undead burn, and the daylight detector
-//! (still a pure time triangle in `redstone.rs`) need their
-//! own wiring; (c) the allocation-free `light_class`
+//! outside the block/redstone ticks now read the same cache:
+//! `World` owns one shared `Arc<LightCache>`, entity
+//! `BlockAccess::light_at` serves mob-spawn light and
+//! undead/rain daylight exposure, and the redstone daylight
+//! detector uses real sky light + sun-angle shaping when
+//! `has_light_engine` (mock worlds keep the time-only
+//! fallback); (c) the allocation-free `light_class`
 //! override HAS landed server-side: `EngineWorld` serves
 //! each cell from a precomputed runtime-id
 //! [`LightClassTable`] (packed-u8, binary-search lookup,
@@ -1098,6 +1102,13 @@ pub trait BlockWorld {
     fn sky_light(&self, dim: i32, pos: Pos) -> i32 {
         self.light(dim, pos)
     }
+    /// Whether the three light accessors above come from a real
+    /// light engine (split sky/block channels, cache-backed)
+    /// rather than the trait's constant fallback. Coordinator
+    /// consumers that must choose between real light and a
+    /// time-only approximation (the redstone daylight detector)
+    /// check this instead of guessing from a value.
+    fn has_light_engine(&self) -> bool { false }
     /// Identity of the underlying world, part of every
     /// [`LightCache`] section key: a cache must never serve
     /// one world's section to another world at the same
@@ -10827,6 +10838,15 @@ impl LightCache {
     {
         self.cell(world, dim, pos).sky
     }
+    /// Both raw channels in one cache lookup: `(sky, block)`.
+    /// Used by entity `BlockAccess::light_at` so one query
+    /// does not take the section lock twice.
+    pub fn channels(&self, world: &dyn BlockWorld, dim: i32,
+                    pos: Pos) -> (i32, i32)
+    {
+        let cell = self.cell(world, dim, pos);
+        (cell.sky, cell.block)
+    }
 }
 
 /// Drop-in [`BlockWorld`] wrapper serving real light from a
@@ -10900,6 +10920,7 @@ impl BlockWorld for LightWorld<'_> {
     fn sky_light(&self, dim: i32, pos: Pos) -> i32 {
         self.cache.sky_light(&*self.inner, dim, pos)
     }
+    fn has_light_engine(&self) -> bool { true }
     fn is_cold(&self, dim: i32, pos: Pos) -> bool {
         self.inner.is_cold(dim, pos)
     }
@@ -10990,6 +11011,31 @@ pub fn sky_darkening(time_of_day: i64) -> i32 {
         13001..=23000 => 11,
         _ => 11 - ((t - 23000) * 11 / 1000) as i32,
     }
+}
+
+/// Sun angle in degrees for the daylight detector
+/// (`EnvironmentAttributes.SUN_ANGLE` convention: 0 at noon,
+/// increasing through sunset at 90, midnight at 180, sunrise at
+/// 270).
+pub fn sun_angle_degrees(time_of_day: i64) -> f32 {
+    let t = time_of_day.rem_euclid(24000) as f32;
+    ((t - 6000.0) * 360.0 / 24000.0).rem_euclid(360.0)
+}
+
+/// Cosine factor of the daylight detector: Velors/vanilla
+/// `DaylightDetectorBlock.updateSignalStrength` adjusts the sun
+/// angle by 20% toward 0 (first half-turn) or TAU (second
+/// half-turn) before taking the cosine. 1 at noon, ~0 at
+/// dusk/dawn shoulders, <= 0 at midnight.
+pub fn daylight_sun_cos(time_of_day: i64) -> f64 {
+    let mut angle = sun_angle_degrees(time_of_day).to_radians();
+    let offset = if angle < std::f32::consts::PI {
+        0.0
+    } else {
+        std::f32::consts::TAU
+    };
+    angle += (offset - angle) * 0.2;
+    angle.cos() as f64
 }
 
 #[cfg(all(test, feature = "core-tests"))]
@@ -11257,7 +11303,30 @@ mod tests_bh_lane12 {
         assert_eq!(cells2[&(0, 64, 0)].combined(sky_darkening(18000)), 4);
     }
 
-        #[test]
+    #[test]
+    fn bh52_light_channels_and_sun_helpers() {
+        assert!(sun_angle_degrees(6000).abs() < 1e-4);
+        assert!((sun_angle_degrees(12000) - 90.0).abs() < 1e-4);
+        assert!((sun_angle_degrees(18000) - 180.0).abs() < 1e-4);
+        assert!((sun_angle_degrees(0) - 270.0).abs() < 1e-4);
+        assert!((daylight_sun_cos(6000) - 1.0).abs() < 1e-5);
+        assert!(daylight_sun_cos(9000) > 0.7
+            && daylight_sun_cos(9000) < 0.9);
+        assert!(daylight_sun_cos(18000) < 0.0);
+        let mut w = W::new();
+        w.put((0, 64, 0), "minecraft:torch");
+        let cache = LightCache::default();
+        let (sky, block) =
+            cache.channels(&w, 0, (0, 64, 0));
+        assert_eq!(block, 14);
+        assert_eq!(sky, 15);
+        let mut lw = LightWorld::new(&mut w, &cache, 6000);
+        assert!(lw.has_light_engine());
+        assert_eq!(lw.block_light(0, (0, 64, 0)), 14);
+        assert_eq!(lw.sky_light(0, (0, 64, 0)), 15);
+    }
+
+    #[test]
     fn bh_light_emission_missing_rows() {
         // Name-only emitters that fell through to 0:
         // glow lichen 7, end portal frame 1, Bedrock
@@ -14493,6 +14562,16 @@ impl velors_world::level::LevelAccess for BridgeLevel<'_> {
     fn random(&mut self) -> &mut LegacyRandom { self.random }
     fn game_time(&self) -> i64 { self.time }
     fn day_time(&self) -> i64 { self.ctx.time_of_day }
+    fn sky_darken(&self) -> i32 {
+        // Same darkening the Bedrock light engine applies, so
+        // Velors daylight detector updates match the native
+        // detector refresh at night.
+        crate::block_tick::sky_darkening(self.ctx.time_of_day)
+    }
+    fn sun_angle(&self, _pos: BlockPos) -> f32 {
+        // EnvironmentAttributes.SUN_ANGLE, degrees, 0 at noon.
+        crate::block_tick::sun_angle_degrees(self.ctx.time_of_day)
+    }
     fn is_raining(&self) -> bool { self.ctx.raining }
     fn is_thundering(&self) -> bool { self.ctx.thundering }
     fn is_raining_at(&self, pos: BlockPos) -> bool {

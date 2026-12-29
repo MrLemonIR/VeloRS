@@ -2396,7 +2396,7 @@ pub const PROPERTIES: &[(&str, &str, &str)] = &[
     ("Modules (modular toggles)", MOBAI_KEY, MOBAI_PROMPT),
     ("Modules (modular toggles)", "mob-ai-enabled", "Mob AI ticking. Off = mobs freeze (no movement, targeting or attacks)."),
     ("Modules (modular toggles)", "mob-spawning-enabled", "Natural mob spawning (also gated by gamerule domobspawning). Double-gated (this key AND the gamerule): false here always blocks, true can be vetoed by the persisted gamerule at startup on an existing world; /reload re-seeds from this file."),
-    ("Modules (modular toggles)", "lighting-enabled", "Light-level calculation for spawning. Off = everywhere counts as full daylight."),
+    ("Modules (modular toggles)", "lighting-enabled", "Real sky/block light cache for spawning, mob daylight exposure and daylight detectors. Spawning toggle: off = spawn light everywhere counts as full daylight."),
     ("Modules (modular toggles)", "weather-enabled", "Weather system. Off = weather locked to clear, /weather refused."),
     ("Modules (modular toggles)", "autosave-enabled", "Periodic autosave snapshot to worlds/<level-name>/."),
     ("Modules (modular toggles)", "entities-enabled", "Item/projectile/XP-orb entity ticking (mob AI has its own toggle)."),

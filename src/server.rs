@@ -938,6 +938,11 @@ pub struct World {
     /// Bumped by `apply_config` (generation options changed):
     /// in-flight generation must not cache old-options chunks.
     chunk_epoch: AtomicU64,
+    /// Shared real-light cache for this world. `Game` holds the
+    /// same `Arc` on the live tick path; keeping it on `World`
+    /// lets entity queries (`BlockAccess::light_at`) serve the
+    /// same computed sky/block light without a second cache.
+    light_cache: Arc<LightCache>,
     /// BH managed lane (aquifer carry): Velors aquifer
     /// boundary-fluid positions (`Gen::take_aquifer_fluid_
     /// updates`, worldgen.rs hook doc) per generated chunk,
@@ -1343,6 +1348,7 @@ impl World {
             chunk_access_clock: AtomicU64::new(0),
             chunk_edit_versions: DashMap::new(),
             chunk_epoch: AtomicU64::new(0),
+            light_cache: Arc::new(LightCache::default()),
             aquifer_fluid_updates: DashMap::new(),
             gateway_centre_replaced: DashMap::new(),
             worldgenerator: RwLock::new(
@@ -2060,6 +2066,9 @@ impl World {
         self.chunk_epoch.fetch_add(1, Ordering::SeqCst);
         self.chunks.clear();
         self.chunk_packets.clear();
+        // Cached light sections were computed from the dropped
+        // generation (and old options); regenerate on demand.
+        self.light_cache.invalidate_all();
         // LRU bookkeeping describes the dropped chunks;
         // leaving it made the next eviction plan count
         // stale keys against the cap and evict live chunks
@@ -3307,8 +3316,37 @@ impl World {
             self.gateway_centre_replaced
                 .insert((dim, key), ());
         }
+        // Light cache: direct World writes bypass LightWorld's
+        // old/new light-class check, so drop affected sections
+        // here when the light class may have changed. The old
+        // runtime comes from the edit overlay or the cached
+        // chunk only (never generate a chunk just to classify
+        // a write); a missing old cell conservatively
+        // invalidates. State-only churn (redstone power, fluid
+        // level) has the same runtime light class and skips.
+        let old_light_runtime = self.edits[dim_idx(dim)]
+            .get(&key)
+            .map(|e| e.0)
+            .or_else(|| self.chunks
+                .get(&(dim, x.div_euclid(16),
+                       z.div_euclid(16)))
+                .map(|c| c.block_at(
+                    x.rem_euclid(16), y,
+                    z.rem_euclid(16))));
+        let light_class_changed = match old_light_runtime {
+            Some(old) => {
+                let old_class = light_class_table().get(old);
+                let new_class = light_class_table().get(runtime);
+                old_class.is_none() || new_class.is_none()
+                    || old_class != new_class
+            }
+            None => true,
+        };
         let is_new = !self.edits[dim_idx(dim)].contains_key(&key);
         self.edits[dim_idx(dim)].insert(key, (runtime, name.to_string()));
+        if light_class_changed {
+            self.light_cache.invalidate(dim, key);
+        }
         if is_new {
             self.edit_index
                 .entry((dim, x.div_euclid(16), z.div_euclid(16)))
@@ -4652,6 +4690,15 @@ impl BlockAccess for World {
     }
     fn biome_at(&self, x: i32, z: i32, dimension: i32) -> i32 {
         World::biome_at(self, x, z, dimension)
+    }
+    fn has_real_light(&self) -> bool {
+        true
+    }
+    fn light_at(&self, x: i32, y: i32, z: i32,
+                dimension: i32) -> Option<(i32, i32)> {
+        let adapter = WorldLight::new(self);
+        Some(self.light_cache.channels(
+            &adapter, dimension, (x, y, z)))
     }
 }
 
@@ -10551,10 +10598,11 @@ struct Game {
     /// fluids, fire, gravity, growth. Wired in `tick_block_engines`.
     block_tick: BlockTickEngine,
     /// Real sky/block light (LightCache/LightWorld) on the
-    /// live engine path; invalidated in notify_block_changed
-    /// and engine changed-cell loops. Wired last: light
-    /// values change for every BlockWorld::light consumer.
-    light_cache: LightCache,
+    /// live engine path; shared with `world.light_cache` so
+    /// entity `BlockAccess` queries read the same cached
+    /// sections. Invalidated by `World::set_block`, engine
+    /// changed-cell loops, and `LightWorld::set_block`.
+    light_cache: Arc<LightCache>,
     /// Redstone graph engine (0.7.0): wire power, torches, diodes,
     /// pistons, observers, plates, devices.
     redstone: RedstoneEngine,
@@ -11382,10 +11430,10 @@ impl velors_gameplay::village_siege::SiegeLevel for SiegeAdapter<'_> {
             && self.game.gamerule_bool("domobspawning", true)
     }
     fn sky_darken(&self) -> i32 {
-        // sky_darken >= 4 approximation: deep night, as the
-        // former duplicate gated it.
-        let t = self.game.time_of_day.rem_euclid(24000);
-        if (13000..23000).contains(&t) { 4 } else { 0 }
+        // Same vanilla-shaped sky darkening the light engine
+        // uses: 0 at noon, up to 11 at midnight (siege checks
+        // only the >= 4 night threshold).
+        crate::block_tick::sky_darkening(self.game.time_of_day)
     }
     fn day_time(&self) -> i64 {
         self.game.time_of_day
@@ -12444,6 +12492,7 @@ impl Game {
         // evictions for world.chunk_unload dispatch;
         // extra multiworld Worlds stay silent.
         world.set_chunk_unload_events(true);
+        let world_light_cache = world.light_cache.clone();
         let game = Game {
             resource_pack,
             pack_transfers: HashMap::new(),
@@ -12554,7 +12603,7 @@ impl Game {
             prepared_station: HashMap::new(),
             block_tick: BlockTickEngine::new(
                 (cfg.world_seed as u64) ^ 0xB10C_71C4_2026_1215),
-            light_cache: LightCache::default(),
+            light_cache: world_light_cache,
             redstone: RedstoneEngine::new(),
             materialised_chunks: HashSet::new(),
             chunk_unload_far_since: HashMap::new(),
@@ -52533,6 +52582,53 @@ fn light_class_table() -> &'static LightClassTable {
     })
 }
 
+/// Read-only [`BlockWorld`] view over a [`World`] for its own
+/// [`LightCache`] (entity `BlockAccess::light_at`). Mirrors
+/// [`EngineWorld`]'s `light_class` table and `sky_visible`
+/// heightmap rule exactly so both adapters produce identical
+/// cached cells for the shared cache. Never writes.
+struct WorldLight<'a> {
+    world: &'a World,
+}
+
+impl<'a> WorldLight<'a> {
+    fn new(world: &'a World) -> Self {
+        WorldLight { world }
+    }
+}
+
+impl BlockWorld for WorldLight<'_> {
+    fn block(&self, dim: i32, pos: (i32, i32, i32)) -> BlockView {
+        let (name, runtime) =
+            self.world.block(pos.0, pos.1, pos.2, dim);
+        block_view_of(&name, runtime)
+    }
+    fn set_block(&mut self, _dim: i32, _pos: (i32, i32, i32),
+                 _view: &BlockView) {
+        // Read-only adapter: compute_light_box only reads.
+    }
+    fn is_solid(&self, dim: i32, pos: (i32, i32, i32)) -> bool {
+        entities::is_solid_block_name(
+            &self.world.block_name(pos.0, pos.1, pos.2, dim))
+    }
+    fn sky_visible(&self, dim: i32, pos: (i32, i32, i32)) -> bool {
+        pos.1 >= self.world.surface_height(pos.0, pos.2, dim)
+    }
+    fn light_class(&self, dim: i32, pos: (i32, i32, i32))
+        -> (i32, i32)
+    {
+        let runtime =
+            self.world.block_runtime(pos.0, pos.1, pos.2, dim);
+        if let Some(class) = light_class_table().get(runtime) {
+            return class;
+        }
+        let view = self.block(dim, pos);
+        (crate::block_tick::light_opacity(&view),
+         crate::block_tick::light_emission(&view))
+    }
+    fn has_light_engine(&self) -> bool { true }
+}
+
 /// Runtime ids of every block that carries a Bedrock block entity
 /// (container kinds with `block_entity_id`), for chunk scans.
 fn block_entity_runtimes() -> &'static HashSet<i32> {
@@ -54449,7 +54545,7 @@ impl Game {
                 },
             };
             let mut lw = LightWorld::new(
-                &mut ew, light_cache, *time_of_day);
+                &mut ew, &**light_cache, *time_of_day);
             effects.extend(block_tick.tick(
                 &mut lw, now, &ctx, &sections));
             // Redstone phase: the power-gate closure
@@ -54622,7 +54718,7 @@ impl Game {
                         PistonGate::Off
                     };
                 let mut lw = LightWorld::new(
-                    &mut ew, light_cache, *time_of_day);
+                    &mut ew, &**light_cache, *time_of_day);
                 redstone.tick_gated(
                     &mut lw, now, &ctx, &mut effects,
                     &mut gate, &mut piston_gate);
