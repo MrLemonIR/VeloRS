@@ -500,6 +500,16 @@ fn join_client(server: SocketAddr, protocol: u32) -> Client {
                 && c.play_statuses().contains(&3)
         },
     );
+    // A real client acknowledges its own runtime ID after spawn.
+    // Until then the server is still waiting for initialization.
+    let start = &c.packets[c.first_packet(PK_START_GAME).unwrap().0].1;
+    let mut pos = 0;
+    read_varuint(start, &mut pos).expect("StartGame header");
+    read_varuint(start, &mut pos).expect("entity unique id");
+    let runtime_id = read_varuint(start, &mut pos).expect("entity runtime id");
+    let mut init = Vec::new();
+    varuint(runtime_id, &mut init);
+    c.send_batch(&[packet(0x71, &init)]); // SetLocalPlayerAsInitialized
     c
 }
 
