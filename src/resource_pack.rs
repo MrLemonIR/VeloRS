@@ -495,7 +495,10 @@ impl ResourcePackManager {
         let end = start.saturating_add(CHUNK).min(pack.bytes.len());
         let mut w = Writer::with_capacity(end - start + 80);
         w.packet(PK_RESOURCE_PACK_CHUNK_DATA);
-        w.string(&name);
+        // Same canonical `uuid_version` identifier DataInfo
+        // announced, not whatever spelling the client used
+        // in its chunk request (bare UUID, upper case, ...).
+        w.string(&format!("{}_{}", pack.id, pack.version));
         w.le32(index);
         w.le64(start as u64);
         w.bytes32(&pack.bytes[start..end]);

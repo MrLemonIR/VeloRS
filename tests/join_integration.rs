@@ -988,13 +988,16 @@ fn download_test_pack(c: &mut Client, expected: &[u8]) {
     assert_eq!(r.string().as_deref(), Some("1.2.3"));
     assert_eq!(r.le64(), Some(expected.len() as u64));
 
+    // Real clients name a pack `uuid_version` in the download
+    // request, chunk requests, DataInfo and ChunkData alike.
+    let pack_name = format!("{PACK_ID}_1.2.3");
     let mut send = Writer::new();
-    send.u8(2).le16(1).string(&format!("{PACK_ID}_1.2.3"));
+    send.u8(2).le16(1).string(&pack_name);
     c.send_batch(&[packet(0x08, &send.finish())]);
     c.wait_until("ResourcePackDataInfo", |c| c.has_packet(0x52));
     let data = &c.packets[c.first_packet(0x52).unwrap().0].1;
     let mut r = Reader::new(&data[1..]);
-    assert_eq!(r.string().as_deref(), Some(PACK_ID));
+    assert_eq!(r.string().as_deref(), Some(pack_name.as_str()));
     let size = r.le32().unwrap() as usize;
     let count = r.le32().unwrap();
     assert_eq!(count, 2);
@@ -1009,23 +1012,23 @@ fn download_test_pack(c: &mut Client, expected: &[u8]) {
         w.string(id).le32(index);
         packet(0x54, &w.finish())
     };
-    c.send_batch(&[request("unknown", 0), request(PACK_ID, 1)]);
+    c.send_batch(&[request("unknown", 0), request(&pack_name, 1)]);
     let mut bytes = Vec::new();
     for index in 0..count {
-        c.send_batch(&[request(PACK_ID, index)]);
+        c.send_batch(&[request(&pack_name, index)]);
         c.wait_until("ResourcePackChunkData", |c|
             c.packets.iter().filter(|(id, _, _)| *id == 0x53).count() > index as usize);
         let chunk = &c.packets.iter().filter(|(id, _, _)| *id == 0x53)
             .nth(index as usize).unwrap().1;
         let mut r = Reader::new(&chunk[1..]);
-        assert_eq!(r.string().as_deref(), Some(PACK_ID));
+        assert_eq!(r.string().as_deref(), Some(pack_name.as_str()));
         assert_eq!(r.le32(), Some(index));
         assert_eq!(r.le64(), Some(bytes.len() as u64));
         bytes.extend_from_slice(r.bytes32_bounded(size).unwrap());
         assert_eq!(r.remaining(), 0);
     }
     assert_eq!(bytes, expected);
-    c.send_batch(&[request(PACK_ID, 1)]); // duplicate
+    c.send_batch(&[request(&pack_name, 1)]); // duplicate
 }
 
 fn read_world_spawn_block(c: &Client) -> (i32, i32, i32) {
