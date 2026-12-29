@@ -7767,7 +7767,7 @@ pub fn iron_golem_village_spawn(
 }
 
 pub fn damage_mob(e: &mut Mob, mut amount: f64,
-                  source: Option<TargetRef>, cause: &str,
+                  source: Option<TargetRef>, cause: &'static str,
                   knockback: Option<(f64, f64)>,
                   ctx: &TickContext,
                   world: Option<&dyn BlockAccess>)
@@ -7782,11 +7782,12 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
         // back and aggros (vanilla ThrownItemProjectile).
         if let Some((kx, kz)) = knockback {
             let resist = e.knockback_resistance.clamp(0.0, 1.0);
+            let previous = e.velocity;
             e.velocity[0] += kx * (1.0 - resist);
             e.velocity[1] += 0.2 * (1.0 - resist);
             e.velocity[2] += kz * (1.0 - resist);
             events.push(EntityEvent::MobMotion {
-                id: e.runtime_id, velocity: e.velocity,
+                id: e.runtime_id, velocity: e.velocity, previous, cause,
             });
         }
         if let Some(src) = source {

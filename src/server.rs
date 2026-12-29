@@ -48221,7 +48221,7 @@ impl Game {
     /// then inventory order (vanilla). Crossbow also takes
     /// firework rockets. Returns (name, meta).
     fn pick_ammo(&self, addr: SocketAddr, crossbow: bool)
-        -> Option<(String, i16)>
+        -> Option<(String, u32)>
     {
         let player = self.players.get(&addr)?;
         let is_ammo = |n: &str| matches!(n,
@@ -48242,7 +48242,7 @@ impl Game {
     /// Consume one ammo stack matching name+meta, offhand
     /// first (the pick_ammo order). False = none found.
     fn consume_ammo(&mut self, addr: SocketAddr,
-                    name: &str, meta: i16) -> bool {
+                    name: &str, meta: u32) -> bool {
         let Some(player) = self.players.get_mut(&addr) else {
             return false;
         };
