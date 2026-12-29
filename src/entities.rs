@@ -2152,6 +2152,9 @@ pub enum EntityEvent {
     MobMoved { id: i64, position: DVec3, yaw: f64, head_yaw: f64,
                pitch: f64, on_ground: bool },
     MobMetadataDirty { id: i64 },
+    /// Equipment changed (armour broke from hit/sunlight wear or
+    /// bridge pickup): resend MobEquipment + MobArmourEquipment.
+    MobEquipmentDirty { id: i64 },
     ActorEvent { id: i64, event: u8, data: i64 },
     Sound { name: String, position: DVec3, volume: f64, pitch: f64,
             dimension: i32 },
@@ -2194,7 +2197,11 @@ pub enum EntityEvent {
     MobDropItem { mob_id: i64, kind: String, name: String,
                   count: i32, position: DVec3, velocity: DVec3,
                   pickup_delay: i32, dimension: i32,
-                  cause: String },
+                  cause: String,
+                  /// Gear-only LE-NBT (durability damage and
+                  /// enchantments); None for plain loot and when a
+                  /// plugin rewrites the dropped item name.
+                  nbt: Option<Vec<u8>> },
     SpawnXp { position: DVec3, total: i32, dimension: i32 },
     /// Lane41: thrown-egg hit hatch decision (vanilla 1/8,
     /// then 1/32 of hatches = 4). Server gates
@@ -4203,6 +4210,17 @@ pub struct Mob {
     /// MobEquipment / MobArmourEquipment after AddActor.
     pub held_item: Option<String>,
     pub armor: [Option<String>; 4],
+    /// Bedrock gear state paired with `held_item`/`armor`:
+    /// accumulated durability damage (0 = fresh) and enchantment
+    /// levels. Vanilla Bedrock mob armour takes durability damage
+    /// like a player's, undead helmets lose durability in
+    /// sunlight, and picked-up gear keeps its components, so
+    /// names alone are not enough (persistence, equipment packets
+    /// and death drops all carry these).
+    pub held_item_damage: i64,
+    pub held_item_enchants: Vec<(String, i32)>,
+    pub armor_damage: [i64; 4],
+    pub armor_enchants: [Vec<(String, i32)>; 4],
     /// Vanilla knockback resistance 0..1 (zombies 0-0.05,
     /// hoglin 0.6); also sent as the actor attribute.
     pub knockback_resistance: f64,
@@ -4611,6 +4629,9 @@ impl Mob {
             pending_jump: false,
             los_until: 0, los_result: false, los_goal: None,
             held_item: None, armor: [None, None, None, None],
+            held_item_damage: 0, held_item_enchants: Vec::new(),
+            armor_damage: [0; 4],
+            armor_enchants: std::array::from_fn(|_| Vec::new()),
             knockback_resistance: 0.0, can_pick_up_loot: false,
             target_last_seen: 0, target_last_known: None,
             rider_id: None, passenger_of: None,
@@ -4784,7 +4805,8 @@ impl Mob {
                                        0, 0, 0));
         }
         if let Some(held) = &self.held_item {
-            let stack = ItemStack::new(held.clone(), 1, 0);
+            let stack = mob_gear_stack(
+                held, self.held_item_damage, &self.held_item_enchants);
             out.push(mob_equipment_raw(self.runtime_id, Some(&stack),
                                        0, 0, 0));
         } else if self.short == "armor_stand" {
@@ -4797,7 +4819,9 @@ impl Mob {
             || self.short == "armor_stand" {
             let mut armor: [Option<ItemStack>; 4] =
                 std::array::from_fn(|i| self.armor[i].as_ref()
-                    .map(|n| ItemStack::new(n.clone(), 1, 0)));
+                    .map(|n| mob_gear_stack(
+                        n, self.armor_damage[i],
+                        &self.armor_enchants[i])));
             // Raid captain: the white banner helmet carries the
             // ominous `Patterns` LE-NBT from the velors-items
             // item_data owner, so it renders as the ominous
@@ -4863,6 +4887,74 @@ impl Mob {
             // left the client without fuse/display-block/xp value.
             metadata: mob_metadata_bytes(self),
         }
+    }
+}
+
+/// Mob gear stack with its tracked durability damage and
+/// enchantments stamped as Bedrock LE-NBT (`Damage` / `ench`),
+/// shared by equipment packets and mob-gear death drops.
+fn mob_gear_stack(name: &str, damage: i64,
+                  enchants: &[(String, i32)]) -> ItemStack {
+    let mut stack = ItemStack::new(name.to_string(), 1, 0);
+    stack.nbt = mob_gear_nbt(enchants, damage);
+    stack
+}
+
+fn mob_gear_nbt(enchants: &[(String, i32)], damage: i64)
+    -> Option<Vec<u8>>
+{
+    if damage <= 0 && enchants.is_empty() {
+        return None;
+    }
+    velors_items::item_data::bedrock_stack_nbt_merged(
+        None, enchants, None, &[], damage,
+        crate::inventory::gameplay::enchant_id,
+    )
+}
+
+fn gear_max_durability(name: &str) -> i64 {
+    crate::inventory::max_durability(name).max(0)
+}
+
+/// Apply durability `loss` points to worn armour slot `slot`
+/// (Bedrock: mob armour wears like a player's; Unbreaking rolls
+/// per point). When the piece reaches its max durability it
+/// breaks, leaves the slot and an equipment refresh is emitted.
+fn wear_mob_armor_piece(e: &mut Mob, slot: usize, loss: i64,
+                        events: &mut Vec<EntityEvent>) {
+    let Some(name) = e.armor[slot].clone() else { return };
+    let max = gear_max_durability(&name);
+    if max <= 0 {
+        return;
+    }
+    let unbreaking = e.armor_enchants[slot].iter()
+        .find(|(n, _)| n.rsplit(':').next() == Some("unbreaking"))
+        .map(|(_, l)| (*l).max(0))
+        .unwrap_or(0);
+    let mut broken = false;
+    if loss >= 4096 {
+        e.armor_damage[slot] = max;
+        broken = true;
+    } else {
+        for _ in 0..loss {
+            if unbreaking > 0
+                && !e.rng.chance(1.0 / f64::from(unbreaking + 1))
+            {
+                continue;
+            }
+            e.armor_damage[slot] += 1;
+            if e.armor_damage[slot] >= max {
+                broken = true;
+                break;
+            }
+        }
+    }
+    if broken {
+        e.armor[slot] = None;
+        e.armor_damage[slot] = 0;
+        e.armor_enchants[slot].clear();
+        events.push(EntityEvent::MobEquipmentDirty {
+            id: e.runtime_id });
     }
 }
 
@@ -5032,8 +5124,8 @@ pub fn mob_armor_points(e: &Mob) -> i32 {
 ///   15% hard (wiki range is 0-15% by regional difficulty, which
 ///   velors does not track yet; normal uses the midpoint).
 /// - zombie/husk/drowned (adult): iron sword/shovel 1% easy/
-///   normal, 5% hard; same armor roll. Drowned instead rolls a
-///   trident (6.25%).
+///   normal, 5% hard (Bedrock sword:shovel weight 1:3); same
+///   armor roll. Drowned instead rolls a trident (6.25%).
 /// - piglin (adult): golden sword or crossbow 50/50, each golden
 ///   armor slot independently 10% (34.39% at least one piece).
 /// - wither skeleton: stone sword. Zombified piglin: golden
@@ -5096,8 +5188,10 @@ pub fn roll_spawn_equipment(e: &mut Mob, difficulty: i32) {
         "zombie" | "husk" => {
             let weapon_chance = if difficulty == 3 { 0.05 } else { 0.01 };
             if e.rng.chance(weapon_chance) {
+                // Bedrock gear weights: iron sword 1 / iron
+                // shovel 3 (25% sword, 75% shovel).
                 e.held_item = Some(
-                    if e.rng.chance(0.5) {
+                    if e.rng.chance(0.25) {
                         "minecraft:iron_sword"
                     } else {
                         "minecraft:iron_shovel"
@@ -7642,6 +7736,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
     } else {
         0.0
     };
+    let incoming_damage = amount;
     // Worn + natural armor, then Resistance, through Velors's
     // copied reduction chain (the single plain-data owner the
     // player path uses; the local flat 4%/point formula and the
@@ -7770,6 +7865,31 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
             }
         }
         passive_sync_out(e, species, now, &mut events);
+    }
+    // Bedrock: mob-worn armour takes durability damage on
+    // armour-applicable hits like a player's, using the
+    // pre-reduction incoming amount (`armor_durability_loss`);
+    // a piece that reaches max durability breaks and is removed.
+    // The hit already passed the invulnerability window above, so
+    // ignored hits never wear gear.
+    if !cause.starts_with("command") {
+        let loss = crate::inventory::armor_durability_loss(
+            incoming_damage, cause);
+        if loss > 0 {
+            for slot in 0..4 {
+                let Some(name) = e.armor[slot].clone() else {
+                    continue;
+                };
+                // Player `damage_armor_for_hit` parity: netherite
+                // armour is exempt from magma/hot-floor wear.
+                if name.contains("netherite_")
+                    && matches!(cause, "magma" | "hot_floor")
+                {
+                    continue;
+                }
+                wear_mob_armor_piece(e, slot, loss, &mut events);
+            }
+        }
     }
     e.health -= amount;
     e.last_hurt_by = source;
@@ -8125,7 +8245,8 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
     let looting = if player_credited { e.looting_level } else { 0 };
     if let Some(d) = e.def() {
         if !e.baby && ctx.do_mob_loot && cause != "despawn" {
-            let mut drops: Vec<(String, i32)> = Vec::new();
+            let mut drops: Vec<(String, i32, Option<Vec<u8>>)> =
+                Vec::new();
             for dr in d.drops {
                 if matches!(e.short.as_str(), "slime" | "magma_cube")
                     && e.size > 1
@@ -8156,13 +8277,13 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                         } else {
                             dr.item
                         };
-                        drops.push((name.to_string(), count));
+                        drops.push((name.to_string(), count, None));
                     }
                 }
             }
             if e.short == "sheep" && !e.sheared {
                 drops.push((format!("minecraft:{}_wool",
-                                    SHEEP_COLORS[(e.color.rem_euclid(16)) as usize]), 1));
+                                    SHEEP_COLORS[(e.color.rem_euclid(16)) as usize]), 1, None));
             }
             // Skeleton-family arrow kill drops a disc (vanilla:
             // any skeleton/stray/bogged; disc is random in
@@ -8170,7 +8291,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             if e.short == "creeper"
                 && matches!(cause, "skeleton" | "stray" | "bogged")
             {
-                drops.push(("minecraft:music_disc_13".into(), 1));
+                drops.push(("minecraft:music_disc_13".into(), 1, None));
             }
             // Charged creeper killed by a charged-creeper
             // explosion drops a head (cause carries the killer).
@@ -8178,27 +8299,40 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                 if let Some(head) = crate::mob_hostile::
                     charged_creeper_head_drop(&e.short)
                 {
-                    drops.push((head.into(), 1));
+                    drops.push((head.into(), 1, None));
                 }
             }
             // Lane41: armor stand drops ALL worn/held
-            // equipment on break (vanilla), never the 8.5%
-            // geared-mob roll below.
+            // equipment on break (vanilla), never the geared-mob
+            // roll below, keeping tracked damage/enchantments.
             if e.short == "armor_stand" {
-                for name in e.held_item.iter().cloned()
-                    .chain(e.armor.iter().flatten().cloned())
-                {
-                    drops.push((name, 1));
+                if let Some(name) = e.held_item.clone() {
+                    let nbt = mob_gear_nbt(
+                        &e.held_item_enchants, e.held_item_damage);
+                    drops.push((name, 1, nbt));
+                }
+                for slot in 0..4 {
+                    if let Some(name) = e.armor[slot].clone() {
+                        let nbt = mob_gear_nbt(
+                            &e.armor_enchants[slot],
+                            e.armor_damage[slot]);
+                        drops.push((name, 1, nbt));
+                    }
                 }
             }
-            // Picked-up loot always drops (vanilla); spawn gear
-            // only at 8.5% (below).
+            // Picked-up loot always drops (vanilla), retaining
+            // accumulated damage/enchantments; spawn gear uses the
+            // Bedrock 25% + 1%/Looting roll below.
             if e.tags.contains("velors:picked_up_loot") {
                 if let Some(held) = e.held_item.take() {
                     let count = if e.short == "dolphin" {
                         e.passive.animal.held_count.max(1)
                     } else { 1 };
-                    drops.push((held, count));
+                    let nbt = mob_gear_nbt(
+                        &e.held_item_enchants, e.held_item_damage);
+                    drops.push((held, count, nbt));
+                    e.held_item_damage = 0;
+                    e.held_item_enchants.clear();
                 }
             }
             // Lane29: guaranteed held/pocket drops (vanilla
@@ -8213,14 +8347,18 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                     let count = if e.short == "dolphin" {
                         e.passive.animal.held_count.max(1)
                     } else { 1 };
-                    drops.push((held, count));
+                    let nbt = mob_gear_nbt(
+                        &e.held_item_enchants, e.held_item_damage);
+                    drops.push((held, count, nbt));
+                    e.held_item_damage = 0;
+                    e.held_item_enchants.clear();
                 }
             }
             if e.short == "allay" {
                 let ast = &mut e.passive.allay;
                 if ast.pocket_count > 0 {
                     if let Some(item) = ast.pocket_item.take() {
-                        drops.push((item, ast.pocket_count));
+                        drops.push((item, ast.pocket_count, None));
                     }
                     ast.pocket_count = 0;
                 }
@@ -8229,28 +8367,45 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                 if let Some((name, count)) =
                     e.piglin.offhand.take()
                 {
-                    drops.push((name, count as i32));
+                    drops.push((name, count as i32, None));
                 }
             }
-            // Naturally spawned equipment drops at 8.5% +1%/
+            // Naturally spawned equipment drops at 25% + 1%/
             // Looting level per piece on a player-credited kill
-            // (vanilla geared-mob rule).
-            if player_credited && e.short != "armor_stand" {
-                let gear: Vec<String> = e.held_item.iter().cloned()
-                    .chain(e.armor.iter().flatten().cloned())
-                    .collect();
-                for name in gear {
+            // (Bedrock geared-mob rule; vexes never drop it).
+            // Drops carry tracked damage/enchantments; the exact
+            // Bedrock random drop-durability roll is not verified,
+            // so untouched gear drops undamaged rather than
+            // inventing a range.
+            if player_credited
+                && !matches!(e.short.as_str(), "armor_stand" | "vex")
+            {
+                let mut gear: Vec<(String, i64, Vec<(String, i32)>)> =
+                    Vec::new();
+                if let Some(name) = e.held_item.clone() {
+                    gear.push((name, e.held_item_damage,
+                               e.held_item_enchants.clone()));
+                }
+                for slot in 0..4 {
+                    if let Some(name) = e.armor[slot].clone() {
+                        gear.push((name, e.armor_damage[slot],
+                                   e.armor_enchants[slot].clone()));
+                    }
+                }
+                for (name, damage, enchants) in gear {
                     if e.rng.chance(crate::inventory::gameplay::
-                        equipment_drop_chance(looting)) {
-                        drops.push((name, 1));
+                        equipment_drop_chance(looting))
+                    {
+                        drops.push((name, 1,
+                            mob_gear_nbt(&enchants, damage)));
                     }
                 }
             }
-            for (name, count) in drops {
+            for (name, count, nbt) in drops {
                 events.push(EntityEvent::MobDropItem {
                     mob_id: e.runtime_id,
                     kind: e.kind.clone(),
-                    name, count,
+                    name, count, nbt,
                     position: [pos[0], pos[1] + 0.5, pos[2]],
                     velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
                                e.rng.uniform(-0.1, 0.1)],
@@ -8283,7 +8438,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             name: "minecraft:wither_rose".into(), count: 1,
             position: [pos[0], pos[1] + 0.5, pos[2]],
             velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-            dimension: dim, cause: "death".into(),
+            dimension: dim, cause: "death".into(), nbt: None,
         });
     }
     if e.short == "ender_dragon" && ctx.do_mob_loot {
@@ -8299,7 +8454,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             name: "minecraft:dragon_egg".into(), count: 1,
             position: [0.5, 68.0, 0.5], velocity: [0.0; 3],
             pickup_delay: 10, dimension: dim,
-            cause: "death".into(),
+            cause: "death".into(), nbt: None,
         });
     }
     // BUGFIX #7: fire the vanilla death-sequence event once;
@@ -19929,15 +20084,23 @@ fn tick_one_mob(e: &mut Mob, world: &dyn BlockAccess,
     // full health. Once lit, the countdown deals 1/second;
     // when it runs out in daylight this re-ignites.
     if d.burns && ctx.is_day() && ctx.weather == Weather::Clear
-        && e.armor[0].is_none() && !in_water(e, world)
+        && !in_water(e, world)
         && sky_exposed(e, world)
         && !daylight_shade_above(e, world)
         && e.fire_ticks <= 0
-        && e.rng.chance(0.5)
     {
-        e.fire_ticks = 160;
-        events.push(EntityEvent::MobMetadataDirty {
-            id: e.runtime_id });
+        if e.armor[0].is_some() {
+            // Bedrock: a worn helmet prevents sunlight ignition
+            // but has a 50% chance per tick to lose 1 durability;
+            // once it breaks the next eligible tick ignites.
+            if e.rng.chance(0.5) {
+                wear_mob_armor_piece(e, 0, 1, &mut events);
+            }
+        } else if e.rng.chance(0.5) {
+            e.fire_ticks = 160;
+            events.push(EntityEvent::MobMetadataDirty {
+                id: e.runtime_id });
+        }
     }
     // Fire / lava (vanilla table: env_damage_spec). In lava
     // (and in a fire block) the faster contact tick
@@ -26034,6 +26197,43 @@ pub mod velors_level {
         HStack::new(&name, count)
     }
 
+    /// Bridge copy carrying tracked mob gear damage + enchantments
+    /// into the Velors shadow level so pickup/equip logic and the
+    /// next sync-out keep them instead of resetting to a fresh
+    /// stack.
+    fn to_hstack_gear(name: &str, count: u32, damage: i64,
+                      enchants: &[(String, i32)]) -> HStack {
+        let mut stack = to_hstack(name, count);
+        stack.damage = u32::try_from(damage.max(0)).unwrap_or(u32::MAX);
+        if !enchants.is_empty() {
+            let levels: Vec<(Arc<str>, u32)> = enchants.iter()
+                .filter_map(|(n, l)| {
+                    u32::try_from(*l).ok().filter(|l| *l > 0)
+                        .map(|l| (Arc::<str>::from(n.as_str()), l))
+                })
+                .collect();
+            if !levels.is_empty() {
+                stack.data_mut().enchantments = levels;
+            }
+        }
+        stack
+    }
+
+    /// Read a Bedrock shadow-level stack back into the mob's name +
+    /// damage + enchantment mirrors.
+    fn gear_from_stack(stack: Option<&HStack>)
+        -> (Option<String>, i64, Vec<(String, i32)>)
+    {
+        let Some(stack) = stack else {
+            return (None, 0, Vec::new());
+        };
+        let enchants = stack.enchantments().iter()
+            .filter_map(|(n, l)| i32::try_from(*l).ok()
+                .map(|l| (n.to_string(), l)))
+            .collect();
+        (Some(stack.item.to_string()), i64::from(stack.damage), enchants)
+    }
+
     /// Shadow level over one dimension's Bedrock slices. Build with
     /// [`VelorsLevel::new`], run direct
     /// `velors_gameplay::*` calls, then
@@ -26178,7 +26378,9 @@ pub mod velors_level {
                     };
                     m.extra.set_slot_stack(
                         velors_items::equipment::MAINHAND,
-                        Some(to_hstack(name, held_count)));
+                        Some(to_hstack_gear(
+                            name, held_count, e.held_item_damage,
+                            &e.held_item_enchants)));
                 }
                 // Bedrock armor container (head-first 0..3) ->
                 // Velors equipment ordinal: `equipment::ARMOR`
@@ -26189,7 +26391,10 @@ pub mod velors_level {
                         m.extra.set_slot_stack(
                             velors_items::equipment::ARMOR
                                 [bedrock_slot],
-                            Some(to_hstack(name, 1)));
+                            Some(to_hstack_gear(
+                                name, 1,
+                                e.armor_damage[bedrock_slot],
+                                &e.armor_enchants[bedrock_slot])));
                     }
                 }
                 if e.short == "fox" {
@@ -26338,8 +26543,9 @@ pub mod velors_level {
                 // 2.0 at equip); the shadow level is rebuilt
                 // per pass, so re-seed it from the Bedrock
                 // picked-up tag proxy or replaced picked-up
-                // gear mostly vanishes at the 0.085 default.
-                // Occupied slots only; spawn gear keeps 0.085.
+                // gear drops for certain when picked up even
+                // from the shadow level's default chance.
+                // Occupied slots only; spawn gear uses 0.25.
                 if e.tags.contains("velors:picked_up_loot") {
                     for slot in 0..=5usize {
                         if m.extra.slot_id(slot).is_some() {
@@ -26653,9 +26859,15 @@ pub mod velors_level {
                 };
                 let Some(&i) = index.get(&runtime) else { continue };
                 let e = &mut entities[i];
-                let held = m.extra.slot_id(0).map(str::to_string);
-                let mut dirty = held != e.held_item;
+                let (held, held_damage, held_enchants) =
+                    gear_from_stack(m.extra.slot_stack(0));
+                let mut gear_dirty = held != e.held_item
+                    || held_damage != e.held_item_damage
+                    || held_enchants != e.held_item_enchants;
+                let mut dirty = gear_dirty;
                 e.held_item = held;
+                e.held_item_damage = held_damage;
+                e.held_item_enchants = held_enchants;
                 for bedrock_slot in 0..4 {
                     let velors_slot = velors_core::equipment_slot
                         ::EquipmentSlot::from_bedrock_armor_index(
@@ -26663,10 +26875,17 @@ pub mod velors_level {
                         )
                         .expect("0..4 are the Bedrock armor cells")
                         .ordinal();
-                    let worn = m.extra.slot_id(velors_slot)
-                        .map(str::to_string);
-                    dirty |= worn != e.armor[bedrock_slot];
+                    let (worn, worn_damage, worn_enchants) =
+                        gear_from_stack(m.extra.slot_stack(velors_slot));
+                    let slot_dirty = worn != e.armor[bedrock_slot]
+                        || worn_damage != e.armor_damage[bedrock_slot]
+                        || worn_enchants
+                            != e.armor_enchants[bedrock_slot];
+                    gear_dirty |= slot_dirty;
+                    dirty |= slot_dirty;
                     e.armor[bedrock_slot] = worn;
+                    e.armor_damage[bedrock_slot] = worn_damage;
+                    e.armor_enchants[bedrock_slot] = worn_enchants;
                 }
                 if m.persistent && !e.persistent {
                     e.persistent = true;
@@ -26918,6 +27137,10 @@ pub mod velors_level {
                 }
                 if dirty {
                     events.push(EntityEvent::MobMetadataDirty {
+                        id: runtime });
+                }
+                if gear_dirty {
+                    events.push(EntityEvent::MobEquipmentDirty {
                         id: runtime });
                 }
             }
@@ -30917,6 +31140,50 @@ mod tests {
         assert!(exposed[0].fire_ticks > 0
                 || exposed[0].health < exposed[0].max_health,
                 "bare zombie burns in daylight");
+    }
+
+    #[test]
+    fn mob_armor_wear_break_and_gear_nbt_drop() {
+        let ctx = night_ctx(1000);
+        let mut z = spawn_mob(5001, "zombie",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        z.armor[0] = Some("minecraft:leather_helmet".into());
+        z.held_item = Some("minecraft:iron_sword".into());
+        z.held_item_damage = 7;
+        z.held_item_enchants =
+            vec![("minecraft:sharpness".into(), 2)];
+        let (_, ev) = damage_mob(&mut z, 10.0,
+            Some(TargetRef::Player(1)), "melee", None, &ctx, None);
+        assert_eq!(z.armor_damage[0], 2, "floor(10/4) wear");
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::MobEquipmentDirty { .. })));
+        let ctx2 = TickContext { tick: 1020, ..ctx.clone() };
+        let (_, ev2) = damage_mob(&mut z, 220.0,
+            Some(TargetRef::Player(1)), "melee", None, &ctx2, None);
+        assert!(z.armor[0].is_none(),
+                "worn helmet breaks at max durability");
+        assert!(ev2.iter().any(|e| matches!(e,
+            EntityEvent::MobEquipmentDirty { id }
+                if *id == z.runtime_id)));
+        let stack = mob_gear_stack("minecraft:iron_sword", 7,
+            &[("minecraft:sharpness".into(), 2)]);
+        assert!(stack.nbt.is_some(),
+                "gear NBT carries Damage/enchantments");
+        assert!(mob_gear_stack("minecraft:iron_sword", 0, &[])
+            .nbt.is_none());
+        let id = z.runtime_id;
+        z.tags.insert("velors:picked_up_loot".into());
+        let ev3 = kill_mob(&mut z, None, "melee", &ctx);
+        let dropped = ev3.iter().find_map(|e| match e {
+            EntityEvent::MobDropItem { mob_id, name, nbt, .. }
+                if *mob_id == id && name == "minecraft:iron_sword" =>
+            {
+                Some(nbt.clone())
+            }
+            _ => None,
+        });
+        assert!(dropped.is_some_and(|n| n.is_some()),
+                "picked-up gear drops with tracked NBT: {ev3:?}");
     }
 
     #[test]

@@ -3219,6 +3219,25 @@ impl World {
         self.block(x, y, z, dim).0
     }
 
+    /// Block name only when already known (edit overlay or cached
+    /// chunk); never generates an uncached chunk. Entity AI and
+    /// pathfinding read through this: a mob near an unloaded chunk
+    /// border must not force synchronous worldgen on the tick
+    /// thread (matches `block_runtime_if_cached` / the per-tick
+    /// pressure-plate scans).
+    pub fn block_name_if_cached(&self, x: i32, y: i32, z: i32,
+                                dim: i32) -> String {
+        let Some(runtime) =
+            self.block_runtime_if_cached(x, y, z, dim)
+        else {
+            return "minecraft:air".into();
+        };
+        registry().by_hash.get(&runtime)
+            .map(|(n, _)| n.clone())
+            .or_else(|| multiprotocol::original_name_for_hash(runtime))
+            .unwrap_or_else(|| "minecraft:air".into())
+    }
+
     /// Suffix check on the block name without cloning it
     /// and without generating an uncached chunk (per-tick
     /// scans like pressure plates must stay cheap; an
@@ -4671,19 +4690,20 @@ mod checkerboard_server_tests {
 
 impl BlockAccess for World {
     fn block_name(&self, x: i32, y: i32, z: i32, dimension: i32) -> Cow<'_, str> {
-        Cow::Owned(self.block_name(x, y, z, dimension))
+        Cow::Owned(self.block_name_if_cached(x, y, z, dimension))
     }
     /// Runtime/state seam (entities `BlockAccess` doc): the
     /// world already knows the canonical runtime id for every
-    /// cell (edits overlay first, then the chunk palette), so
-    /// forward it verbatim. `Some` here only means "this is
-    /// the stored hash"; whether that hash decodes to a known
-    /// canonical state is `block_state`/`block_props`'
-    /// question, and an undecodable hash stays unknown there
-    /// -- never a guessed default state.
+    /// loaded cell (edits overlay first, then the cached chunk
+    /// palette); uncached chunks read as unknown instead of
+    /// generating. `Some` here only means "this is the stored
+    /// hash"; whether that hash decodes to a known canonical
+    /// state is `block_state`/`block_props`' question, and an
+    /// undecodable hash stays unknown there -- never a guessed
+    /// default state.
     fn block_runtime(&self, x: i32, y: i32, z: i32,
                      dimension: i32) -> Option<i32> {
-        Some(World::block_runtime(self, x, y, z, dimension))
+        self.block_runtime_if_cached(x, y, z, dimension)
     }
     fn surface_height(&self, x: i32, z: i32, dimension: i32) -> i32 {
         World::surface_height(self, x, z, dimension)
@@ -9581,7 +9601,11 @@ struct MobItemSnap {
     short: String,
     dim: i32,
     held: Option<String>,
+    held_damage: i64,
+    held_enchants: Vec<(String, i32)>,
     armor: [Option<String>; 4],
+    armor_damage: [i64; 4],
+    armor_enchants: [Vec<(String, i32)>; 4],
     offhand: Option<(String, u32)>,
     piglin_inv: Vec<(String, u32)>,
     pocket_item: Option<String>,
@@ -9604,7 +9628,11 @@ impl MobItemSnap {
             short: m.short.clone(),
             dim: m.dimension,
             held: m.held_item.clone(),
+            held_damage: m.held_item_damage,
+            held_enchants: m.held_item_enchants.clone(),
             armor: m.armor.clone(),
+            armor_damage: m.armor_damage,
+            armor_enchants: m.armor_enchants.clone(),
             offhand: m.piglin.offhand.clone(),
             piglin_inv: m.piglin.inventory.clone(),
             pocket_item: m.passive.allay.pocket_item.clone(),
@@ -9623,7 +9651,11 @@ impl MobItemSnap {
 
     fn restore(&self, m: &mut Mob) {
         m.held_item = self.held.clone();
+        m.held_item_damage = self.held_damage;
+        m.held_item_enchants = self.held_enchants.clone();
         m.armor = self.armor.clone();
+        m.armor_damage = self.armor_damage;
+        m.armor_enchants = self.armor_enchants.clone();
         m.piglin.offhand = self.offhand.clone();
         m.piglin.inventory = self.piglin_inv.clone();
         m.passive.allay.pocket_item = self.pocket_item.clone();
@@ -19241,15 +19273,20 @@ impl Game {
                     held_item: m.held_item.as_ref().map(|name| {
                         ItemRecord {
                             name: name.clone(), count: 1,
+                            damage: m.held_item_damage.max(0),
+                            enchants: m.held_item_enchants.clone(),
                             ..ItemRecord::default()
                         }
                     }),
-                    armor: m.armor.iter().map(|a| a.as_ref().map(|name| {
-                        ItemRecord {
-                            name: name.clone(), count: 1,
-                            ..ItemRecord::default()
-                        }
-                    })).collect(),
+                    armor: m.armor.iter().enumerate()
+                        .map(|(slot, a)| a.as_ref().map(|name| {
+                            ItemRecord {
+                                name: name.clone(), count: 1,
+                                damage: m.armor_damage[slot].max(0),
+                                enchants: m.armor_enchants[slot].clone(),
+                                ..ItemRecord::default()
+                            }
+                        })).collect(),
                     held_block: m.held_block.clone(),
                     xp_value: m.xp_value,
                     home: m.home,
@@ -19390,8 +19427,16 @@ impl Game {
             mob.jump_strength = record.jump_strength;
             mob.held_item = record.held_item.as_ref()
                 .map(|i| i.name.clone());
+            mob.held_item_damage = record.held_item.as_ref()
+                .map(|i| i.damage.max(0)).unwrap_or(0);
+            mob.held_item_enchants = record.held_item.as_ref()
+                .map(|i| i.enchants.clone()).unwrap_or_default();
             for (i, armor) in record.armor.iter().enumerate().take(4) {
                 mob.armor[i] = armor.as_ref().map(|a| a.name.clone());
+                mob.armor_damage[i] = armor.as_ref()
+                    .map(|a| a.damage.max(0)).unwrap_or(0);
+                mob.armor_enchants[i] = armor.as_ref()
+                    .map(|a| a.enchants.clone()).unwrap_or_default();
             }
             mob.held_block = record.held_block.clone();
             mob.xp_value = record.xp_value;
@@ -19493,6 +19538,10 @@ impl Game {
                 }
             }
         }
+        // Restored equipment can differ from the spawn-rolled
+        // defaults (saved names/damage/enchantments): refresh
+        // equipment for seers after the override.
+        self.broadcast_mob_equipment(id, dim);
         id
     }
 
@@ -63714,6 +63763,15 @@ impl Game {
                     }
                 }
             }
+            EntityEvent::MobEquipmentDirty { id } => {
+                for dim in 0..3 {
+                    if self.dims[dim_idx(dim)].find_mob(id).is_some()
+                    {
+                        self.broadcast_mob_equipment(id, dim);
+                        break;
+                    }
+                }
+            }
             EntityEvent::ActorEvent { id, event, data } => {
                 // SERVER_READY_EMIT_SITES ElderGuardianCurse:
                 // entities pushes ActorEvent 35 on each
@@ -64232,6 +64290,7 @@ impl Game {
                 pickup_delay,
                 dimension,
                 cause,
+                nbt,
             } => {
                 // Lane29 entity.drop_item (death loot /
                 // guaranteed held+pocket): before gate,
@@ -64243,10 +64302,16 @@ impl Game {
                             mob_id, &kind, &name, count,
                             dimension, position, &cause)
                     {
+                        let mut stack = ItemStack::new(
+                            final_item.clone(),
+                            final_count, 0);
+                        // A plugin item rewrite spawns plain
+                        // (the NBT belonged to the old item).
+                        if final_item == name {
+                            stack.nbt = nbt;
+                        }
                         self.spawn_item_entity(
-                            ItemStack::new(
-                                final_item.clone(),
-                                final_count, 0),
+                            stack,
                             position,
                             velocity,
                             pickup_delay,

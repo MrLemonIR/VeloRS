@@ -3195,11 +3195,11 @@ pub fn looting_rare_chance(base: f64, level: i32) -> f64 {
     }
 }
 
-/// Naturally-spawned equipment drop chance: 8.5% + 1%/Looting
-/// level, clamped to a probability (an absurd command level
-/// is a guaranteed drop, not a chance above 1).
+/// Naturally-spawned equipment drop chance: Bedrock's 25% +
+/// 1%/Looting level, clamped to a probability (an absurd command
+/// level is a guaranteed drop, not a chance above 1).
 pub fn equipment_drop_chance(looting_level: i32) -> f64 {
-    (0.085 + looting_chance_bonus(looting_level)).clamp(0.0, 1.0)
+    (0.25 + looting_chance_bonus(looting_level)).clamp(0.0, 1.0)
 }
 
 /// Is a DropDef-style entry "rare" (chance-scaled by Looting)
@@ -4412,8 +4412,8 @@ mod tests_072_looting {
         assert_eq!(looting_bonus_count(3, 0.99), 3);
         assert_eq!(looting_bonus_count(3, 0.5), 2);
         assert!((looting_rare_chance(0.025, 3) - 0.055).abs() < 1e-9);
-        assert!((equipment_drop_chance(0) - 0.085).abs() < 1e-9);
-        assert!((equipment_drop_chance(3) - 0.115).abs() < 1e-9);
+        assert!((equipment_drop_chance(0) - 0.25).abs() < 1e-9);
+        assert!((equipment_drop_chance(3) - 0.28).abs() < 1e-9);
         assert!(looting_is_rare(0.025));
         assert!(!looting_is_rare(1.0));
     }
@@ -8126,8 +8126,8 @@ mod tests_bh_wave2_combat_looting_efficiency {
         // equipment_drops +0.01/level, f32-evaluated.
         assert!((looting_rare_chance(0.025, 3) - 0.055).abs() < 1e-6);
         assert_eq!(looting_rare_chance(0.025, 0), 0.025);
-        assert!((equipment_drop_chance(3) - 0.115).abs() < 1e-6);
-        assert_eq!(equipment_drop_chance(0), 0.085);
+        assert!((equipment_drop_chance(3) - 0.28).abs() < 1e-6);
+        assert_eq!(equipment_drop_chance(0), 0.25);
         // Bedrock uniform count, unchanged distribution.
         assert_eq!(looting_bonus_count(3, 0.0), 0);
         assert_eq!(looting_bonus_count(3, 0.5), 2);
@@ -10607,7 +10607,7 @@ mod tests_bh_roll_chance_sanitize {
         assert!((looting_rare_chance(0.025, 3) - 0.055).abs()
             < 1e-6);
         assert_eq!(equipment_drop_chance(i32::MAX), 1.0);
-        assert_eq!(equipment_drop_chance(-5), 0.085);
+        assert_eq!(equipment_drop_chance(-5), 0.25);
         // NaN routes into the clamp above, never raw to RNG.
         assert!(looting_is_rare(f64::NAN));
         assert!(looting_is_rare(0.025));

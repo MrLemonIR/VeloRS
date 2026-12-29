@@ -40,14 +40,22 @@ torches/lanterns and soul campfires.
 
 Equipment is rolled at spawn and sent with MobEquipment +
 MobArmourEquipment packets; worn armour reduces damage
-(4%/point, cap 80%, plus zombie-family natural armour 2), a
-helmet prevents daylight burning, and each piece drops with
-8.5% chance on a player kill.
+(4%/point, cap 80%, plus zombie-family natural armour 2) and
+takes durability damage on hits like a player's (pre-reduction
+`max(1, floor(amount / 4))` per piece, Unbreaking rolled per
+point, netherite exempt from magma/hot-floor wear). A broken
+piece leaves the slot and refreshes equipment for seers. A worn
+helmet prevents daylight burning but has a 50% chance per
+eligible tick to lose 1 durability (breaking exposes the mob to
+burning). Naturally spawned gear drops at 25% + 1%/Looting on a
+player-credited kill (vexes never drop it), carrying tracked
+damage/enchantments; picked-up gear keeps its accumulated
+damage and enchantments and always drops.
 
 | Mob | Weapon | Armour |
 | --- | --- | --- |
 | Skeleton / stray | bow, always | 0% easy / 7.5% normal / 15% hard |
-| Zombie / husk | iron sword or shovel 1% (5% hard) | same as skeleton |
+| Zombie / husk | iron sword 25% / shovel 75% of the 1% (5% hard) roll | same as skeleton |
 | Drowned | trident 6.25%, else zombie roll | same |
 | Piglin | golden sword / crossbow 50/50 | each golden piece 10% |
 | Wither skeleton | stone sword | — |
@@ -82,15 +90,26 @@ despawn.
 ## Known approximations
 
 - No regional difficulty: normal armour chance uses the 7.5%
-  midpoint of vanilla's 0–15% range, hard uses the 15% maximum.
-- Helmet daylight protection costs no durability.
-- The witch's held potion is not shown; equipment enchantments
-  are not rolled; can-pick-up-loot is rolled but pickup
-  behaviour is not implemented yet.
-- Pillagers spawn via `/summon` only (no patrols/raids yet).
+  midpoint of vanilla's 0–15% range, hard uses the 15% maximum;
+  spawn-time equipment enchantment rolls are not implemented
+  (enchantments on picked-up gear are tracked and preserved).
+- Natural gear drops use the Bedrock 25% + 1%/Looting chance,
+  but the exact Bedrock random drop-durability roll is not
+  implemented: untouched gear drops at its tracked damage
+  instead of rolling a random damage value. Mob conversion
+  equipment transfers (100% drop guarantee on husk/zombie/drowned
+  conversion) are not modelled.
+- The witch's held potion and splash potion display are sent in
+  equipment packets; can-pick-up-loot and pickup/drop behaviour
+  run through the Velors mob-looting bridge.
+- Pillager patrol spawning and raid wiring exist in their
+  dedicated module; this document does not expand them.
 - Spawn light, daylight exposure and daylight detectors read the real
   sky/block light cache (`LightCache`, local BFS light approximation);
   places outside its model (roofs beyond the 15-block box margin,
   shape-aware opacity) still approximate.
+- Entity AI and pathfinding block reads are cached-only: an
+  unloaded chunk reads as air/unknown instead of forcing
+  synchronous worldgen on the tick thread.
 - Bedrock population caps are approximated by category caps.
 - Drowned swim by floating + melee pathing, not true swimming.
