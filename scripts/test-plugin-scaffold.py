@@ -13,7 +13,17 @@ module.loader.exec_module(scaffold)
 
 class ScaffoldTest(unittest.TestCase):
     def test_all_languages(self):
-        expected = {"php": ("main.php", "Velors.php"), "python": ("main.py", "velors.py"),
+        expected = {"php": ("main.php", "Velors.php", "lib/velors/php-sdk/autoload.php",
+                            "lib/velors/php-sdk/src/Plugin/PluginBase.php",
+                            "lib/velors/php-sdk/src/Attributes/On.php",
+                            "lib/velors/php-sdk/src/Attributes/Command.php",
+                            "lib/velors/php-sdk/src/Player/Player.php",
+                            "lib/velors/php-sdk/src/World/World.php",
+                            "lib/velors/php-sdk/src/Inventory/Inventory.php",
+                            "lib/velors/php-sdk/src/Event/Event.php",
+                            "lib/velors/php-sdk/src/Logging/Logger.php",
+                            "lib/velors/php-sdk/src/Scheduling/Scheduler.php"),
+                    "python": ("main.py", "velors.py"),
                     "go": ("main.go", "sdk/go/velors.go"), "rust": ("src/lib.rs", "sdk/rust/src/lib.rs")}
         with tempfile.TemporaryDirectory() as temp:
             for lang, files in expected.items():
@@ -25,6 +35,9 @@ class ScaffoldTest(unittest.TestCase):
                 self.assertEqual(manifest["commands"][0]["permission"], f"{plugin_id}.use")
                 self.assertTrue(all((folder / f).is_file() for f in files))
                 self.assertTrue((folder / "README.md").is_file())
+                if lang == "php":
+                    self.assertTrue((folder / "lib/velors/php-sdk/src").is_dir())
+                    self.assertFalse((folder / "src").exists())
                 with self.assertRaises(FileExistsError):
                     scaffold.create_plugin(plugin_id, lang, temp, "linux")
             with self.assertRaises(ValueError):

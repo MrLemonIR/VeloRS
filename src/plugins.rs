@@ -6471,8 +6471,8 @@ fn spawn_subprocess(m: &Manifest, dir: &Path,
         match ext.as_str() {
             "py" => vec![python_exe(), m.entry.clone()],
             "php" => {
-                // Single-file PHP finds the materialised SDK
-                // in its data folder via include_path
+                // Single-file PHP finds the modular SDK
+                // bootstrap in its plugin folder via include_path
                 // (`require 'Velors.php'`).
                 if source_file.is_some() {
                     vec!["php".into(), "-d".into(),
@@ -16582,13 +16582,30 @@ pub fn parse_typed_args(
 }
 
 /// Embedded script SDKs, materialised into a single-file
-/// script plugin's data folder so the one dropped file can
+/// script plugin's folder so the one dropped file can
 /// `from velors import Plugin` / `require 'Velors.php'`
-/// without a bundled SDK copy beside it.
+/// without a bundled SDK copy beside it. PHP gets its complete
+/// modular PSR-4 directory tree, not a flattened source file.
 const PYTHON_PLUGIN_SDK: &str =
     include_str!("../sdk/python/velors.py");
-const PHP_PLUGIN_SDK: &str =
-    include_str!("../sdk/php/Velors.php");
+
+/// The PHP SDK is source-organised (PSR-4), so single-file
+/// plugins receive the same modular layout in their plugin folder.
+/// Keep this list explicit: every shipped SDK file is embedded
+/// into the server binary and refreshed as a server-managed file.
+const PHP_PLUGIN_SDK_FILES: &[(&str, &str)] = &[
+    ("Velors.php", include_str!("../sdk/php/Velors.php")),
+    ("lib/velors/php-sdk/autoload.php", include_str!("../sdk/php/autoload.php")),
+    ("lib/velors/php-sdk/src/Attributes/On.php", include_str!("../sdk/php/src/Attributes/On.php")),
+    ("lib/velors/php-sdk/src/Attributes/Command.php", include_str!("../sdk/php/src/Attributes/Command.php")),
+    ("lib/velors/php-sdk/src/Player/Player.php", include_str!("../sdk/php/src/Player/Player.php")),
+    ("lib/velors/php-sdk/src/World/World.php", include_str!("../sdk/php/src/World/World.php")),
+    ("lib/velors/php-sdk/src/Inventory/Inventory.php", include_str!("../sdk/php/src/Inventory/Inventory.php")),
+    ("lib/velors/php-sdk/src/Event/Event.php", include_str!("../sdk/php/src/Event/Event.php")),
+    ("lib/velors/php-sdk/src/Logging/Logger.php", include_str!("../sdk/php/src/Logging/Logger.php")),
+    ("lib/velors/php-sdk/src/Scheduling/Scheduler.php", include_str!("../sdk/php/src/Scheduling/Scheduler.php")),
+    ("lib/velors/php-sdk/src/Plugin/PluginBase.php", include_str!("../sdk/php/src/Plugin/PluginBase.php")),
+];
 
 /// Create/refresh a plugin's folder on load, for every plugin
 /// form: the folder itself, `data/`, `config.toml` (embedded
@@ -16596,7 +16613,7 @@ const PHP_PLUGIN_SDK: &str =
 /// last; an existing user config is never overwritten — new
 /// default keys are merged in with a `config.toml.bak`
 /// backup), declared `default_files` (extracted only when
-/// missing), and the script SDK copy for single-file
+/// missing), and the script SDK files for single-file
 /// Python/PHP plugins. All writes are no-follow inside the
 /// plugin folder: a planted link cannot redirect them out.
 fn materialize_plugin_data(
@@ -16688,29 +16705,69 @@ fn materialize_plugin_data(
                  file {}: {}", id, rel, e));
         }
     }
-    // Single-file Python/PHP: drop the SDK into the data
+    // Single-file Python/PHP: drop the SDK into the plugin
     // folder (the subprocess cwd / PYTHONPATH / include_path
-    // point there). A server-managed copy is refreshed when
-    // the SDK changes; a file the user replaced with their
-    // own is left alone.
+    // point there). Server-managed files are refreshed when
+    // the SDK changes; files without our marker are left alone.
     if let Some(source) = source_file {
-        let sdk = match file_ext_lower(source).as_str() {
-            "py" => Some(("velors.py", PYTHON_PLUGIN_SDK)),
-            "php" => Some(("Velors.php", PHP_PLUGIN_SDK)),
-            _ => None,
-        };
-        if let Some((name, sdk_text)) = sdk {
-            let target = dir.join(name);
-            let existing = std::fs::read_to_string(&target).ok();
-            let write = match &existing {
-                None => true,
-                Some(text) => text != sdk_text
-                    && text.contains("velors Plugin SDK"),
-            };
-            if write {
-                let _ = velors_core::no_follow::write_in(
-                    &target, sdk_text.as_bytes(), false, dir);
+        match file_ext_lower(source).as_str() {
+            "py" => {
+                let target = dir.join("velors.py");
+                let existing = std::fs::read_to_string(&target).ok();
+                let write = match &existing {
+                    None => true,
+                    Some(text) => text != PYTHON_PLUGIN_SDK
+                        && text.contains("velors Plugin SDK"),
+                };
+                if write {
+                    let _ = velors_core::no_follow::write_in(
+                        &target, PYTHON_PLUGIN_SDK.as_bytes(), false, dir);
+                }
             }
+            "php" => {
+                for &(relative, sdk_text) in PHP_PLUGIN_SDK_FILES {
+                    let target = dir.join(relative);
+                    let existing = {
+                        let mut options = std::fs::OpenOptions::new();
+                        options.read(true);
+                        velors_core::no_follow::open(&options, &target)
+                            .and_then(|mut file| {
+                                use std::io::Read;
+                                let mut text = String::new();
+                                file.read_to_string(&mut text)
+                                    .map(|_| text)
+                            })
+                            .ok()
+                    };
+                    let write = match &existing {
+                        None => true,
+                        Some(text) => text != sdk_text
+                            && text.contains("velors Plugin SDK"),
+                    };
+                    if !write {
+                        continue;
+                    }
+
+                    let parent_parts: Vec<&str> = relative
+                        .rsplit_once('/')
+                        .map(|(parent, _)| parent.split('/').collect())
+                        .unwrap_or_default();
+                    if let Err(error) = ensure_dir_below(dir, &parent_parts) {
+                        log_line(format!(
+                            "[plugins] [!] {}: cannot prepare PHP SDK path {}: {}",
+                            id, relative, error));
+                        continue;
+                    }
+                    if let Err(error) = velors_core::no_follow::write_in(
+                        &target, sdk_text.as_bytes(), false, dir)
+                    {
+                        log_line(format!(
+                            "[plugins] [!] {}: cannot write PHP SDK file {}: {}",
+                            id, relative, error));
+                    }
+                }
+            }
+            _ => {}
         }
     }
 }

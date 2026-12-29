@@ -54,11 +54,17 @@ player_read = true
 ''')
     build = "No compilation required."
     if language == "php":
-        shutil.copyfile(ROOT / "sdk/php/Velors.php", folder / "Velors.php")
+        php_sdk = ROOT / "sdk/php"
+        sdk_target = folder / "lib/velors/php-sdk"
+        sdk_target.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(php_sdk / "Velors.php", folder / "Velors.php")
+        shutil.copyfile(php_sdk / "autoload.php", sdk_target / "autoload.php")
+        shutil.copytree(php_sdk / "src", sdk_target / "src")
         write(folder / "main.php", f'''<?php
 declare(strict_types=1);
 require __DIR__ . '/Velors.php';
-use Velors\\{{PluginBase, On, Command}};
+use Velors\\Attributes\\{{On, Command}};
+use Velors\\Plugin\\PluginBase;
 
 final class Starter extends PluginBase {{
     #[On("player.join", phase: "after")]

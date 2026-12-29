@@ -1,10 +1,11 @@
 <?php
 declare(strict_types=1);
 // Hello plugin (PHP) — copy this folder into plugins/ to enable.
-// Velors.php is the SDK; copy it alongside main.php (docs/PLUGINS.md).
+// Copy this whole folder; the modular SDK bootstrap and src/ tree are included.
 require __DIR__ . '/Velors.php';
 
-use Velors\{PluginBase, On, Command};
+use Velors\Attributes\{On, Command};
+use Velors\Plugin\PluginBase;
 
 final class Hello extends PluginBase {
     public function onEnable(): void {
