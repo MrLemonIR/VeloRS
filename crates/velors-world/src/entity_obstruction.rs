@@ -1,5 +1,14 @@
-//! Entity obstruction against a voxel shape. Entity storage, lifecycle and
-//! vehicle-tree maintenance supply the immutable candidate snapshots here.
+//! Entity obstruction against a voxel shape, for block placement. Entity
+//! storage and lifecycle supply the immutable candidate snapshots here.
+//!
+//! Placement semantics (vanilla `CollisionContext.placement(player)` +
+//! `Level.isUnobstructed(state, pos, context)`, harmonized to Bedrock):
+//! NO entity is excluded from the query — not the placer, not a fellow
+//! passenger of the placer's vehicle, not the vehicle itself. A block
+//! whose collision shape overlaps any of them is refused, which is what
+//! stops a player placing a block inside their own hitbox and suffocating.
+//! (The movement-collision query is the one that excludes the moving
+//! entity; reusing that exclusion here was the self-placement bug.)
 //!
 //! Wiring: [`EntityIdentity`] is used across collision/movement/ray and
 //! gameplay/client crates. The obstruction query ([`is_unobstructed`] with
@@ -18,11 +27,6 @@ pub struct EntityIdentity(pub u64);
 #[derive(Clone, Copy, Debug)]
 pub struct ObstructionEntity {
     pub identity: EntityIdentity,
-    /// Root of this entity's vehicle tree (`Entity.getRootVehicle`): the
-    /// entity itself when it rides nothing. Never a shared sentinel for
-    /// "not riding" — two unrelated entities reporting the same root are
-    /// treated as passengers of one vehicle and exempt each other.
-    pub root_vehicle: EntityIdentity,
     pub bounds: Aabb,
     pub removed: bool,
     pub spectator: bool,
@@ -113,10 +117,11 @@ pub fn bedrock_blocks_building(short: &str, living: bool, vehicle: bool) -> bool
 pub trait EntityObstructionWorld {
     type Error;
     /// Preserve native query order. Implementations may return a broad-phase
-    /// superset: exclusion, spectator and exact AABB filters are enforced below.
+    /// superset: spectator and exact AABB filters are enforced below. The
+    /// placer is part of the candidate set like every other entity —
+    /// placement excludes nobody (see the module doc).
     fn obstruction_candidates(
         &mut self,
-        excluded: Option<EntityIdentity>,
         bounds: Aabb,
     ) -> Result<Vec<ObstructionEntity>, Self::Error>;
 }
@@ -168,30 +173,27 @@ pub(crate) fn shape_meets_box(shape: &VoxelShape, bounds: Aabb) -> Result<bool, 
     shape.join_is_not_empty(&other, ShapeOp::AND)
 }
 
+/// Whether a block with collision `shape` may be placed: no
+/// building-blocking entity's AABB shares volume with the shape.
+/// Touching a face is not sharing volume, so jump-placing under
+/// your feet and placing flush against your hitbox edge stay legal,
+/// exactly as vanilla's strict AABB intersection answers.
 pub fn is_unobstructed<W: EntityObstructionWorld>(
     world: &mut W,
-    excluded: Option<&ObstructionEntity>,
     shape: &VoxelShape,
 ) -> Result<bool, ObstructionError<W::Error>> {
     let Some(bounds) = shape.bounds() else {
         return Ok(true);
     };
     let candidates = world
-        .obstruction_candidates(excluded.map(|e| e.identity), bounds)
+        .obstruction_candidates(bounds)
         .map_err(ObstructionError::World)?;
-    let excluded_identity = excluded.map(|e| e.identity);
-    let excluded_root_vehicle = excluded.map(|e| e.root_vehicle);
     for entity in candidates {
-        // Cheap flag/identity filters first, so broad-phase extras
-        // (items, spectators, fellow passengers) never pay for the
-        // AABB test. The skip set is unchanged: every condition is
-        // side-effect free.
-        if entity.spectator
-            || entity.removed
-            || !entity.blocks_building
-            || excluded_identity == Some(entity.identity)
-            || excluded_root_vehicle == Some(entity.root_vehicle)
-        {
+        // Cheap flag filters first, so broad-phase extras (items,
+        // spectators) never pay for the AABB test. Nobody is
+        // excluded by identity: the placer obstructs their own
+        // placement like any other entity.
+        if entity.spectator || entity.removed || !entity.blocks_building {
             continue;
         }
         // `shape_meets_box` performs the bounds-intersection test
@@ -394,17 +396,15 @@ mod tests {
 
         fn obstruction_candidates(
             &mut self,
-            _excluded: Option<EntityIdentity>,
             _bounds: Aabb,
         ) -> Result<Vec<ObstructionEntity>, Self::Error> {
             Ok(self.0.clone())
         }
     }
 
-    fn entity(id: u64, root_vehicle: u64) -> ObstructionEntity {
+    fn entity(id: u64) -> ObstructionEntity {
         ObstructionEntity {
             identity: EntityIdentity(id),
-            root_vehicle: EntityIdentity(root_vehicle),
             bounds: Aabb::new(
                 Vec3::new(0.2, 0.0, 0.2),
                 Vec3::new(0.8, 1.8, 0.8),
@@ -416,46 +416,46 @@ mod tests {
     }
 
     #[test]
-    fn unobstructed_applies_velors_entity_filters() {
+    fn placement_excludes_nobody_not_even_the_placer() {
+        // Regression (self-placement suffocation): the placer
+        // standing in the target cell obstructs their own block,
+        // exactly like another player or a mob there. The old
+        // query excluded the placer and their vehicle's other
+        // passengers, so the block landed inside the placer.
         let shape = VoxelShape::block();
-        let placer = entity(1, 10);
-        let blocker = entity(2, 2);
+        let placer = entity(1);
         assert_eq!(
-            is_unobstructed(
-                &mut Candidates(vec![blocker]),
-                Some(&placer),
-                &shape,
-            ),
+            is_unobstructed(&mut Candidates(vec![placer]), &shape),
+            Ok(false)
+        );
+        // A fellow passenger / the vehicle itself is just another
+        // candidate: it obstructs too.
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![entity(6)]), &shape),
             Ok(false)
         );
 
-        // The placer, another passenger of the placer's root
-        // vehicle, spectators, removed entities and entities
-        // that do not block building never obstruct placement.
-        let mut spectator = entity(3, 3);
+        // Spectators, removed entities and entities that do not
+        // block building (items, projectiles, paintings) never
+        // obstruct placement.
+        let mut spectator = entity(3);
         spectator.spectator = true;
-        let mut removed = entity(4, 4);
+        let mut removed = entity(4);
         removed.removed = true;
-        let mut non_blocking = entity(5, 5);
+        let mut non_blocking = entity(5);
         non_blocking.blocks_building = false;
         assert_eq!(
             is_unobstructed(
-                &mut Candidates(vec![
-                    placer,
-                    entity(6, 10),
-                    spectator,
-                    removed,
-                    non_blocking,
-                ]),
-                Some(&placer),
+                &mut Candidates(vec![spectator, removed, non_blocking]),
                 &shape,
             ),
             Ok(true)
         );
+        // A no-collision block (torch, rail, one snow layer, ...)
+        // has an empty shape and places even inside the placer.
         assert_eq!(
             is_unobstructed(
-                &mut Candidates(vec![blocker]),
-                None,
+                &mut Candidates(vec![placer]),
                 &VoxelShape::empty(),
             ),
             Ok(true)
@@ -463,43 +463,85 @@ mod tests {
     }
 
     #[test]
-    fn broad_phase_extras_and_touching_faces_do_not_obstruct() {
+    fn jump_place_and_flush_edge_do_not_obstruct() {
         let shape = VoxelShape::block();
         // Returned by a broad-phase superset but outside the shape bounds.
-        let mut outside = entity(2, 2);
+        let mut outside = entity(2);
         outside.bounds = Aabb::new(Vec3::new(2.0, 0.0, 2.0), Vec3::new(2.8, 1.8, 2.8));
-        // Flush against the block face: zero-volume overlap, no obstruction.
-        let mut touching = entity(3, 3);
-        touching.bounds = Aabb::new(Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.8, 1.8, 0.8));
+        // Flush against the block's side face (hitbox edge exactly
+        // on the cell boundary): zero-volume overlap, no obstruction.
+        let mut touching = entity(3);
+        touching.bounds = Aabb::new(Vec3::new(1.0, 0.0, 0.2), Vec3::new(1.6, 1.8, 0.8));
+        // Jump-place: feet exactly on the placed block's top face.
+        let mut jumped = entity(4);
+        jumped.bounds = Aabb::new(Vec3::new(0.2, 1.0, 0.2), Vec3::new(0.8, 2.8, 0.8));
         assert_eq!(
-            is_unobstructed(&mut Candidates(vec![outside, touching]), None, &shape),
+            is_unobstructed(
+                &mut Candidates(vec![outside, touching, jumped]),
+                &shape,
+            ),
             Ok(true)
         );
-        // A passenger riding the placer itself shares the placer's root
-        // vehicle (the placer) and is exempt, like a fellow passenger.
-        let placer = entity(1, 1);
+        // A hair inside the edge, or feet a hair below the top
+        // face mid-jump, still shares volume and obstructs.
+        let mut edge_overlap = entity(5);
+        edge_overlap.bounds =
+            Aabb::new(Vec3::new(0.99, 0.0, 0.2), Vec3::new(1.59, 1.8, 0.8));
+        let mut low_jump = entity(6);
+        low_jump.bounds =
+            Aabb::new(Vec3::new(0.2, 0.99, 0.2), Vec3::new(0.8, 2.79, 0.8));
         assert_eq!(
-            is_unobstructed(&mut Candidates(vec![entity(4, 1)]), Some(&placer), &shape),
-            Ok(true)
+            is_unobstructed(&mut Candidates(vec![edge_overlap]), &shape),
+            Ok(false)
+        );
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![low_jump]), &shape),
+            Ok(false)
         );
     }
 
-    struct Recording {
-        candidates: Vec<ObstructionEntity>,
-        seen_excluded: Option<Option<EntityIdentity>>,
-    }
-
-    impl EntityObstructionWorld for Recording {
-        type Error = &'static str;
-
-        fn obstruction_candidates(
-            &mut self,
-            excluded: Option<EntityIdentity>,
-            _bounds: Aabb,
-        ) -> Result<Vec<ObstructionEntity>, Self::Error> {
-            self.seen_excluded = Some(excluded);
-            Ok(self.candidates.clone())
-        }
+    #[test]
+    fn partial_shape_obstructs_only_where_its_boxes_are() {
+        // Bottom slab in the feet cell: the placer's legs share
+        // volume with the slab box, so it is refused; standing on
+        // top of that slab (feet at its top face) it places.
+        let bottom_slab = VoxelShape::from_box(Aabb::new(
+            Vec3::new(0.0, 0.0, 0.0),
+            Vec3::new(1.0, 0.5, 1.0),
+        ))
+        .unwrap();
+        let in_cell = entity(1);
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![in_cell]), &bottom_slab),
+            Ok(false)
+        );
+        let mut on_slab = entity(2);
+        on_slab.bounds =
+            Aabb::new(Vec3::new(0.2, 0.5, 0.2), Vec3::new(0.8, 2.3, 0.8));
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![on_slab]), &bottom_slab),
+            Ok(true)
+        );
+        // Top slab in the head cell of a player standing in the
+        // cell below it: shape y 1.5..2.0 against a 1.8-tall
+        // hitbox shares volume; a sneaking (1.5) hitbox only
+        // touches it.
+        let top_slab = VoxelShape::from_box(Aabb::new(
+            Vec3::new(0.0, 1.5, 0.0),
+            Vec3::new(1.0, 2.0, 1.0),
+        ))
+        .unwrap();
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![in_cell]), &top_slab),
+            Ok(false)
+        );
+        let mut sneaking = entity(3);
+        sneaking.bounds =
+            Aabb::new(Vec3::new(0.2, 0.0, 0.2), Vec3::new(0.8, 1.5, 0.8));
+        assert_eq!(
+            is_unobstructed(&mut Candidates(vec![sneaking]), &top_slab),
+            Ok(true)
+        );
     }
 
     struct Failing;
@@ -509,7 +551,6 @@ mod tests {
 
         fn obstruction_candidates(
             &mut self,
-            _excluded: Option<EntityIdentity>,
             _bounds: Aabb,
         ) -> Result<Vec<ObstructionEntity>, Self::Error> {
             Err("snapshot unavailable")
@@ -517,23 +558,16 @@ mod tests {
     }
 
     #[test]
-    fn excluded_identity_reaches_the_query_and_world_errors_propagate() {
+    fn world_errors_propagate_and_empty_shape_short_circuits() {
         let shape = VoxelShape::block();
-        let placer = entity(7, 7);
-        let mut world = Recording {
-            candidates: vec![entity(8, 8)],
-            seen_excluded: None,
-        };
-        assert_eq!(is_unobstructed(&mut world, Some(&placer), &shape), Ok(false));
-        assert_eq!(world.seen_excluded, Some(Some(EntityIdentity(7))));
         // A failed snapshot is an error, never silently "unobstructed".
         assert_eq!(
-            is_unobstructed(&mut Failing, None, &shape),
+            is_unobstructed(&mut Failing, &shape),
             Err(ObstructionError::World("snapshot unavailable"))
         );
         // An empty shape short-circuits before querying the world at all.
         assert_eq!(
-            is_unobstructed(&mut Failing, None, &VoxelShape::empty()),
+            is_unobstructed(&mut Failing, &VoxelShape::empty()),
             Ok(true)
         );
     }
@@ -551,31 +585,30 @@ mod tests {
         let shape =
             VoxelShape::from_grid([axis.clone(), axis, vec![0.0, 1.0]], &occupied).unwrap();
 
-        let mut blocker = entity(2, 2);
+        let mut blocker = entity(2);
         blocker.bounds = Aabb::new(Vec3::new(0.0, 0.0, 0.25), Vec3::new(1.0, 1.0, 0.75));
         assert_eq!(
-            is_unobstructed(&mut Candidates(vec![blocker]), None, &shape),
+            is_unobstructed(&mut Candidates(vec![blocker]), &shape),
             Err(ObstructionError::Shape(ShapeError::TooLarge))
         );
 
-        let mut non_blocking = entity(3, 3);
+        let mut non_blocking = entity(3);
         non_blocking.bounds = blocker.bounds;
         non_blocking.blocks_building = false;
-        let mut spectator = entity(4, 4);
+        let mut spectator = entity(4);
         spectator.bounds = blocker.bounds;
         spectator.spectator = true;
-        let mut removed = entity(5, 5);
+        let mut removed = entity(5);
         removed.bounds = blocker.bounds;
         removed.removed = true;
         // A real blocker, but outside the shape bounds: the
         // intersection test inside `shape_meets_box` rejects it
         // before the join, so it cannot error either.
-        let mut outside = entity(6, 6);
+        let mut outside = entity(6);
         outside.bounds = Aabb::new(Vec3::new(2.0, 0.0, 2.0), Vec3::new(3.0, 1.0, 3.0));
         assert_eq!(
             is_unobstructed(
                 &mut Candidates(vec![non_blocking, spectator, removed, outside]),
-                None,
                 &shape,
             ),
             Ok(true)
@@ -610,10 +643,10 @@ mod tests {
         let shape = VoxelShape::from_grid([axis.clone(), axis, vec![0.0, 1.0]], &occupied).unwrap();
         let middle = Aabb::new(Vec3::new(0.25, 0.25, 0.25), Vec3::new(0.75, 0.75, 0.75));
         assert_eq!(shape_meets_box(&shape, middle), Ok(false));
-        let mut blocker = entity(2, 2);
+        let mut blocker = entity(2);
         blocker.bounds = middle;
         assert_eq!(
-            is_unobstructed(&mut Candidates(vec![blocker]), None, &shape),
+            is_unobstructed(&mut Candidates(vec![blocker]), &shape),
             Ok(true)
         );
     }

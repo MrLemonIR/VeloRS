@@ -795,6 +795,31 @@ pub struct Player {
     /// on death and once the respawn completes. Transient only
     /// (never persisted).
     pub pending_respawn: Option<(Vec3, i32)>,
+    /// Death-screen handshake watchdog (respawn ghost fix):
+    /// while dead, the server re-sends the current handshake
+    /// leg (Respawn state 0 before the button click, state 1
+    /// after it) a bounded number of times, because the first
+    /// copy can land on a join/dimension loading screen and be
+    /// discarded by the client, leaving no respawn button and
+    /// a ghost player that needs leave/join. `respawn_ready_sent`
+    /// records which leg the client is on. Transient only.
+    pub respawn_resync_at: Option<Instant>,
+    pub respawn_resyncs_left: u8,
+    pub respawn_ready_sent: bool,
+    /// Delayed post-respawn model refresh: the immediate
+    /// PlayerList/PlayerSkin refresh races the respawn loading
+    /// screen and can be discarded, leaving the player
+    /// modelless. The server re-sends it (self + seers) once
+    /// this instant passes, after the loading screen clears.
+    pub model_refresh_at: Option<Instant>,
+    /// A ChangeDimension batch was sent but its PLAYER_SPAWN
+    /// spawn-ack step has not run yet. Death cancels the
+    /// stagger plan (`clear_death_transients`), so without
+    /// this flag a same-dimension respawn never re-arms the
+    /// plan: PLAYER_SPAWN never arrives, the session heavy
+    /// gate stays in awaiting-spawn forever and every
+    /// PlayerList/PlayerSkin (the model) is held indefinitely.
+    pub dim_spawn_ack_owed: bool,
     /// effect name -> (amplifier, ticks left)
     pub effects: HashMap<String, (i32, i64)>,
     pub tags: HashSet<String>,
@@ -856,6 +881,11 @@ pub struct Player {
     /// Shield raised (use-item with shield held/offhand).
     pub blocking: bool,
     pub bow_draw_tick: Option<u64>,
+    /// Trident charge start tick (release >=10t throws).
+    pub trident_draw_tick: Option<u64>,
+    /// Loaded crossbow ammo (name, meta); vanilla keeps it
+    /// in the stack, server state mirrors it for firing.
+    pub crossbow_loaded: Option<(String, i16)>,
     /// Riptide trident spin: tick at which the SPIN_ATTACK
     /// pose flag (bit 56) should clear and re-broadcast.
     pub riptide_spin_until: Option<u64>,
@@ -1145,6 +1175,11 @@ impl Player {
             spawnpoint_dimension: 0,
             spawnpoint_kind: 0,
             pending_respawn: None,
+            respawn_resync_at: None,
+            respawn_resyncs_left: 0,
+            respawn_ready_sent: false,
+            model_refresh_at: None,
+            dim_spawn_ack_owed: false,
             effects: HashMap::new(),
             tags: HashSet::new(),
             team: None,
@@ -1181,6 +1216,8 @@ impl Player {
             eating: None,
             blocking: false,
             bow_draw_tick: None,
+            trident_draw_tick: None,
+            crossbow_loaded: None,
             riptide_spin_until: None,
             fishing: None,
             regen_timer: 0,
@@ -1484,6 +1521,7 @@ impl Player {
             self.clear_blocking();
             self.eating = None;
             self.bow_draw_tick = None;
+            self.trident_draw_tick = None;
             self.fishing = None;
             self.break_target = None;
             self.break_progress = 0.0;
@@ -1988,6 +2026,7 @@ impl Player {
         v.spawned = self.spawned;
         v.held_item = self.held_name();
         v.held_enchants = self.inv.held_enchantments();
+        v.fall_distance = self.fall_distance as f64;
         // Velors AttackRange: the held stack's component out of
         // its Bedrock NBT root (None = no/invalid component, the
         // melee gate then uses the Bedrock fallback reach).
@@ -2971,6 +3010,7 @@ impl Player {
         }
         self.clear_blocking();
         self.bow_draw_tick = None;
+        self.trident_draw_tick = None;
         self.eating = Some((item_name.to_string(), finish_tick));
         self.eating_state()
     }
@@ -3290,6 +3330,7 @@ impl Player {
         // returns above must not cancel an eat.
         self.eating = None;
         self.bow_draw_tick = None;
+        self.trident_draw_tick = None;
         self.blocking = true;
         self.blocking_hand = Some(hand);
     }
@@ -3857,6 +3898,7 @@ impl Player {
         self.clear_blocking();
         self.eating = None;
         self.bow_draw_tick = None;
+        self.trident_draw_tick = None;
         self.fishing = None;
         self.state.sprinting = false;
         self.state.sneaking = false;
@@ -4034,6 +4076,11 @@ impl Player {
     /// `dimension_change_pending` is deliberately untouched:
     /// it is the client's loading-screen ack state, cleared by
     /// the ack packets in server.rs, not by death.
+    /// `dim_spawn_ack_owed` is likewise kept: cancelling the
+    /// plan must not forget that PLAYER_SPAWN is still owed,
+    /// or a same-dimension respawn strands the client on the
+    /// loading screen with its model packets gated forever
+    /// (server.rs re-arms the plan on respawn when owed).
     fn clear_death_transients(&mut self) {
         self.break_fx_ticks = 0;
         self.last_attacked_block = None;
@@ -4053,6 +4100,11 @@ impl Player {
         self.dim_next_at = None;
         self.dim_started_at = None;
         self.dim_target = None;
+        // A fresh death/respawn re-arms its own handshake
+        // watchdog and model refresh in server.rs; a stale
+        // schedule from the previous life must not fire.
+        self.respawn_ready_sent = false;
+        self.model_refresh_at = None;
     }
 
     /// Death cleanup that does not depend on drops/respawn:
@@ -4076,6 +4128,7 @@ impl Player {
         // leaked through respawn and re-synced as stuck poses.
         self.eating = None;
         self.bow_draw_tick = None;
+        self.trident_draw_tick = None;
         self.fishing = None;
         self.break_target = None;
         self.break_progress = 0.0;
@@ -4149,6 +4202,7 @@ impl Player {
         self.portal_cooldown = 0;
         self.eating = None;
         self.bow_draw_tick = None;
+        self.trident_draw_tick = None;
         self.fishing = None;
         self.break_target = None;
         self.break_progress = 0.0;
@@ -12376,6 +12430,14 @@ mod tests_bh_lane17 {
         p.dim_started_at = Some(Instant::now());
         p.dim_target = Some((-1, (0.5, 64.0, 0.5), false));
         p.dimension_change_pending = true;
+        // Spawn ack still owed + stale respawn schedules:
+        // death cancels the plan/schedules but must keep
+        // the owed flag, or same-dimension respawn never
+        // re-arms PLAYER_SPAWN and the model packets stay
+        // gated forever (respawn ghost).
+        p.dim_spawn_ack_owed = true;
+        p.respawn_ready_sent = true;
+        p.model_refresh_at = Some(Instant::now());
         p.break_fx_ticks = 7;
         p.last_attacked_block = Some((1, 2, 3));
         p.absorption = 4.0;
@@ -12387,6 +12449,9 @@ mod tests_bh_lane17 {
             && p.dim_started_at.is_none());
         // Client ack state is not death's to clear.
         assert!(p.dimension_change_pending);
+        assert!(p.dim_spawn_ack_owed);
+        assert!(!p.respawn_ready_sent);
+        assert!(p.model_refresh_at.is_none());
         assert_eq!(p.break_fx_ticks, 0);
         assert!(p.last_attacked_block.is_none());
         assert_eq!(p.absorption, 0.0);
