@@ -885,7 +885,7 @@ pub struct Player {
     pub trident_draw_tick: Option<u64>,
     /// Loaded crossbow ammo (name, meta); vanilla keeps it
     /// in the stack, server state mirrors it for firing.
-    pub crossbow_loaded: Option<(String, i16)>,
+    pub crossbow_loaded: Option<(String, u32)>,
     /// Riptide trident spin: tick at which the SPIN_ATTACK
     /// pose flag (bit 56) should clear and re-broadcast.
     pub riptide_spin_until: Option<u64>,
