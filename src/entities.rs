@@ -1854,8 +1854,19 @@ pub struct TickContext {
     pub weather: Weather,
     pub mob_griefing: bool,
     pub do_mob_loot: bool,
+    /// `doentitydrops` gamerule: non-mob entity drops
+    /// (item frames, paintings, vehicles, armor stands).
+    pub do_entity_drops: bool,
     pub do_mob_spawning: bool,
     pub do_tile_drops: bool,
+    /// `tntexplosiondropdecay` gamerule: false = TNT
+    /// explosions drop every destroyed block's loot;
+    /// true = vanilla distance-based random decay.
+    pub tnt_explosion_drop_decay: bool,
+    /// `projectilescanbreakblocks` gamerule: impact
+    /// projectiles destroy chorus flowers, pointed
+    /// dripstone and decorated pots.
+    pub projectiles_can_break_blocks: bool,
     /// lighting-enabled module toggle: off = full daylight everywhere.
     pub lighting: bool,
     /// Effective PvP toggle (config and the `pvp` gamerule).
@@ -1896,8 +1907,11 @@ impl Default for TickContext {
             weather: Weather::Clear,
             mob_griefing: true,
             do_mob_loot: true,
+            do_entity_drops: true,
             do_mob_spawning: true,
             do_tile_drops: true,
+            tnt_explosion_drop_decay: false,
+            projectiles_can_break_blocks: true,
             lighting: true,
             pvp: true,
             simulation_distance: 4,
@@ -2181,7 +2195,12 @@ pub enum EntityEvent {
     FishingHookCue { trigger: crate::animations::CueTrigger,
                       runtime: i64, pos: (f32, f32, f32), dim: i32 },
     SpawnItem { name: String, count: i32, position: DVec3, velocity: DVec3,
-                pickup_delay: i32, dimension: i32 },
+                pickup_delay: i32, dimension: i32,
+                /// Gear-only LE-NBT (durability damage and
+                /// enchantments) for swapped-out mob gear;
+                /// `None` for plain spawns and when a plugin
+                /// rewrites the item name.
+                nbt: Option<Vec<u8>> },
     /// Lane29 `entity.drop_item`: a mob-origin drop with its
     /// source mob attached (death loot / guaranteed held /
     /// pocket), so the server can gate the plugin event
@@ -2214,7 +2233,7 @@ pub enum EntityEvent {
                       damage: f64, thrower: Option<TargetRef>,
                       dimension: i32, effect: Option<(String, i32, i64)> },
     Explode { position: DVec3, power: f64, dimension: i32, griefing: bool,
-              source: Option<TargetRef> },
+              tnt: bool, source: Option<TargetRef> },
     SetBlock { x: i32, y: i32, z: i32, name: String, dimension: i32 },
     /// Breed finished; partner state already reset by `tick_mobs`.
     /// `birth_bed` is the free bed a villager newborn reserved
@@ -4754,6 +4773,25 @@ impl Mob {
     pub fn is_tamed(&self) -> bool {
         self.owner.is_some() || self.tags.contains("velors:tamed")
     }
+    /// Human-readable name for pet death notices: custom
+    /// name when set, else the capitalized entity short name
+    /// ("Wolf", "Cat", ...).
+    pub fn pet_death_name(&self) -> String {
+        if let Some(name) = &self.custom_name {
+            return name.clone();
+        }
+        let short = self.short.replace('_', " ");
+        let mut chars = short.chars();
+        match chars.next() {
+            Some(c) => {
+                let mut out =
+                    c.to_uppercase().collect::<String>();
+                out.push_str(chars.as_str());
+                out
+            }
+            None => short,
+        }
+    }
     /// Health attribute triple (min, current, max) for the
     /// server's mob UpdateAttributes packet, sent on MobHurt /
     /// MobMetadataDirty / MobDied. Current is clamped to
@@ -4916,6 +4954,68 @@ fn gear_max_durability(name: &str) -> i64 {
     crate::inventory::max_durability(name).max(0)
 }
 
+/// Inverse of [`mob_gear_nbt`] for a ground item a mob is about
+/// to pick up: tracked `(damage, enchantments)` read back out of
+/// the stack's LE-NBT (`Damage` int, `ench` list of id/lvl
+/// shorts). Absent or malformed NBT reads as fresh gear; custom
+/// names and other components are not tracked on mobs and do not
+/// survive pickup. Unknown enchant ids are dropped (they could
+/// not be written back either).
+fn gear_from_item_nbt(nbt: Option<&[u8]>)
+    -> (i64, Vec<(String, i32)>)
+{
+    let Some(bytes) = nbt.filter(|b| !b.is_empty()) else {
+        return (0, Vec::new());
+    };
+    let Ok((root, used)) = velors_core::nbt::read_bedrock_named(
+        bytes,
+        velors_core::nbt::Limits {
+            max_bytes: bytes.len(),
+            max_nodes: bytes.len() + 1,
+            max_depth: 32,
+        },
+    ) else {
+        return (0, Vec::new());
+    };
+    if used != bytes.len() {
+        velors_core::nbt::discard_tag(root.tag);
+        return (0, Vec::new());
+    }
+    let damage = root.tag.get("Damage")
+        .and_then(|t| t.as_i64())
+        .unwrap_or(0)
+        .max(0);
+    let mut enchants = Vec::new();
+    if let Some(list) = root.tag.get("ench")
+        .and_then(|t| t.as_list())
+    {
+        for entry in list {
+            let (Some(id), Some(level)) = (
+                entry.get("id").and_then(|t| t.as_i64()),
+                entry.get("lvl").and_then(|t| t.as_i64()),
+            ) else {
+                continue;
+            };
+            if level <= 0 {
+                continue;
+            }
+            if let Some((name, _, _)) =
+                crate::inventory::gameplay::ENCHANTMENTS.iter()
+                    .find(|(_, _, eid)| {
+                        eid.is_some_and(|eid| i64::from(eid) == id)
+                    })
+            {
+                enchants.push((
+                    format!("minecraft:{name}"),
+                    level.min(i64::from(i32::MAX)) as i32,
+                ));
+            }
+        }
+    }
+    velors_core::nbt::discard_tag(root.tag);
+    (damage, enchants)
+}
+
 /// Apply durability `loss` points to worn armour slot `slot`
 /// (Bedrock: mob armour wears like a player's; Unbreaking rolls
 /// per point). When the piece reaches its max durability it
@@ -4931,20 +5031,35 @@ fn wear_mob_armor_piece(e: &mut Mob, slot: usize, loss: i64,
         .find(|(n, _)| n.rsplit(':').next() == Some("unbreaking"))
         .map(|(_, l)| (*l).max(0))
         .unwrap_or(0);
+    // Elytra never breaks (player parity): wear caps at max-1.
+    let cap = if name.rsplit(':').next() == Some("elytra") {
+        (max - 1).max(0)
+    } else {
+        max
+    };
+    if e.armor_damage[slot] >= cap {
+        return;
+    }
+    // Armour Unbreaking is weaker than the tool formula: the
+    // per-point consume chance is 0.6 + 0.4/(level+1) (70% at
+    // level III), exactly the player path's
+    // `durability_consume_chance(level, is_armor = true)`. The
+    // tool chance 1/(level+1) made mob armour last ~4x instead
+    // of ~1.43x at level III.
+    let consume = crate::inventory::gameplay::
+        durability_consume_chance(unbreaking, true);
     let mut broken = false;
     if loss >= 4096 {
-        e.armor_damage[slot] = max;
-        broken = true;
+        e.armor_damage[slot] = cap;
+        broken = cap >= max;
     } else {
         for _ in 0..loss {
-            if unbreaking > 0
-                && !e.rng.chance(1.0 / f64::from(unbreaking + 1))
-            {
+            if unbreaking > 0 && !e.rng.chance(consume) {
                 continue;
             }
             e.armor_damage[slot] += 1;
-            if e.armor_damage[slot] >= max {
-                broken = true;
+            if e.armor_damage[slot] >= cap {
+                broken = cap >= max;
                 break;
             }
         }
@@ -7843,6 +7958,8 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
                 }
                 PE::TotemSaved => {
                     e.held_item = None;
+                    e.held_item_damage = 0;
+                    e.held_item_enchants.clear();
                     e.health = e.health.max(1.0);
                     events.push(EntityEvent::Particle {
                         name: "minecraft:totem_particle".into(),
@@ -7872,7 +7989,7 @@ pub fn damage_mob(e: &mut Mob, mut amount: f64,
     // a piece that reaches max durability breaks and is removed.
     // The hit already passed the invulnerability window above, so
     // ignored hits never wear gear.
-    if !cause.starts_with("command") {
+    if !cause.starts_with("command") && e.short != "armor_stand" {
         let loss = crate::inventory::armor_durability_loss(
             incoming_damage, cause);
         if loss > 0 {
@@ -8302,28 +8419,19 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                     drops.push((head.into(), 1, None));
                 }
             }
-            // Lane41: armor stand drops ALL worn/held
-            // equipment on break (vanilla), never the geared-mob
-            // roll below, keeping tracked damage/enchantments.
-            if e.short == "armor_stand" {
-                if let Some(name) = e.held_item.clone() {
-                    let nbt = mob_gear_nbt(
-                        &e.held_item_enchants, e.held_item_damage);
-                    drops.push((name, 1, nbt));
-                }
-                for slot in 0..4 {
-                    if let Some(name) = e.armor[slot].clone() {
-                        let nbt = mob_gear_nbt(
-                            &e.armor_enchants[slot],
-                            e.armor_damage[slot]);
-                        drops.push((name, 1, nbt));
-                    }
-                }
-            }
-            // Picked-up loot always drops (vanilla), retaining
+            // Picked-up loot always drops (vanilla) -- held AND
+            // worn pieces, not only the hand -- retaining
             // accumulated damage/enchantments; spawn gear uses the
-            // Bedrock 25% + 1%/Looting roll below.
-            if e.tags.contains("velors:picked_up_loot") {
+            // Bedrock 25% + 1%/Looting roll below. The tag is a
+            // per-mob proxy (the bridge re-seeds drop chance 2.0
+            // on every occupied slot the same way), so a mob that
+            // picked up one piece drops its other gear for
+            // certain too. Armour stands already dropped
+            // everything above; taking the held item again here
+            // duplicated it.
+            let picked_up = e.tags.contains("velors:picked_up_loot")
+                && e.short != "armor_stand";
+            if picked_up {
                 if let Some(held) = e.held_item.take() {
                     let count = if e.short == "dolphin" {
                         e.passive.animal.held_count.max(1)
@@ -8333,6 +8441,16 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                     drops.push((held, count, nbt));
                     e.held_item_damage = 0;
                     e.held_item_enchants.clear();
+                }
+                for slot in 0..4 {
+                    if let Some(name) = e.armor[slot].take() {
+                        let nbt = mob_gear_nbt(
+                            &e.armor_enchants[slot],
+                            e.armor_damage[slot]);
+                        drops.push((name, 1, nbt));
+                        e.armor_damage[slot] = 0;
+                        e.armor_enchants[slot].clear();
+                    }
                 }
             }
             // Lane29: guaranteed held/pocket drops (vanilla
@@ -8414,7 +8532,7 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
                 });
             }
         }
-        if !e.baby && player_credited {
+        if !e.baby && ctx.do_mob_loot && player_credited {
             let (lo, hi) = d.xp;
             if hi > 0 {
                 events.push(EntityEvent::SpawnXp {
@@ -8424,15 +8542,46 @@ pub fn kill_mob(e: &mut Mob, source: Option<TargetRef>, cause: &str,
             }
         }
     }
+    // Lane41: armor stands are non-mob entities; breaking one
+    // drops ALL worn/held equipment gated by doEntityDrops
+    // (not doMobLoot), never the 8.5% geared-mob roll.
+    if e.short == "armor_stand" && ctx.do_entity_drops
+        && cause != "despawn"
+    {
+        let mut gear: Vec<(String, Option<Vec<u8>>)> = Vec::new();
+        if let Some(name) = e.held_item.clone() {
+            gear.push((name, mob_gear_nbt(
+                &e.held_item_enchants, e.held_item_damage)));
+        }
+        for slot in 0..4 {
+            if let Some(name) = e.armor[slot].clone() {
+                gear.push((name, mob_gear_nbt(
+                    &e.armor_enchants[slot], e.armor_damage[slot])));
+            }
+        }
+        for (name, nbt) in gear {
+            events.push(EntityEvent::MobDropItem {
+                mob_id: e.runtime_id,
+                kind: e.kind.clone(),
+                name, count: 1, nbt,
+                position: [pos[0], pos[1] + 0.5, pos[2]],
+                velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
+                           e.rng.uniform(-0.1, 0.1)],
+                pickup_delay: 10, dimension: dim,
+                cause: "death".into(),
+            });
+        }
+    }
     if matches!(e.short.as_str(), "ender_crystal" | "end_crystal") {
         events.push(EntityEvent::Explode {
             position: pos, power: 6.0, dimension: dim,
-            griefing: ctx.mob_griefing,
+            griefing: ctx.mob_griefing, tnt: false,
             source,
         });
     }
     // Wither rose: a mob killed by the wither effect/boss.
-    if cause == "wither" && ctx.do_mob_loot && !e.baby {
+    // Vanilla: doMobLoot does not affect wither rose drops.
+    if cause == "wither" && !e.baby {
         events.push(EntityEvent::MobDropItem {
             mob_id: e.runtime_id, kind: e.kind.clone(),
             name: "minecraft:wither_rose".into(), count: 1,
@@ -8767,7 +8916,7 @@ pub fn wind_burst_toggleable(name: &str) -> bool {
 
 pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                world: &dyn BlockAccess, pos: DVec3, power: f64,
-               dimension: i32, griefing: bool,
+               tnt: bool, dimension: i32, griefing: bool,
                source: Option<TargetRef>, ctx: &TickContext,
                rng: &mut Rng) -> Vec<EntityEvent> {
     // Wind burst sentinel: negative power (breeze -3.0,
@@ -9112,7 +9261,13 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                     color: None,
                 });
             } else if ctx.do_tile_drops
-                && rng.chance(explosion_drop_chance(power))
+                && (if tnt && !ctx.tnt_explosion_drop_decay {
+                    // tntexplosiondropdecay=false: every
+                    // destroyed block drops (no distance roll).
+                    true
+                } else {
+                    rng.chance(explosion_drop_chance(power))
+                })
             {
                 events.push(EntityEvent::SpawnItem {
                     name, count: 1,
@@ -9120,8 +9275,7 @@ pub fn explode(entities: &mut [Mob], players: &[PlayerView],
                                bz as f64 + 0.5],
                     velocity: [rng.uniform(-0.1, 0.1), 0.2,
                                rng.uniform(-0.1, 0.1)],
-                    pickup_delay: 10, dimension,
-                });
+                    pickup_delay: 10, dimension, nbt: None });
             }
         }
     }
@@ -9474,8 +9628,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
         events.push(EntityEvent::SpawnItem {
             name: "minecraft:lead".into(), count: 1, position: pos,
             velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-            dimension: e.dimension,
-        });
+            dimension: e.dimension, nbt: None });
         events.push(EntityEvent::MobMetadataDirty { id: e.runtime_id });
         return (true, events);
     }
@@ -9641,9 +9794,12 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
                         name: old, count: 1, position: pos,
                         velocity: [0.0, 0.2, 0.0],
                         pickup_delay: 10, dimension: e.dimension,
-                    });
+                        nbt: mob_gear_nbt(&e.held_item_enchants,
+                                          e.held_item_damage) });
                 }
                 e.held_item = Some(item.to_string());
+                e.held_item_damage = 0;
+                e.held_item_enchants.clear();
                 e.passive.allay.liked_player = Some(player.runtime_id as u64);
                 e.owner = Some(player.runtime_id);
                 e.persistent = true;
@@ -9662,7 +9818,10 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
                     name: item, count: 1, position: pos,
                     velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
                     dimension: e.dimension,
-                });
+                    nbt: mob_gear_nbt(&e.held_item_enchants,
+                                      e.held_item_damage) });
+                e.held_item_damage = 0;
+                e.held_item_enchants.clear();
                 events.push(EntityEvent::MobMetadataDirty {
                     id: e.runtime_id });
                 return (true, events);
@@ -9686,8 +9845,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
                 count: 1, position: pos,
                 velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
                            e.rng.uniform(-0.1, 0.1)],
-                pickup_delay: 10, dimension: e.dimension,
-            });
+                pickup_delay: 10, dimension: e.dimension, nbt: None });
         }
         e.passive.animal.stew_flower = None;
         events.extend(convert_mob_cause(e, "cow", "shear"));
@@ -9727,8 +9885,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
                 name: wool.clone(), count: 1, position: pos,
                 velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
                            e.rng.uniform(-0.1, 0.1)],
-                pickup_delay: 10, dimension: e.dimension,
-            });
+                pickup_delay: 10, dimension: e.dimension, nbt: None });
         }
         events.push(EntityEvent::DamageHeld { player_id: player.runtime_id });
         events.push(EntityEvent::MobMetadataDirty { id: e.runtime_id });
@@ -9774,8 +9931,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
         events.push(EntityEvent::SpawnItem {
             name: "minecraft:carved_pumpkin".into(), count: 1,
             position: pos, velocity: [0.0, 0.2, 0.0],
-            pickup_delay: 10, dimension: e.dimension,
-        });
+            pickup_delay: 10, dimension: e.dimension, nbt: None });
         events.push(EntityEvent::MobMetadataDirty { id: e.runtime_id });
         return (true, events);
     }
@@ -9791,8 +9947,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
             events.push(EntityEvent::SpawnItem {
                 name: name.into(), count: 1, position: pos,
                 velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-                dimension: e.dimension,
-            });
+                dimension: e.dimension, nbt: None });
         }
         events.push(EntityEvent::MobMetadataDirty { id: e.runtime_id });
         return (true, events);
@@ -9859,8 +10014,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
         events.push(EntityEvent::SpawnItem {
             name: "minecraft:armadillo_scute".into(), count: 1,
             position: pos, velocity: [0.0, 0.2, 0.0],
-            pickup_delay: 10, dimension: e.dimension,
-        });
+            pickup_delay: 10, dimension: e.dimension, nbt: None });
         if let Some(snd) = sound_event(e, "brush", 1.0, None) {
             events.push(snd);
         }
@@ -9892,8 +10046,7 @@ pub fn interact_mob(e: &mut Mob, player: &PlayerView, ctx: &TickContext)
         events.push(EntityEvent::SpawnItem {
             name: "minecraft:wolf_armor".into(), count: 1,
             position: pos, velocity: [0.0, 0.2, 0.0],
-            pickup_delay: 10, dimension: e.dimension,
-        });
+            pickup_delay: 10, dimension: e.dimension, nbt: None });
         events.push(EntityEvent::DamageHeld {
             player_id: player.runtime_id });
         events.push(EntityEvent::MobMetadataDirty {
@@ -12383,8 +12536,7 @@ fn apply_passive_events(
                     position: [p.x, p.y, p.z],
                     velocity: [velocity.x, velocity.y, velocity.z],
                     pickup_delay: *pickup_delay,
-                    dimension: e.dimension,
-                });
+                    dimension: e.dimension, nbt: None });
             }
             PE::SetTarget(id) => {
                 match id.and_then(resolve_damageable) {
@@ -12405,8 +12557,7 @@ fn apply_passive_events(
                 events.push(EntityEvent::SpawnItem {
                     name: "minecraft:egg".into(), count: 1,
                     position: pos, velocity: [0.0, 0.1, 0.0],
-                    pickup_delay: 10, dimension: e.dimension,
-                });
+                    pickup_delay: 10, dimension: e.dimension, nbt: None });
                 if let Some(s) = sound_event(e, "plop", 1.0, None) {
                     events.push(s);
                 }
@@ -12461,8 +12612,7 @@ fn apply_passive_events(
                     events.push(EntityEvent::SpawnItem {
                         name: container.into(), count: 1,
                         position: pos, velocity: [0.0, 0.1, 0.0],
-                        pickup_delay: 10, dimension: e.dimension,
-                    });
+                        pickup_delay: 10, dimension: e.dimension, nbt: None });
                 }
                 events.push(EntityEvent::MobMetadataDirty {
                     id: e.runtime_id });
@@ -12615,8 +12765,7 @@ fn apply_passive_events(
                 events.push(EntityEvent::SpawnItem {
                     name: item.to_string(), count: 1,
                     position: pos, velocity: [0.0, 0.2, 0.0],
-                    pickup_delay: 10, dimension: e.dimension,
-                });
+                    pickup_delay: 10, dimension: e.dimension, nbt: None });
                 if let Some(s) = sound_event(e, "digging", 1.0, None) {
                     events.push(s);
                 }
@@ -12626,8 +12775,7 @@ fn apply_passive_events(
                     name: "minecraft:armadillo_scute".into(),
                     count: 1, position: pos,
                     velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-                    dimension: e.dimension,
-                });
+                    dimension: e.dimension, nbt: None });
             }
             PE::GrowUp => {
                 e.baby = false;
@@ -13115,8 +13263,7 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                     events.push(EntityEvent::SpawnItem {
                         name: gift.into(), count: 1, position: pos,
                         velocity: [0.0, 0.2, 0.0], pickup_delay: 10,
-                        dimension: e.dimension,
-                    });
+                        dimension: e.dimension, nbt: None });
                 }
             }
         }
@@ -13156,6 +13303,8 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                         }
                     }
                     e.held_item = None;
+                    e.held_item_damage = 0;
+                    e.held_item_enchants.clear();
                     events.push(EntityEvent::MobMetadataDirty {
                         id: e.runtime_id });
                 }
@@ -13165,6 +13314,8 @@ fn mob_specials(e: &mut Mob, world: &dyn BlockAccess,
                 // Put the thrown potion away (mob_hostile
                 // core); never mid-drink (branch above).
                 e.held_item = None;
+                e.held_item_damage = 0;
+                e.held_item_enchants.clear();
                 events.push(EntityEvent::MobMetadataDirty {
                     id: e.runtime_id });
             }
@@ -13682,6 +13833,7 @@ fn push_creeper_explosion(
         power: spec.power,
         dimension: e.dimension,
         griefing: ctx.mob_griefing && !spec.in_water,
+        tnt: false,
         source: Some(TargetRef::Mob(e.runtime_id)),
     });
     for (name, amplifier, ticks) in spec.lingering_effects {
@@ -14237,7 +14389,7 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                     power: crate::mob_hostile::
                         WITHER_SPAWN_EXPLOSION_POWER,
                     dimension: e.dimension,
-                    griefing: ctx.mob_griefing,
+                    griefing: ctx.mob_griefing, tnt: false,
                     source: Some(TargetRef::Mob(e.runtime_id)),
                 });
             }
@@ -17990,6 +18142,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                     dimension: e.dimension,
                 });
                 e.held_item = Some(name.clone());
+                e.held_item_damage = 0;
+                e.held_item_enchants.clear();
                 e.held_block = Some(name);
                 events.push(EntityEvent::MobMetadataDirty {
                     id: e.runtime_id });
@@ -18004,6 +18158,8 @@ fn mob_ai_inner(e: &mut Mob, world: &dyn BlockAccess, players: &[PlayerView],
                 dimension: e.dimension,
             });
             e.held_item = None;
+            e.held_item_damage = 0;
+            e.held_item_enchants.clear();
             events.push(EntityEvent::MobMetadataDirty {
                 id: e.runtime_id });
         }
@@ -18961,7 +19117,7 @@ fn tick_primed_tnt(e: &mut Mob, world: &dyn BlockAccess)
             dimension: e.dimension,
             // Underwater TNT destroys no blocks; mobgriefing does
             // not gate TNT (see explode()).
-            griefing: !in_water,
+            griefing: !in_water, tnt: true,
             source: e.last_hurt_by,
         });
         return events;
@@ -19259,7 +19415,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
                 position: e.position,
                 power: if e.charged { 6.0 } else { 3.0 },
                 dimension: e.dimension,
-                griefing: ctx.mob_griefing,
+                griefing: ctx.mob_griefing, tnt: false,
                 source: Some(TargetRef::Mob(e.runtime_id)),
             });
             return Desired::stop();
@@ -19435,16 +19591,14 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
             events.push(EntityEvent::SpawnItem {
                 name: name.into(), count: count as i32, position: dr.pos,
                 velocity: dr.vel, pickup_delay: 10,
-                dimension: e.dimension,
-            });
+                dimension: e.dimension, nbt: None });
             e.piglin.offhand = None;
             continue;
         }
         events.push(EntityEvent::SpawnItem {
             name: dr.name.clone(), count: dr.count.max(1),
             position: dr.pos, velocity: dr.vel,
-            pickup_delay: 10, dimension: e.dimension,
-        });
+            pickup_delay: 10, dimension: e.dimension, nbt: None });
     }
     if d.remove_self {
         e.dead = true;
@@ -19615,8 +19769,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
                 events.push(EntityEvent::SpawnItem {
                     name: gift.into(), count: 1,
                     position: e.position, velocity: [0.0; 3],
-                    pickup_delay: 10, dimension: e.dimension,
-                });
+                    pickup_delay: 10, dimension: e.dimension, nbt: None });
             }
             "velors:lightning_trap" => {
                 events.push(EntityEvent::LightningTrap {
@@ -19661,8 +19814,7 @@ fn bedrock_apply(e: &mut Mob, world: &dyn BlockAccess,
                         name: name.into(), count: 1,
                         position: e.position,
                         velocity: [0.0; 3], pickup_delay: 10,
-                        dimension: e.dimension,
-                    });
+                        dimension: e.dimension, nbt: None });
                 }
             }
             _ => {}
@@ -21277,12 +21429,13 @@ pub fn tick_projectiles_gated(
 /// tick would have applied.
 pub fn apply_projectile_hit(
     e: &mut Projectile, target: Option<TargetRef>,
+    hit_block: Option<(i32, i32, i32)>,
     pos: DVec3, world: &dyn BlockAccess,
     players: &[PlayerView], mobs: &[Mob],
     ctx: &TickContext,
 ) -> Vec<EntityEvent> {
     let mut events = Vec::new();
-    projectile_hit(e, target, pos, world, players, mobs,
+    projectile_hit(e, target, hit_block, pos, world, players, mobs,
                    ctx, &mut events);
     events
 }
@@ -21309,7 +21462,7 @@ fn projectile_collision(
                 dimension: e.dimension,
             }));
     } else {
-        projectile_hit(e, target, pos, world, players,
+        projectile_hit(e, target, hit_block, pos, world, players,
                        mobs, ctx, events);
     }
 }
@@ -21349,8 +21502,7 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                         events.push(EntityEvent::SpawnItem {
                             name: "minecraft:trident".into(), count: 1,
                             position: eye, velocity: [0.0; 3],
-                            pickup_delay: 0, dimension: e.dimension,
-                        });
+                            pickup_delay: 0, dimension: e.dimension, nbt: None });
                     }
                     e.dead = true;
                     events.push(EntityEvent::RemoveProjectile {
@@ -21420,8 +21572,7 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                                 name: "minecraft:trident".into(),
                                 count: 1, position: p.position,
                                 velocity: [0.0; 3], pickup_delay: 0,
-                                dimension: e.dimension,
-                            });
+                                dimension: e.dimension, nbt: None });
                             e.dead = true;
                             events.push(EntityEvent::RemoveProjectile {
                                 id: e.runtime_id });
@@ -21800,6 +21951,7 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
 }
 
 fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
+                  hit_block: Option<(i32, i32, i32)>,
                   pos: DVec3, world: &dyn BlockAccess,
                   players: &[PlayerView], mobs: &[Mob],
                   ctx: &TickContext, events: &mut Vec<EntityEvent>) {
@@ -21814,6 +21966,42 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
             .find(|m| m.runtime_id == id).map(|m| m.short.clone()),
         _ => None,
     };
+    // projectilescanbreakblocks: impact projectiles shatter
+    // chorus flowers, pointed dripstone and decorated pots.
+    if target.is_none() && ctx.projectiles_can_break_blocks {
+        let (bx, by, bz) = hit_block.unwrap_or((
+            pos[0].floor() as i32, pos[1].floor() as i32,
+            pos[2].floor() as i32));
+        let name = world.block_name(bx, by, bz, dim).into_owned();
+        let bare = name.split('[').next().unwrap_or(name.as_str());
+        if matches!(bare, "minecraft:chorus_flower"
+            | "minecraft:pointed_dripstone"
+            | "minecraft:decorated_pot")
+        {
+            events.push(EntityEvent::SetBlock {
+                x: bx, y: by, z: bz,
+                name: "minecraft:air".into(), dimension: dim,
+            });
+            if ctx.do_tile_drops {
+                events.push(EntityEvent::SpawnItem {
+                    name: bare.to_string(), count: 1, nbt: None,
+                    position: [bx as f64 + 0.5, by as f64 + 0.5,
+                               bz as f64 + 0.5],
+                    velocity: [e.rng.uniform(-0.1, 0.1), 0.2,
+                               e.rng.uniform(-0.1, 0.1)],
+                    pickup_delay: 10, dimension: dim,
+                });
+            }
+            // The hit block is gone: arrows and tridents
+            // cannot stay stuck in it.
+            if matches!(e.kind.as_str(),
+                "minecraft:arrow" | "minecraft:thrown_trident")
+            {
+                remove(e, events);
+                return;
+            }
+        }
+    }
     // Breeze projectile deflection (vanilla
     // #deflects_projectiles): every projectile that hits a
     // breeze is sent back at full speed except wind charges
@@ -21934,7 +22122,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
             }
             events.push(EntityEvent::Explode {
                 position: pos, power: 1.0, dimension: dim,
-                griefing: ctx.mob_griefing, source: thrower,
+                griefing: ctx.mob_griefing, tnt: false, source: thrower,
             });
         }
         "minecraft:small_fireball" => {
@@ -22089,8 +22277,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
                     events.push(EntityEvent::SpawnItem {
                         name: "minecraft:trident".into(), count: 1,
                         position: pos, velocity: [0.0; 3],
-                        pickup_delay: 10, dimension: dim,
-                    });
+                        pickup_delay: 10, dimension: dim, nbt: None });
                     remove(e, events);
                 }
             } else {
@@ -22150,7 +22337,7 @@ fn projectile_hit(e: &mut Projectile, target: Option<TargetRef>,
             events.push(EntityEvent::Explode {
                 position: pos,
                 power: if breeze_thrown { -3.0 } else { -1.2 },
-                dimension: dim, griefing: false,
+                dimension: dim, griefing: false, tnt: false,
                 source: thrower,
             });
         }
@@ -26648,9 +26835,29 @@ pub mod velors_level {
                     health: 5,
                     fire_ticks: 0,
                     id,
-                    stack: to_hstack(
-                        &it.stack.name,
-                        it.stack.count.max(0) as u32),
+                    // Ground gear carries its tracked damage /
+                    // enchantments into the shadow level, so a
+                    // pickup equips the worn stack it actually
+                    // was instead of a fresh one (name/count
+                    // seeding silently repaired and disenchanted
+                    // every picked-up piece).
+                    stack: {
+                        let (damage, enchants) =
+                            gear_from_item_nbt(
+                                it.stack.nbt.as_deref());
+                        let damage = if damage == 0
+                            && gear_max_durability(
+                                &it.stack.name) > 0
+                        {
+                            i64::from(it.stack.meta)
+                        } else {
+                            damage
+                        };
+                        to_hstack_gear(
+                            &it.stack.name,
+                            it.stack.count.max(0) as u32,
+                            damage, &enchants)
+                    },
                     thrower: None,
                     target: None,
                     position: pos,
@@ -27159,6 +27366,11 @@ pub mod velors_level {
                         pickup_delay: it.pickup_delay
                             .clamp(0, i64::from(i32::MAX)) as i32,
                         dimension: self.dimension,
+                        // Swapped-out gear keeps its tracked
+                        // damage/enchantments on the ground.
+                        nbt: mob_gear_nbt(
+                            &gear_from_stack(Some(&it.stack)).2,
+                            i64::from(it.stack.damage)),
                     });
                     continue;
                 };
@@ -29778,7 +29990,7 @@ mod tests {
                 Some(TargetRef::Mob(99)), dmg, 0);
             pr.effect = effect;
             let mut ev = Vec::new();
-            projectile_hit(&mut pr, target, [0.5, 65.0, 0.5],
+            projectile_hit(&mut pr, target, None, [0.5, 65.0, 0.5],
                            &world, &[], mobs, &ctx, &mut ev);
             ev
         };
@@ -30010,7 +30222,7 @@ mod tests {
         skull.effect = Some(("wither".into(), 0, 200));
         let mut events = Vec::new();
         projectile_hit(&mut skull,
-                       Some(TargetRef::Player(1)),
+                       Some(TargetRef::Player(1)), None,
                        [8.5, 65.0, 0.5], &world, &[player.clone()], &[],
                        &night_ctx(0), &mut events);
         assert!(events.iter().any(|e| matches!(e,
@@ -30030,7 +30242,7 @@ mod tests {
             [0.0; 3], Some(TargetRef::Mob(10)), 0.0, 0);
         let mut events = Vec::new();
         projectile_hit(&mut ghast,
-                       Some(TargetRef::Player(1)),
+                       Some(TargetRef::Player(1)), None,
                        [8.5, 65.0, 0.5], &world, &[player], &[],
                        &night_ctx(0), &mut events);
         assert!(!events.iter().any(|e| matches!(e,
@@ -30061,7 +30273,7 @@ mod tests {
         let ctx = night_ctx(0);
         let mut rng = Rng::new(7);
         let ev = explode(&mut [], &[player.clone()], &world,
-                         [0.5, 64.0, 0.5], 3.0, 0, false, None,
+                         [0.5, 64.0, 0.5], 3.0, false, 0, false, None,
                          &ctx, &mut rng);
         assert!(!ev.iter().any(|e| matches!(e,
             EntityEvent::PlayerDamage { .. })),
@@ -30069,7 +30281,7 @@ mod tests {
         // Same setup, no wall: damage lands.
         let open = FlatWorld::new();
         let ev = explode(&mut [], &[player], &open,
-                         [0.5, 64.0, 0.5], 3.0, 0, false, None,
+                         [0.5, 64.0, 0.5], 3.0, false, 0, false, None,
                          &ctx, &mut rng);
         assert!(ev.iter().any(|e| matches!(e,
             EntityEvent::PlayerDamage { amount, .. }
@@ -31184,6 +31396,72 @@ mod tests {
         });
         assert!(dropped.is_some_and(|n| n.is_some()),
                 "picked-up gear drops with tracked NBT: {ev3:?}");
+    }
+
+    #[test]
+    fn pickup_nbt_roundtrip_and_picked_armor_always_drops() {
+        // Ground gear NBT parses back into tracked damage /
+        // enchantments (pickup seeding), malformed reads fresh.
+        let nbt = mob_gear_nbt(
+            &[("minecraft:unbreaking".into(), 3),
+              ("minecraft:protection".into(), 4)], 41);
+        let (damage, enchants) =
+            gear_from_item_nbt(nbt.as_deref());
+        assert_eq!(damage, 41);
+        assert_eq!(enchants, vec![
+            ("minecraft:unbreaking".to_string(), 3),
+            ("minecraft:protection".to_string(), 4)]);
+        assert_eq!(gear_from_item_nbt(Some(b"junk")),
+                   (0, Vec::new()));
+        assert_eq!(gear_from_item_nbt(None), (0, Vec::new()));
+        // Armour Unbreaking consume chance is the armour
+        // formula (0.7 at III), not the tool formula (0.25).
+        let chance = crate::inventory::gameplay::
+            durability_consume_chance(3, true);
+        assert!((chance - 0.7).abs() < 1e-9, "{chance}");
+        // Picked-up worn armour drops for certain, even on a
+        // non-player kill, with its NBT; no 25% roll.
+        let ctx = night_ctx(2000);
+        let mut z = spawn_mob(5002, "zombie",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        z.armor[1] = Some("minecraft:iron_chestplate".into());
+        z.armor_damage[1] = 41;
+        z.armor_enchants[1] =
+            vec![("minecraft:protection".into(), 4)];
+        z.tags.insert("velors:picked_up_loot".into());
+        let ev = kill_mob(&mut z, None, "fall", &ctx);
+        let chest = ev.iter().find_map(|e| match e {
+            EntityEvent::MobDropItem { name, nbt, .. }
+                if name == "minecraft:iron_chestplate" =>
+            {
+                Some(nbt.clone())
+            }
+            _ => None,
+        });
+        assert!(chest.is_some_and(|n| n.is_some()),
+                "picked-up chestplate drops with NBT: {ev:?}");
+        assert!(z.armor[1].is_none());
+        // Elytra caps at max-1 and never breaks; an armour
+        // stand's equipment does not wear at all.
+        let mut z2 = spawn_mob(5003, "zombie",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        z2.armor[1] = Some("minecraft:elytra".into());
+        let max = gear_max_durability("minecraft:elytra");
+        assert!(max > 1);
+        let mut ev2 = Vec::new();
+        wear_mob_armor_piece(&mut z2, 1, 100_000, &mut ev2);
+        assert_eq!(z2.armor_damage[1], max - 1);
+        assert!(z2.armor[1].is_some());
+        let mut stand = spawn_mob(5004, "armor_stand",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        stand.armor[0] =
+            Some("minecraft:leather_helmet".into());
+        let _ = damage_mob(&mut stand, 10.0,
+            Some(TargetRef::Player(1)), "melee", None, &ctx,
+            None);
+        assert_eq!(stand.armor_damage[0], 0,
+                   "armour stand gear does not wear");
+        assert!(stand.armor[0].is_some());
     }
 
     #[test]
@@ -34306,7 +34584,7 @@ mod tests {
             None, None)];
         let hp = mobs[0].health;
         let events = explode(&mut mobs, &[], &world,
-                             [0.5, 64.0, 0.5], -3.0, 0, false,
+                             [0.5, 64.0, 0.5], -3.0, false, 0, false,
                              None, &ctx, &mut rng);
         let motions = mob_motions(&events);
         assert_eq!(motions.len(), 1, "one wind-burst MobMotion");
@@ -34326,7 +34604,7 @@ mod tests {
             3, "tnt", [2.5, 64.5, 0.5], 0, false, false,
             None, None)];
         let events = explode(&mut mobs, &[], &world,
-                             [0.5, 64.5, 0.5], f64::from(velors_gameplay::tnt::PrimedTnt::DEFAULT_POWER), 0,
+                             [0.5, 64.5, 0.5], f64::from(velors_gameplay::tnt::PrimedTnt::DEFAULT_POWER), true, 0,
                              false, None, &ctx, &mut rng);
         let motions = mob_motions(&events);
         assert_eq!(motions.len(), 1, "one TNT-push MobMotion");
@@ -34986,6 +35264,79 @@ mod tests {
     }
 
     #[test]
+    fn pet_death_name_uses_custom_or_capitalized_short() {
+        let mut wolf = spawn_mob(300, "wolf", [0.5, 64.0, 0.5], 0,
+            false, false, None, None);
+        assert_eq!(wolf.pet_death_name(), "Wolf");
+        wolf.custom_name = Some("Rex".into());
+        assert_eq!(wolf.pet_death_name(), "Rex");
+        let golem = spawn_mob(301, "iron_golem",
+            [0.5, 64.0, 0.5], 0, false, false, None, None);
+        assert_eq!(golem.pet_death_name(), "Iron golem");
+    }
+
+    #[test]
+    fn gamerule_do_mob_loot_and_do_entity_drops() {
+        let ctx = night_ctx(1000);
+        // doMobLoot=false suppresses mob items and XP.
+        let mut pig = spawn_mob(201, "pig", [0.5, 64.0, 0.5], 0,
+            false, false, None, None);
+        pig.player_credit_until = 2000;
+        let no_loot = TickContext { do_mob_loot: false, ..ctx.clone() };
+        let ev = kill_mob(&mut pig, None, "melee", &no_loot);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::MobDropItem { .. })));
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::SpawnXp { .. })));
+        // With the rule enabled the same credited kill still
+        // drops items and XP.
+        let mut pig2 = spawn_mob(202, "pig", [0.5, 64.0, 0.5], 0,
+            false, false, None, None);
+        pig2.player_credit_until = 2000;
+        let ev2 = kill_mob(&mut pig2, None, "melee", &ctx);
+        assert!(ev2.iter().any(|e| matches!(e,
+            EntityEvent::MobDropItem { .. })));
+        assert!(ev2.iter().any(|e| matches!(e,
+            EntityEvent::SpawnXp { .. })));
+        // Wither roses are unaffected by doMobLoot (vanilla).
+        let mut pig3 = spawn_mob(203, "pig", [0.5, 64.0, 0.5], 0,
+            false, false, None, None);
+        let ev = kill_mob(&mut pig3, None, "wither", &no_loot);
+        assert!(ev.iter().any(|e| matches!(e,
+            EntityEvent::MobDropItem { name, .. }
+                if name == "minecraft:wither_rose")));
+        // Armor stand equipment is a non-mob entity drop:
+        // gated by doEntityDrops, not doMobLoot.
+        let make_stand = |id| {
+            let mut m = spawn_mob(id, "armor_stand",
+                [0.5, 64.0, 0.5], 0, false, false, None, None);
+            m.held_item = Some("minecraft:stone_sword".into());
+            m.armor[3] = Some("minecraft:diamond_helmet".into());
+            m
+        };
+        let equipment = |ev: &[EntityEvent]| -> Vec<String> {
+            ev.iter().filter_map(|e| match e {
+                EntityEvent::MobDropItem { name, .. } =>
+                    Some(name.clone()),
+                _ => None,
+            }).collect()
+        };
+        let mut stand = make_stand(204);
+        let ev = kill_mob(&mut stand, None, "melee",
+            &TickContext { do_entity_drops: false,
+                           do_mob_loot: true, ..ctx.clone() });
+        assert!(equipment(&ev).is_empty(),
+            "doEntityDrops=false drops: {:?}", equipment(&ev));
+        let mut stand2 = make_stand(205);
+        let ev = kill_mob(&mut stand2, None, "melee",
+            &TickContext { do_entity_drops: true,
+                           do_mob_loot: false, ..ctx.clone() });
+        let dropped = equipment(&ev);
+        assert!(dropped.contains(&"minecraft:stone_sword".to_string()));
+        assert!(dropped.contains(&"minecraft:diamond_helmet".to_string()));
+    }
+
+    #[test]
     fn mob_072_looting_credit_env_effects_interact() {
         let ctx = night_ctx(1000);
         // Player credit: XP even when the killing blow is a fall
@@ -35293,7 +35644,7 @@ mod tests {
         let mut mobs: Vec<Mob> = Vec::new();
         let player = PlayerView::new(1, [3.5, 64.0, 0.5]);
         let ev = explode(&mut mobs, &[player], &world,
-                         [0.5, 64.5, 0.5], f64::from(velors_gameplay::tnt::PrimedTnt::DEFAULT_POWER), 0, true, None,
+                         [0.5, 64.5, 0.5], f64::from(velors_gameplay::tnt::PrimedTnt::DEFAULT_POWER), false, 0, true, None,
                          &ctx, &mut rng);
         assert!(ev.iter().any(|e| matches!(e,
             EntityEvent::Sound { name, .. } if name == EXPLOSION_SOUND)));
@@ -35329,6 +35680,49 @@ mod tests {
     }
 
     #[test]
+    fn tnt_explosion_drop_decay_rule_only_affects_tnt() {
+        let mut blocks = HashMap::new();
+        for (x, z) in [(1, 0), (-1, 0), (0, 1), (0, -1),
+                       (1, 1), (-1, -1), (1, -1), (-1, 1)] {
+            blocks.insert((x, 64, z), "minecraft:dirt");
+        }
+        let world = TntWorld { blocks };
+        let run = |tnt: bool, decay: bool, tile_drops: bool,
+                   seed: u64| {
+            let ctx = TickContext {
+                tnt_explosion_drop_decay: decay,
+                do_tile_drops: tile_drops,
+                ..Default::default()
+            };
+            let mut rng = Rng::new(seed);
+            let ev = explode(&mut [], &[], &world,
+                [0.5, 64.5, 0.5], 8.0, tnt, 0, true, None,
+                &ctx, &mut rng);
+            let destroyed = ev.iter().filter(|e| matches!(e,
+                EntityEvent::SetBlock { x, y, z, .. }
+                    if *y == 64 && (*x != 0 || *z != 0))).count();
+            let drops = ev.iter().filter(|e| matches!(e,
+                EntityEvent::SpawnItem { name, .. }
+                    if name == "minecraft:dirt")).count();
+            (destroyed, drops)
+        };
+        // All eight dirt blocks are destroyed by the blast.
+        let (destroyed, _) = run(true, false, true, 7);
+        assert_eq!(destroyed, 8);
+        // tntexplosiondropdecay=false: TNT drops every
+        // destroyed block (no distance roll).
+        assert_eq!(run(true, false, true, 7).1, 8);
+        // Rule true restores the vanilla decay roll.
+        let decayed = run(true, true, true, 7).1;
+        assert!(decayed < 8,
+                "decay roll should skip some drops: {decayed}");
+        // Non-TNT explosions still decay even with the rule false.
+        assert!(run(false, false, true, 7).1 < 8);
+        // doTileDrops=false still suppresses every drop.
+        assert_eq!(run(true, false, false, 7).1, 0);
+    }
+
+    #[test]
     fn tnt_072_underwater_no_block_damage() {
         let mut blocks = HashMap::new();
         blocks.insert((0, 64, 0), "minecraft:water");
@@ -35357,7 +35751,7 @@ mod tests {
             None, None)];
         let hp = mobs[0].health;
         let ev = explode(&mut mobs, &[], &world, [0.5, 65.0, 0.5],
-                         -3.0, 0, false, None, &ctx, &mut rng);
+                         -3.0, false, 0, false, None, &ctx, &mut rng);
         assert_eq!(mobs[0].health, hp,
                    "wind burst deals no damage");
         assert!(ev.iter().any(|e| matches!(e,
@@ -36944,7 +37338,8 @@ mod tests {
         // duplicate arrow item (the old survival dupe).
         let mut pr = mk(Some(TargetRef::Player(9)));
         let mut ev = Vec::new();
-        projectile_hit(&mut pr, None, [0.5, 64.0, 0.5],
+        projectile_hit(&mut pr, None, Some((0, 64, 0)),
+                       [0.5, 64.0, 0.5],
                        &world, &[player], &[], &ctx, &mut ev);
         assert!(pr.in_ground && pr.shake_ticks == 7);
         assert!(!ev.iter().any(|e| matches!(e,
@@ -36993,7 +37388,7 @@ mod tests {
         assert!(!projs[0].dead);
         // Commit applies the vanilla hit.
         let committed = apply_projectile_hit(
-            &mut projs[0], intent.hit_entity,
+            &mut projs[0], intent.hit_entity, intent.hit_block,
             intent.position, &world, &[player], &[], &ctx);
         assert!(committed.iter().any(|e| matches!(e,
             EntityEvent::PlayerDamage { player_id: 9, .. })));
@@ -37009,6 +37404,72 @@ mod tests {
             EntityEvent::ProjectileHitIntent(_))));
         assert!(events.iter().any(|e| matches!(e,
             EntityEvent::PlayerDamage { .. })));
+    }
+
+    #[test]
+    fn projectilescanbreakblocks_rule_breaks_only_listed_blocks() {
+        let mut blocks = HashMap::new();
+        blocks.insert((0, 64, 0), "minecraft:chorus_flower");
+        blocks.insert((1, 64, 0),
+            "minecraft:pointed_dripstone[vertical_direction=0]");
+        blocks.insert((2, 64, 0), "minecraft:decorated_pot");
+        blocks.insert((3, 64, 0), "minecraft:stone");
+        let world = TntWorld { blocks };
+        let hit_goal = |cell: (i32, i32, i32), allow: bool,
+                        drops: bool| {
+            let ctx = TickContext {
+                projectiles_can_break_blocks: allow,
+                do_tile_drops: drops,
+                ..Default::default()
+            };
+            let mut pr = Projectile::new(51, "minecraft:arrow",
+                [0.5, 64.5, 0.5], [0.0; 3], None, 5.0, 0);
+            let mut ev = Vec::new();
+            // Position is deliberately not over the hit cell:
+            // the impact uses the collision's hit_block cell.
+            projectile_hit(&mut pr, None, Some(cell),
+                [cell.0 as f64 + 0.2, cell.1 as f64 + 0.2,
+                 cell.2 as f64 + 0.2],
+                &world, &[], &[], &ctx, &mut ev);
+            (pr.dead, ev)
+        };
+        for (cell, item) in [
+            ((0, 64, 0), "minecraft:chorus_flower"),
+            ((1, 64, 0), "minecraft:pointed_dripstone"),
+            ((2, 64, 0), "minecraft:decorated_pot"),
+        ] {
+            let (dead, ev) = hit_goal(cell, true, true);
+            assert!(dead, "arrow removed after breaking {item}");
+            assert!(ev.iter().any(|e| matches!(e,
+                EntityEvent::SetBlock { x, y, z, name, .. }
+                    if (*x, *y, *z) == cell
+                        && name == "minecraft:air")));
+            assert!(ev.iter().any(|e| matches!(e,
+                EntityEvent::SpawnItem { name, count: 1, .. }
+                    if name == item)));
+            // doTileDrops=false: the block still breaks, but
+            // drops nothing.
+            let (dead, ev) = hit_goal(cell, true, false);
+            assert!(dead);
+            assert!(ev.iter().any(|e| matches!(e,
+                EntityEvent::SetBlock { x, y, z, name, .. }
+                    if (*x, *y, *z) == cell
+                        && name == "minecraft:air")));
+            assert!(!ev.iter().any(|e| matches!(e,
+                EntityEvent::SpawnItem { .. })));
+            // Rule off: block survives, no drop, arrow sticks.
+            let (dead, ev) = hit_goal(cell, false, true);
+            assert!(!dead);
+            assert!(!ev.iter().any(|e| matches!(e,
+                EntityEvent::SetBlock { .. }
+                    | EntityEvent::SpawnItem { .. })));
+        }
+        // Blocks outside the rule list are untouched.
+        let (dead, ev) = hit_goal((3, 64, 0), true, true);
+        assert!(!dead);
+        assert!(!ev.iter().any(|e| matches!(e,
+            EntityEvent::SetBlock { .. }
+                | EntityEvent::SpawnItem { .. })));
     }
 }
 
