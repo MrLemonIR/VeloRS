@@ -318,6 +318,9 @@ Bring an existing Minecraft Bedrock world (from the game, a Realm export, or ano
 
 Block edits you make in an imported world persist in velors' own overlay like any other world; the original Bedrock files are not rewritten.
 
+- **No silent data loss:** table/journal CRC-32C checksums are verified; spawn-area, legacy-terrain and extra block-data records, non-water second-layer blocks, raw block-entity/entity/pending-tick NBT and player records are preserved, and every remaining loss (unknown blocks, substitutions, dropped second-layer cells, legacy terrain not converted to blocks, corrupt journal records) is reported in the import metadata.
+- **Export back to Bedrock:** `pocketrust::bedrock_import::export_leveldb` writes a self-contained Bedrock world folder (LevelDB with CURRENT/MANIFEST and a CRC-checked journal) and `export_mcworld` packages the same world as a `.mcworld`; both stream chunk by chunk, leave the native store untouched, and round-trip through import again.
+
 Edited blocks live in a per-dimension overlay, so breaking and placing works everywhere and new joiners see the edits. Worlds, player data and edits persist across restarts with periodic autosave.
 
 ### Entity System

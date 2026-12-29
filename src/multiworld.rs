@@ -1538,6 +1538,14 @@ pub fn metadata_json(md: &ImportedMetadata) -> Json {
         "dimension_chunk_counts": md.dimension_chunk_counts,
         "unknown_blocks": md.unknown_blocks,
         "substituted_blocks": md.substituted_blocks,
+        "spawn_area_records": md.spawn_area_records,
+        "legacy_terrain_chunks": md.legacy_terrain_chunks,
+        "extra_block_data_records": md.extra_block_data_records,
+        "second_layer_blocks": md.second_layer_blocks,
+        "second_layer_blocks_dropped": md.second_layer_blocks_dropped,
+        "crc_errors": md.crc_errors,
+        "player_records": md.player_records,
+        "losses": md.losses_json(),
     })
 }
 

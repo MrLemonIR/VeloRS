@@ -15,15 +15,20 @@
 //! Conversion details:
 //! * Bedrock LevelDB (Mojang variant): `.ldb`/`.sst` tables and `.log`
 //!   write-ahead logs, raw/snappy/zlib blocks, internal keys with the
-//!   newest sequence winning and deletions honoured. CRCs are not
-//!   verified (a torn tail record in a log simply ends that log).
+//!   newest sequence winning and deletions honoured. Table block
+//!   CRC-32C checksums are verified (a mismatch rejects the import);
+//!   journal record CRC-32C checksums are verified and corrupt/torn
+//!   records are counted in metadata (`crc_errors`) while the torn
+//!   tail ends that log.
 //! * `level.dat` little-endian NBT with its 8-byte header.
 //! * Chunk keys for dimensions 0/1/2; SubChunkPrefix versions 1/8/9
 //!   paletted storages including the second (waterlogged) layer;
 //!   Data2D/Data3D heightmap + biomes; BlockEntity; Entity plus the
 //!   modern `actorprefix`/`digp` entity storage; PendingTicks.
-//!   HardcodedSpawnAreas records are recognised but not preserved
-//!   (there is no field for them in [`ImportedChunk`]).
+//!   HardcodedSpawnAreas, LegacyTerrain and LegacyBlockExtraData raw
+//!   records are preserved verbatim in [`ImportedChunk`] and written
+//!   back on export; LegacyTerrain is still not converted to blocks
+//!   (reported as a loss in [`ImportedMetadata`]).
 //! * Blocks convert by name+states through
 //!   `registry().runtime_id_strict`. A known block with unusable states
 //!   falls back to its closest valid state (unknown state keys dropped,
@@ -33,10 +38,21 @@
 //!   the registry is never emitted. `unknown_blocks` /
 //!   `substituted_blocks` in the metadata count block *instances*.
 //!
-//! Limits (documented, deliberate): legacy pre-1.0 `LegacyTerrain`
-//! chunks and `BlockExtraData` are not converted; second-layer
-//! non-water blocks are dropped; entity/block-entity NBT is preserved
-//! as JSON in the sidecar record shapes, not re-typed field by field.
+//! Loss reporting: legacy pre-1.0 `LegacyTerrain` chunks are preserved
+//! raw but not converted to blocks, non-water second-layer blocks are
+//! preserved as extra cells (`ImportedChunk::second_layer`) and
+//! exported back, unknown blocks become air and are counted, and
+//! substituted blocks are counted. Entity/block-entity NBT is kept
+//! both as JSON in the sidecar record shapes and as typed raw NBT for
+//! lossless export. Player records (`player_*`, `player_server_*`,
+//! `~local_player`) are preserved verbatim in `velors-import-players.dat`.
+//!
+//! Export: [`export_leveldb`] writes a self-contained Bedrock world
+//! folder (`level.dat`, `levelname.txt`, `db/` LevelDB with CURRENT,
+//! MANIFEST and a CRC-checked journal) and [`export_mcworld`] packages
+//! the same world as a `.mcworld` zip. Neither function modifies the
+//! native store or source files; large worlds are streamed chunk by
+//! chunk with bounded batches.
 
 use std::collections::{BTreeMap, HashMap};
 use std::fs::File;
@@ -73,6 +89,39 @@ pub struct ImportedMetadata {
     /// Block instances placed via a substitute/default state instead
     /// of their exact name+states.
     pub substituted_blocks: usize,
+    /// Chunks with a preserved `HardcodedSpawnAreas` raw record.
+    pub spawn_area_records: usize,
+    /// Chunks with a preserved raw pre-1.0 `LegacyTerrain` record
+    /// (the record is re-emitted on export but not converted to blocks).
+    pub legacy_terrain_chunks: usize,
+    /// Chunks with a preserved raw `LegacyBlockExtraData` record.
+    pub extra_block_data_records: usize,
+    /// Non-water second-layer block cells preserved verbatim for export.
+    pub second_layer_blocks: usize,
+    /// Second-layer block cells dropped because no registry state existed.
+    pub second_layer_blocks_dropped: usize,
+    /// Corrupt journal records skipped while reading `.log` files.
+    pub crc_errors: usize,
+    /// Player/player-server key/value records preserved verbatim.
+    pub player_records: usize,
+}
+
+impl ImportedMetadata {
+    /// Structured loss report for API/UI consumers. Zero means the
+    /// corresponding conversion loss was not observed; preserved raw
+    /// records still appear so callers can tell what was carried
+    /// verbatim versus interpreted.
+    pub fn losses_json(&self) -> serde_json::Value {
+        serde_json::json!({
+            "unknown_blocks": self.unknown_blocks,
+            "substituted_blocks": self.substituted_blocks,
+            "second_layer_blocks_dropped": self.second_layer_blocks_dropped,
+            "legacy_terrain_chunks": self.legacy_terrain_chunks,
+            "spawn_area_records": self.spawn_area_records,
+            "extra_block_data_records": self.extra_block_data_records,
+            "crc_errors": self.crc_errors,
+        })
+    }
 }
 
 #[derive(Clone, Debug)]
@@ -88,6 +137,20 @@ pub struct ImportedChunk {
     pub block_entities: Vec<BlockEntity>,
     pub entities: Vec<EntitySpawn>,
     pub ticks: Vec<PendingTick>,
+    /// Non-water second-layer cells: `(subchunk, cell, runtime_hash)`.
+    pub second_layer: Vec<(u8, u16, i32)>,
+    /// Preserved raw NBT value for `HardcodedSpawnAreas`.
+    pub spawn_areas: Vec<u8>,
+    /// Preserved raw value for legacy pre-1.0 `LegacyTerrain`.
+    pub legacy_terrain: Vec<u8>,
+    /// Preserved raw value for `LegacyBlockExtraData`.
+    pub extra_block_data: Vec<u8>,
+    /// Preserved raw typed NBT roots aligned with `block_entities`.
+    pub block_entity_nbt: Vec<Vec<u8>>,
+    /// Preserved raw typed NBT roots aligned with `entities`.
+    pub entity_nbt: Vec<Vec<u8>>,
+    /// Preserved raw `PendingTicks` value (empty when absent).
+    pub pending_ticks_nbt: Vec<u8>,
 }
 
 pub struct ImportedWorldStore {
@@ -282,6 +345,8 @@ pub fn read_metadata_file(dir: &Path) -> Result<Option<ImportedMetadata>, String
 
 const STORE_DAT: &str = "velors-import.dat";
 const STORE_JSON: &str = "velors-import.json";
+const PLAYERS_DAT: &str = "velors-import-players.dat";
+const PLAYERS_MAGIC: &[u8; 8] = b"VPLY1\0\0\0";
 const STORE_MAGIC: &[u8; 8] = b"VIMP1\0\0\0";
 const HEADER_LEN: u64 = 12; // magic + u32 chunk count
 const INDEX_ENTRY_LEN: u64 = 24;
@@ -299,6 +364,8 @@ const MAX_PAYLOAD: usize = 64 * 1024 * 1024;
 const MAX_NBT_NODES: usize = 8_000_000;
 const MAX_NBT_DEPTH: usize = 64;
 const MAX_LEVEL_DAT: u64 = 64 * 1024 * 1024;
+const MAX_PLAYER_RECORDS: usize = 100_000;
+const MAX_PLAYER_TOTAL_BYTES: u64 = 1024 * 1024 * 1024;
 
 fn staging_nonce() -> u64 {
     use std::time::{SystemTime, UNIX_EPOCH};
@@ -561,18 +628,129 @@ impl<'a> NbtReader<'a> {
 
 /// Parse a buffer of concatenated named-root compounds (block entity /
 /// entity / palette-entry sequences). Trailing zero padding is allowed.
-fn parse_nbt_sequence(data: &[u8], cap: usize) -> Result<Vec<Nbt>, String> {
+fn parse_nbt_sequence_raw(
+    data: &[u8],
+    cap: usize,
+) -> Result<Vec<(Nbt, Vec<u8>)>, String> {
     let mut reader = NbtReader::new(data);
     let mut out = Vec::new();
     while reader.remaining() > 0 {
         if reader.data[reader.pos..].iter().all(|&b| b == 0) {
             break;
         }
-        out.push(reader.root()?);
+        let start = reader.pos;
+        let value = reader.root()?;
+        out.push((value, data[start..reader.pos].to_vec()));
         if out.len() > cap {
             return Err("NBT sequence over cap".into());
         }
     }
+    Ok(out)
+}
+
+// Little-endian NBT encoder (Bedrock storage encoding).
+fn nbt_tag_id(value: &Nbt) -> u8 {
+    match value {
+        Nbt::Byte(_) => 1,
+        Nbt::Short(_) => 2,
+        Nbt::Int(_) => 3,
+        Nbt::Long(_) => 4,
+        Nbt::Float(_) => 5,
+        Nbt::Double(_) => 6,
+        Nbt::ByteArray(_) => 7,
+        Nbt::String(_) => 8,
+        Nbt::List(_) => 9,
+        Nbt::Compound(_) => 10,
+        Nbt::IntArray(_) => 11,
+        Nbt::LongArray(_) => 12,
+    }
+}
+
+fn write_nbt_string(out: &mut Vec<u8>, value: &str) -> Result<(), String> {
+    if value.len() > u16::MAX as usize {
+        return Err("NBT: string over u16 length".into());
+    }
+    out.extend_from_slice(&(value.len() as u16).to_le_bytes());
+    out.extend_from_slice(value.as_bytes());
+    Ok(())
+}
+
+fn encode_nbt_value(out: &mut Vec<u8>, value: &Nbt) -> Result<(), String> {
+    match value {
+        Nbt::Byte(v) => out.push(*v as u8),
+        Nbt::Short(v) => out.extend_from_slice(&v.to_le_bytes()),
+        Nbt::Int(v) => out.extend_from_slice(&v.to_le_bytes()),
+        Nbt::Long(v) => out.extend_from_slice(&v.to_le_bytes()),
+        Nbt::Float(v) => out.extend_from_slice(&v.to_le_bytes()),
+        Nbt::Double(v) => out.extend_from_slice(&v.to_le_bytes()),
+        Nbt::ByteArray(bytes) => {
+            if bytes.len() > i32::MAX as usize {
+                return Err("NBT: byte array over cap".into());
+            }
+            out.extend_from_slice(&(bytes.len() as i32).to_le_bytes());
+            out.extend_from_slice(bytes);
+        }
+        Nbt::String(text) => write_nbt_string(out, text)?,
+        Nbt::List(items) => {
+            let elem_tag = match items.first() {
+                Some(first) => nbt_tag_id(first),
+                None => 0,
+            };
+            if items.iter().any(|item| nbt_tag_id(item) != elem_tag) {
+                return Err("NBT: mixed list element types".into());
+            }
+            if items.len() > i32::MAX as usize {
+                return Err("NBT: list over cap".into());
+            }
+            out.push(elem_tag);
+            out.extend_from_slice(&(items.len() as i32).to_le_bytes());
+            for item in items {
+                encode_nbt_value(out, item)?;
+            }
+        }
+        Nbt::Compound(entries) => {
+            for (key, child) in entries {
+                if key.len() > u16::MAX as usize {
+                    return Err("NBT: compound name over cap".into());
+                }
+                out.push(nbt_tag_id(child));
+                write_nbt_string(out, key)?;
+                encode_nbt_value(out, child)?;
+            }
+            out.push(0);
+        }
+        Nbt::IntArray(items) => {
+            if items.len() > i32::MAX as usize {
+                return Err("NBT: int array over cap".into());
+            }
+            out.extend_from_slice(&(items.len() as i32).to_le_bytes());
+            for v in items {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+        Nbt::LongArray(items) => {
+            if items.len() > i32::MAX as usize {
+                return Err("NBT: long array over cap".into());
+            }
+            out.extend_from_slice(&(items.len() as i32).to_le_bytes());
+            for v in items {
+                out.extend_from_slice(&v.to_le_bytes());
+            }
+        }
+    }
+    Ok(())
+}
+
+/// Encode one named-root compound (empty root name), the shape used by
+/// Bedrock block entities, entities and palette entries.
+fn encode_nbt_root(value: &Nbt) -> Result<Vec<u8>, String> {
+    if !matches!(value, Nbt::Compound(_)) {
+        return Err("NBT: root must be a compound".into());
+    }
+    let mut out = Vec::new();
+    out.push(10u8);
+    out.extend_from_slice(&0u16.to_le_bytes());
+    encode_nbt_value(&mut out, value)?;
     Ok(out)
 }
 
@@ -679,6 +857,51 @@ fn snappy_decompress(data: &[u8], cap: usize) -> Result<Vec<u8>, String> {
 
 const LEVELDB_MAGIC: u64 = 0xdb47_7524_8b80_fb57;
 
+// LevelDB / RocksDB CRC-32C (Castagnoli) with the LevelDB mask.
+const fn make_crc32c_table() -> [u32; 256] {
+    let mut table = [0u32; 256];
+    let mut i = 0usize;
+    while i < 256 {
+        let mut crc = i as u32;
+        let mut bit = 0;
+        while bit < 8 {
+            crc = if crc & 1 != 0 {
+                0x82F6_3B78 ^ (crc >> 1)
+            } else {
+                crc >> 1
+            };
+            bit += 1;
+        }
+        table[i] = crc;
+        i += 1;
+    }
+    table
+}
+static CRC32C_TABLE: [u32; 256] = make_crc32c_table();
+
+fn crc32c(data: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    for &byte in data {
+        let index = ((crc ^ byte as u32) & 0xff) as usize;
+        crc = CRC32C_TABLE[index] ^ (crc >> 8);
+    }
+    !crc
+}
+
+fn mask_crc32c(crc: u32) -> u32 {
+    crc.rotate_right(15).wrapping_add(0xa282_ead8)
+}
+
+fn journal_record_crc(kind: u8, payload: &[u8]) -> u32 {
+    let mut crc = !0u32;
+    crc = CRC32C_TABLE[((crc ^ kind as u32) & 0xff) as usize] ^ (crc >> 8);
+    for &byte in payload {
+        let index = ((crc ^ byte as u32) & 0xff) as usize;
+        crc = CRC32C_TABLE[index] ^ (crc >> 8);
+    }
+    mask_crc32c(!crc)
+}
+
 #[derive(Clone, Debug)]
 enum ValueLoc {
     /// Value lives in a table data block; re-read on demand so the
@@ -694,6 +917,8 @@ struct LevelDb {
     /// user key -> (newest sequence, location or None when deleted)
     index: HashMap<Vec<u8>, (u64, Option<ValueLoc>)>,
     block_cache: Mutex<HashMap<(usize, u64), Arc<Vec<(Vec<u8>, Vec<u8>)>>>>,
+    /// Number of journal records skipped because their checksum failed.
+    crc_errors: usize,
 }
 
 fn read_varint(data: &[u8], pos: &mut usize) -> Result<u64, String> {
@@ -719,8 +944,8 @@ fn read_block_handle(data: &[u8], pos: &mut usize) -> Result<(u64, u64), String>
     Ok((offset, len))
 }
 
-/// Decompress one table block (payload + 1 compression byte + 4 CRC
-/// bytes; CRC intentionally not verified).
+/// Decompress one table block payload (the CRC trailer is checked by
+/// the caller).
 fn decompress_block(raw: &[u8], compression: u8) -> Result<Vec<u8>, String> {
     match compression {
         0 => {
@@ -833,6 +1058,7 @@ impl LevelDb {
             files: Vec::new(),
             index: HashMap::new(),
             block_cache: Mutex::new(HashMap::new()),
+            crc_errors: 0,
         };
         for path in &tables {
             db.index_table(path)?;
@@ -870,8 +1096,18 @@ impl LevelDb {
         file.seek(SeekFrom::Start(offset))
             .map_err(|e| format!("leveldb seek: {e}"))?;
         file.read_exact(&mut raw).map_err(|e| format!("leveldb read block: {e}"))?;
-        let compression = raw[len as usize];
-        decompress_block(&raw[..len as usize], compression)
+        let payload_len = len as usize;
+        let compression = raw[payload_len];
+        let stored = u32::from_le_bytes(
+            raw[payload_len + 1..payload_len + 5].try_into().unwrap(),
+        );
+        let actual = mask_crc32c(crc32c(&raw[..payload_len + 1]));
+        if stored != actual {
+            return Err(format!(
+                "leveldb: table block CRC mismatch at offset {offset}"
+            ));
+        }
+        decompress_block(&raw[..payload_len], compression)
     }
 
     fn index_table(&mut self, path: &Path) -> Result<(), String> {
@@ -923,25 +1159,42 @@ impl LevelDb {
 
     fn index_log(&mut self, path: &Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
-        // 32 KiB blocks of records: crc32 u32, length u16, type u8.
-        // A torn/corrupt tail (crash mid-write) ends the log quietly.
+        // 32 KiB blocks of records: crc32c u32, length u16, type u8.
+        // A torn/corrupt tail (crash mid-write) ends the log; a bad
+        // checksum is counted as a CRC error and reported in metadata.
         let mut batch: Vec<u8> = Vec::new();
         let mut in_batch = false;
         let mut pos = 0usize;
-        while pos + 7 <= data.len() {
+        while pos < data.len() {
             let block_remaining = 32 * 1024 - (pos % (32 * 1024));
             if block_remaining < 7 {
                 pos += block_remaining;
                 continue;
             }
-            let len = u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
-            let kind = data[pos + 6];
-            pos += 7;
-            if pos + len > data.len() || len > block_remaining - 7 {
+            if pos + 7 > data.len() {
                 break; // torn tail
             }
-            let payload = &data[pos..pos + len];
-            pos += len;
+            if data[pos..pos + 7].iter().all(|&b| b == 0) {
+                // Preallocated / zero-filled remainder of a block.
+                pos += block_remaining;
+                continue;
+            }
+            let stored_crc =
+                u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
+            let len = u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
+            let kind = data[pos + 6];
+            if !matches!(kind, 1..=4) {
+                break; // unknown record type: stop this log
+            }
+            if len > block_remaining - 7 || pos + 7 + len > data.len() {
+                break; // torn tail
+            }
+            let payload = &data[pos + 7..pos + 7 + len];
+            if journal_record_crc(kind, payload) != stored_crc {
+                self.crc_errors += 1;
+                break; // checksum failure: ignore this record and the tail
+            }
+            pos += 7 + len;
             match kind {
                 1 => {
                     // Full record.
@@ -964,12 +1217,17 @@ impl LevelDb {
                 4 => {
                     if in_batch {
                         batch.extend_from_slice(payload);
+                        if batch.len() > MAX_VALUE_LEN * 4 {
+                            return Err("leveldb: log batch over cap".into());
+                        }
                         let complete = std::mem::take(&mut batch);
                         self.apply_write_batch(&complete)?;
+                    } else {
+                        self.crc_errors += 1;
                     }
                     in_batch = false;
                 }
-                _ => break, // unknown record type: stop this log
+                _ => unreachable!(),
             }
         }
         Ok(())
@@ -1333,12 +1591,21 @@ fn decode_biome_storage(data: &[u8]) -> Result<(Vec<i32>, usize), String> {
 // ---------------------------------------------------------------------
 
 const TAG_DATA3D: u8 = 43;
+const TAG_VERSION: u8 = 44;
 const TAG_DATA2D: u8 = 45;
+const TAG_DATA2D_LEGACY: u8 = 46;
 const TAG_SUBCHUNK: u8 = 47;
+const TAG_LEGACY_TERRAIN: u8 = 48;
 const TAG_BLOCK_ENTITY: u8 = 49;
 const TAG_ENTITY: u8 = 50;
 const TAG_PENDING_TICKS: u8 = 51;
-const TAG_HARDCODED_SPAWN_AREAS: u8 = 56;
+const TAG_LEGACY_BLOCK_EXTRA_DATA: u8 = 52;
+const TAG_FINALIZED_STATE: u8 = 54;
+const TAG_BORDER_BLOCKS: u8 = 56;
+const TAG_HARDCODED_SPAWN_AREAS: u8 = 57;
+const TAG_RANDOM_TICKS: u8 = 58;
+const TAG_VERSION_OLD: u8 = 118;
+const CHUNK_VERSION: u8 = 42;
 
 #[derive(Default)]
 struct ChunkKeys {
@@ -1349,7 +1616,9 @@ struct ChunkKeys {
     block_entity: Option<Vec<u8>>,
     entity: Option<Vec<u8>>,
     pending_ticks: Option<Vec<u8>>,
-    hardcoded_spawn_areas: bool,
+    spawn_areas: Option<Vec<u8>>,
+    legacy_terrain: Option<Vec<u8>>,
+    extra_block_data: Option<Vec<u8>>,
 }
 
 /// Parse a chunk key: cx i32 LE, cz i32 LE, [dimension i32 LE],
@@ -1382,8 +1651,16 @@ struct ConvertedChunk {
     block_entities: Vec<BlockEntity>,
     entities: Vec<EntitySpawn>,
     ticks: Vec<PendingTick>,
+    second_layer: Vec<(u8, u16, i32)>,
+    spawn_areas: Vec<u8>,
+    legacy_terrain: Vec<u8>,
+    extra_block_data: Vec<u8>,
+    block_entity_nbt: Vec<Vec<u8>>,
+    entity_nbt: Vec<Vec<u8>>,
+    pending_ticks_nbt: Vec<u8>,
     unknown_blocks: usize,
     substituted_blocks: usize,
+    second_layer_dropped: usize,
 }
 
 const MIN_Y: i32 = -64;
@@ -1424,6 +1701,8 @@ fn convert_chunk(
     let mut water = vec![0u8; SUBCHUNKS * 4096 / 8];
     let mut unknown_blocks = 0usize;
     let mut substituted_blocks = 0usize;
+    let mut second_layer_blocks: Vec<(u8, u16, i32)> = Vec::new();
+    let mut second_layer_dropped = 0usize;
 
     for (&key_sub, key) in &keys.subchunks {
         let Some(value) = db.get(key)? else { continue };
@@ -1447,20 +1726,40 @@ fn convert_chunk(
                 ConvertKind::UnknownAir => unknown_blocks += 1,
             }
         }
-        // Second layer: waterlogged state. Water under air becomes a
-        // plain water block; water under a solid sets the bitmap.
+        // Second layer: waterlogged state, plus verbatim preservation
+        // of non-water second-layer cells for lossless export. Water
+        // under air becomes a plain water block; water under a solid
+        // sets the waterlogged bitmap.
         if let Some(second) = layers.get(1) {
             for (i, &palette_index) in second.indices.iter().enumerate() {
-                if !is_water_name(&second.names[palette_index as usize]) {
+                let second_index = palette_index as usize;
+                if is_water_name(&second.names[second_index]) {
+                    let current = chunk.blocks[base + i];
+                    if current == air {
+                        chunk.blocks[base + i] = second.palette[second_index].0;
+                    } else if !is_water_name(&first.names[first.indices[i] as usize]) {
+                        let bit = base + i;
+                        water[bit / 8] |= 1 << (bit % 8);
+                    }
                     continue;
                 }
-                let current = chunk.blocks[base + i];
-                if current == air {
-                    chunk.blocks[base + i] = second.palette[palette_index as usize].0;
-                } else if !is_water_name(&first.names[first.indices[i] as usize]) {
-                    let bit = base + i;
-                    water[bit / 8] |= 1 << (bit % 8);
+                let (runtime, kind) = second.palette[second_index];
+                if runtime == air {
+                    continue;
                 }
+                match kind {
+                    ConvertKind::Exact => {}
+                    ConvertKind::Substituted => substituted_blocks += 1,
+                    ConvertKind::UnknownAir => {
+                        unknown_blocks += 1;
+                        second_layer_dropped += 1;
+                        continue;
+                    }
+                }
+                if second_layer_blocks.len() >= SUBCHUNKS * 4096 {
+                    return Err("second layer over cap".into());
+                }
+                second_layer_blocks.push((sub as u8, i as u16, runtime));
             }
         }
     }
@@ -1498,10 +1797,12 @@ fn convert_chunk(
     apply_biomes(db, dim, keys, &mut chunk)?;
 
     let mut block_entities = Vec::new();
+    let mut block_entity_nbt = Vec::new();
     if let Some(key) = &keys.block_entity {
         if let Some(value) = db.get(key)? {
-            for nbt in parse_nbt_sequence(&value, 100_000)? {
+            for (nbt, raw) in parse_nbt_sequence_raw(&value, 100_000)? {
                 if let Some(record) = block_entity_from_nbt(&nbt) {
+                    block_entity_nbt.push(raw);
                     block_entities.push(record);
                 }
             }
@@ -1509,10 +1810,12 @@ fn convert_chunk(
     }
 
     let mut entities = Vec::new();
+    let mut entity_nbt = Vec::new();
     if let Some(key) = &keys.entity {
         if let Some(value) = db.get(key)? {
-            for nbt in parse_nbt_sequence(&value, 100_000)? {
+            for (nbt, raw) in parse_nbt_sequence_raw(&value, 100_000)? {
                 if let Some(record) = entity_from_nbt(&nbt) {
+                    entity_nbt.push(raw);
                     entities.push(record);
                 }
             }
@@ -1525,6 +1828,7 @@ fn convert_chunk(
                 let mut reader = NbtReader::new(&value);
                 if let Ok(nbt) = reader.root() {
                     if let Some(record) = entity_from_nbt(&nbt) {
+                        entity_nbt.push(value.clone());
                         entities.push(record);
                     }
                 }
@@ -1533,11 +1837,23 @@ fn convert_chunk(
     }
 
     let mut ticks = Vec::new();
+    let mut pending_ticks_nbt = Vec::new();
     if let Some(key) = &keys.pending_ticks {
         if let Some(value) = db.get(key)? {
+            pending_ticks_nbt = value.clone();
             ticks = pending_ticks_from_nbt(&value)?;
         }
     }
+
+    let raw_or_empty = |key: &Option<Vec<u8>>| -> Result<Vec<u8>, String> {
+        match key {
+            Some(key) => Ok(db.get(key)?.unwrap_or_default()),
+            None => Ok(Vec::new()),
+        }
+    };
+    let spawn_areas = raw_or_empty(&keys.spawn_areas)?;
+    let legacy_terrain = raw_or_empty(&keys.legacy_terrain)?;
+    let extra_block_data = raw_or_empty(&keys.extra_block_data)?;
 
     Ok(ConvertedChunk {
         chunk,
@@ -1545,8 +1861,16 @@ fn convert_chunk(
         block_entities,
         entities,
         ticks,
+        second_layer: second_layer_blocks,
+        spawn_areas,
+        legacy_terrain,
+        extra_block_data,
+        block_entity_nbt,
+        entity_nbt,
+        pending_ticks_nbt,
         unknown_blocks,
         substituted_blocks,
+        second_layer_dropped,
     })
 }
 
@@ -1871,7 +2195,7 @@ fn encode_chunk_payload(converted: &ConvertedChunk) -> Vec<u8> {
     let air = crate::registry::air_hash();
     let chunk = &converted.chunk;
     let mut w = PayloadWriter { buf: Vec::new() };
-    w.u8(1); // payload version
+    w.u8(2); // payload version
     w.i32(chunk.top_y);
     for height in chunk.heights {
         w.u16(height as i16 as u16);
@@ -1898,7 +2222,13 @@ fn encode_chunk_payload(converted: &ConvertedChunk) -> Vec<u8> {
     let mut sub_payloads: Vec<Vec<u8>> = Vec::new();
     for sub in 0..stored_subs {
         let blocks = &chunk.blocks[sub * 4096..(sub + 1) * 4096];
-        if blocks.iter().all(|&b| b == air) {
+        let has_second = converted
+            .second_layer
+            .iter()
+            .any(|&(second_sub, _, _)| second_sub as usize == sub);
+        let has_water = (sub * 512..(sub + 1) * 512)
+            .any(|byte| converted.water.get(byte).is_some_and(|&b| b != 0));
+        if blocks.iter().all(|&b| b == air) && !has_second && !has_water {
             continue;
         }
         let mut palette: Vec<i32> = Vec::new();
@@ -1989,6 +2319,25 @@ fn encode_chunk_payload(converted: &ConvertedChunk) -> Vec<u8> {
         w.i32(tick.block_hash);
         w.i32(tick.delay);
     }
+    // Version 2 additions (preserved bytes / second-layer cells).
+    w.u32(converted.second_layer.len() as u32);
+    for &(sub, cell, runtime) in &converted.second_layer {
+        w.u8(sub);
+        w.u16(cell);
+        w.i32(runtime);
+    }
+    w.bytes(&converted.spawn_areas);
+    w.bytes(&converted.legacy_terrain);
+    w.bytes(&converted.extra_block_data);
+    w.bytes(&converted.pending_ticks_nbt);
+    w.u32(converted.block_entity_nbt.len() as u32);
+    for raw in &converted.block_entity_nbt {
+        w.bytes(raw);
+    }
+    w.u32(converted.entity_nbt.len() as u32);
+    for raw in &converted.entity_nbt {
+        w.bytes(raw);
+    }
     w.buf
 }
 
@@ -1999,7 +2348,8 @@ fn decode_chunk_payload(
 ) -> Result<ImportedChunk, String> {
     let air = crate::registry::air_hash();
     let mut r = PayloadReader { data: payload, pos: 0 };
-    if r.u8()? != 1 {
+    let version = r.u8()?;
+    if version != 1 && version != 2 {
         return Err("payload: unsupported version".into());
     }
     let mut chunk = empty_chunk(entry.chunk_x, entry.chunk_z, seed);
@@ -2073,10 +2423,6 @@ fn decode_chunk_payload(
         }
         highest_sub = highest_sub.max(sub);
     }
-    let keep_subs = (highest_sub + 1)
-        .max((((chunk.top_y - MIN_Y) / 16) as usize + 1).clamp(1, SUBCHUNKS))
-        .min(SUBCHUNKS);
-    chunk.blocks.truncate(keep_subs * 4096);
     let water = r.bytes()?;
     let be_count = r.count(100_000)?;
     let mut block_entities = Vec::with_capacity(be_count);
@@ -2118,6 +2464,53 @@ fn decode_chunk_payload(
             delay: r.i32()?,
         });
     }
+    let mut second_layer = Vec::new();
+    let mut spawn_areas = Vec::new();
+    let mut legacy_terrain = Vec::new();
+    let mut extra_block_data = Vec::new();
+    let mut pending_ticks_nbt = Vec::new();
+    let mut block_entity_nbt = Vec::new();
+    let mut entity_nbt = Vec::new();
+    if version == 2 {
+        let second_count = r.count(SUBCHUNKS * 4096)?;
+        second_layer.reserve(second_count);
+        for _ in 0..second_count {
+            let sub = r.u8()?;
+            let cell = r.u16()?;
+            let runtime = r.i32()?;
+            if sub as usize >= SUBCHUNKS || cell as usize >= 4096 {
+                return Err("payload: second layer cell out of range".into());
+            }
+            second_layer.push((sub, cell, runtime));
+        }
+        spawn_areas = r.bytes()?;
+        legacy_terrain = r.bytes()?;
+        extra_block_data = r.bytes()?;
+        pending_ticks_nbt = r.bytes()?;
+        let be_raw_count = r.count(100_000)?;
+        for _ in 0..be_raw_count {
+            block_entity_nbt.push(r.bytes()?);
+        }
+        let entity_raw_count = r.count(100_000)?;
+        for _ in 0..entity_raw_count {
+            entity_nbt.push(r.bytes()?);
+        }
+        if block_entity_nbt.len() != block_entities.len()
+            || entity_nbt.len() != entities.len()
+        {
+            return Err("payload: raw NBT count mismatch".into());
+        }
+    }
+    let second_high = second_layer
+        .iter()
+        .map(|&(sub, _, _)| sub as usize + 1)
+        .max()
+        .unwrap_or(0);
+    let keep_subs = (highest_sub + 1)
+        .max(second_high)
+        .max((((chunk.top_y - MIN_Y) / 16) as usize + 1).clamp(1, SUBCHUNKS))
+        .min(SUBCHUNKS);
+    chunk.blocks.truncate(keep_subs * 4096);
     Ok(ImportedChunk {
         dimension: entry.dimension,
         chunk_x: entry.chunk_x,
@@ -2127,6 +2520,13 @@ fn decode_chunk_payload(
         block_entities,
         entities,
         ticks,
+        second_layer,
+        spawn_areas,
+        legacy_terrain,
+        extra_block_data,
+        block_entity_nbt,
+        entity_nbt,
+        pending_ticks_nbt,
     })
 }
 
@@ -2147,6 +2547,14 @@ fn metadata_to_json(metadata: &ImportedMetadata) -> String {
         "dimension_chunk_counts": metadata.dimension_chunk_counts,
         "unknown_blocks": metadata.unknown_blocks,
         "substituted_blocks": metadata.substituted_blocks,
+        "spawn_area_records": metadata.spawn_area_records,
+        "legacy_terrain_chunks": metadata.legacy_terrain_chunks,
+        "extra_block_data_records": metadata.extra_block_data_records,
+        "second_layer_blocks": metadata.second_layer_blocks,
+        "second_layer_blocks_dropped": metadata.second_layer_blocks_dropped,
+        "crc_errors": metadata.crc_errors,
+        "player_records": metadata.player_records,
+        "losses": metadata.losses_json(),
     })
     .to_string()
 }
@@ -2169,6 +2577,17 @@ fn metadata_from_json(value: &serde_json::Value) -> Result<ImportedMetadata, Str
             v => v
                 .as_i64()
                 .map(|n| Some(n as i32))
+                .ok_or_else(|| format!("metadata: {key} not a number")),
+        }
+    };
+    // Newer fields default to 0 so version-1 metadata files keep
+    // opening unchanged.
+    let opt_usize = |key: &str| -> Result<usize, String> {
+        match value.get(key) {
+            None | Some(serde_json::Value::Null) => Ok(0),
+            Some(v) => v
+                .as_u64()
+                .map(|n| n as usize)
                 .ok_or_else(|| format!("metadata: {key} not a number")),
         }
     };
@@ -2207,6 +2626,13 @@ fn metadata_from_json(value: &serde_json::Value) -> Result<ImportedMetadata, Str
         substituted_blocks: get("substituted_blocks")?
             .as_u64()
             .ok_or("metadata: substituted_blocks not number")? as usize,
+        spawn_area_records: opt_usize("spawn_area_records")?,
+        legacy_terrain_chunks: opt_usize("legacy_terrain_chunks")?,
+        extra_block_data_records: opt_usize("extra_block_data_records")?,
+        second_layer_blocks: opt_usize("second_layer_blocks")?,
+        second_layer_blocks_dropped: opt_usize("second_layer_blocks_dropped")?,
+        crc_errors: opt_usize("crc_errors")?,
+        player_records: opt_usize("player_records")?,
     })
 }
 
@@ -2490,7 +2916,8 @@ fn import_world_dir(
         }
         match tag {
             TAG_SUBCHUNK | TAG_DATA2D | TAG_DATA3D | TAG_BLOCK_ENTITY | TAG_ENTITY
-            | TAG_PENDING_TICKS | TAG_HARDCODED_SPAWN_AREAS => {}
+            | TAG_PENDING_TICKS | TAG_HARDCODED_SPAWN_AREAS | TAG_LEGACY_TERRAIN
+            | TAG_LEGACY_BLOCK_EXTRA_DATA => {}
             _ => continue,
         }
         let entry = chunks.entry((dim, cx, cz)).or_default();
@@ -2505,12 +2932,24 @@ fn import_world_dir(
             TAG_BLOCK_ENTITY => entry.block_entity = Some(key.clone()),
             TAG_ENTITY => entry.entity = Some(key.clone()),
             TAG_PENDING_TICKS => entry.pending_ticks = Some(key.clone()),
-            TAG_HARDCODED_SPAWN_AREAS => entry.hardcoded_spawn_areas = true,
+            TAG_HARDCODED_SPAWN_AREAS => entry.spawn_areas = Some(key.clone()),
+            TAG_LEGACY_TERRAIN => entry.legacy_terrain = Some(key.clone()),
+            TAG_LEGACY_BLOCK_EXTRA_DATA => entry.extra_block_data = Some(key.clone()),
             _ => unreachable!(),
         }
     }
     if chunks.len() > MAX_CHUNKS {
         return Err("world: chunk count over cap".into());
+    }
+    let mut player_keys: Vec<Vec<u8>> = Vec::new();
+    for (key, (_, loc)) in &db.index {
+        if loc.is_some() && is_player_key(key) {
+            player_keys.push(key.clone());
+        }
+    }
+    player_keys.sort();
+    if player_keys.len() > MAX_PLAYER_RECORDS {
+        return Err("world: player record count over cap".into());
     }
 
     // Stream payloads into a temp .dat with the index area reserved,
@@ -2519,6 +2958,8 @@ fn import_world_dir(
     let nonce = staging_nonce();
     let tmp_dat = target_dir.join(format!(".{STORE_DAT}.tmp-{}-{nonce}", std::process::id()));
     let tmp_json = target_dir.join(format!(".{STORE_JSON}.tmp-{}-{nonce}", std::process::id()));
+    let tmp_players =
+        target_dir.join(format!(".{PLAYERS_DAT}.tmp-{}-{nonce}", std::process::id()));
     let result = (|| -> Result<ImportedMetadata, String> {
         let mut out = File::create(&tmp_dat)
             .map_err(|e| format!("create {}: {e}", tmp_dat.display()))?;
@@ -2530,6 +2971,11 @@ fn import_world_dir(
         let mut dimension_chunk_counts = [0usize; 3];
         let mut unknown_blocks = 0usize;
         let mut substituted_blocks = 0usize;
+        let mut spawn_area_records = 0usize;
+        let mut legacy_terrain_chunks = 0usize;
+        let mut extra_block_data_records = 0usize;
+        let mut second_layer_blocks = 0usize;
+        let mut second_layer_blocks_dropped = 0usize;
         for (&(dim, cx, cz), keys) in &chunks {
             let actor_uids = match digp.get(&(dim, cx, cz)) {
                 Some(digp_key) => match db.get(digp_key)? {
@@ -2554,6 +3000,17 @@ fn import_world_dir(
             .map_err(|e| format!("chunk ({dim},{cx},{cz}): {e}"))?;
             unknown_blocks += converted.unknown_blocks;
             substituted_blocks += converted.substituted_blocks;
+            second_layer_blocks += converted.second_layer.len();
+            second_layer_blocks_dropped += converted.second_layer_dropped;
+            if !converted.spawn_areas.is_empty() {
+                spawn_area_records += 1;
+            }
+            if !converted.legacy_terrain.is_empty() {
+                legacy_terrain_chunks += 1;
+            }
+            if !converted.extra_block_data.is_empty() {
+                extra_block_data_records += 1;
+            }
             dimension_chunk_counts[dim as usize] += 1;
             let payload = deflate(&encode_chunk_payload(&converted))?;
             out.write_all(&payload).map_err(|e| format!("write store: {e}"))?;
@@ -2582,6 +3039,8 @@ fn import_world_dir(
         out.sync_all().map_err(|e| format!("sync store: {e}"))?;
         drop(out);
 
+        let player_records = write_players_file(&tmp_players, &db, &player_keys)?;
+
         let metadata = ImportedMetadata {
             level_name: level_name.clone(),
             seed: level.seed,
@@ -2594,11 +3053,20 @@ fn import_world_dir(
             dimension_chunk_counts,
             unknown_blocks,
             substituted_blocks,
+            spawn_area_records,
+            legacy_terrain_chunks,
+            extra_block_data_records,
+            second_layer_blocks,
+            second_layer_blocks_dropped,
+            crc_errors: db.crc_errors,
+            player_records,
         };
         std::fs::write(&tmp_json, metadata_to_json(&metadata))
             .map_err(|e| format!("write {}: {e}", tmp_json.display()))?;
         std::fs::rename(&tmp_dat, target_dir.join(STORE_DAT))
             .map_err(|e| format!("install store: {e}"))?;
+        std::fs::rename(&tmp_players, target_dir.join(PLAYERS_DAT))
+            .map_err(|e| format!("install players: {e}"))?;
         std::fs::rename(&tmp_json, target_dir.join(STORE_JSON))
             .map_err(|e| format!("install metadata: {e}"))?;
         Ok(metadata)
@@ -2606,8 +3074,104 @@ fn import_world_dir(
     if result.is_err() {
         let _ = std::fs::remove_file(&tmp_dat);
         let _ = std::fs::remove_file(&tmp_json);
+        let _ = std::fs::remove_file(&tmp_players);
     }
     result
+}
+
+fn is_player_key(key: &[u8]) -> bool {
+    key.starts_with(b"player_") || key == b"~local_player"
+}
+
+fn write_players_file(
+    path: &Path,
+    db: &LevelDb,
+    keys: &[Vec<u8>],
+) -> Result<usize, String> {
+    let mut out = File::create(path)
+        .map_err(|e| format!("create {}: {e}", path.display()))?;
+    out.write_all(PLAYERS_MAGIC)
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    out.write_all(&0u32.to_le_bytes())
+        .map_err(|e| format!("write {}: {e}", path.display()))?;
+    let mut count: u32 = 0;
+    let mut total: u64 = 0;
+    for key in keys {
+        let Some(value) = db.get(key)? else { continue };
+        if key.len() > MAX_VALUE_LEN || value.len() > MAX_VALUE_LEN {
+            return Err("player record over size cap".into());
+        }
+        total = total
+            .saturating_add(8 + key.len() as u64 + value.len() as u64);
+        if total > MAX_PLAYER_TOTAL_BYTES {
+            return Err("player records over total size cap".into());
+        }
+        if count as usize >= MAX_PLAYER_RECORDS {
+            return Err("player record count over cap".into());
+        }
+        out.write_all(&(key.len() as u32).to_le_bytes())
+            .map_err(|e| format!("write players: {e}"))?;
+        out.write_all(&(value.len() as u32).to_le_bytes())
+            .map_err(|e| format!("write players: {e}"))?;
+        out.write_all(key).map_err(|e| format!("write players: {e}"))?;
+        out.write_all(&value).map_err(|e| format!("write players: {e}"))?;
+        count += 1;
+    }
+    out.seek(SeekFrom::Start(PLAYERS_MAGIC.len() as u64))
+        .map_err(|e| format!("seek players: {e}"))?;
+    out.write_all(&count.to_le_bytes())
+        .map_err(|e| format!("write players: {e}"))?;
+    out.sync_all().map_err(|e| format!("sync players: {e}"))?;
+    Ok(count as usize)
+}
+
+fn read_players_file(dir: &Path) -> Result<Vec<(Vec<u8>, Vec<u8>)>, String> {
+    let path = dir.join(PLAYERS_DAT);
+    if !path.is_file() {
+        return Ok(Vec::new());
+    }
+    let data = std::fs::read(&path)
+        .map_err(|e| format!("read {}: {e}", path.display()))?;
+    if data.len() < PLAYERS_MAGIC.len() + 4 || &data[..PLAYERS_MAGIC.len()] != PLAYERS_MAGIC {
+        return Err(format!("{}: bad players header", path.display()));
+    }
+    let count = u32::from_le_bytes(
+        data[PLAYERS_MAGIC.len()..PLAYERS_MAGIC.len() + 4].try_into().unwrap(),
+    ) as usize;
+    if count > MAX_PLAYER_RECORDS {
+        return Err(format!("{}: player count over cap", path.display()));
+    }
+    let mut pos = PLAYERS_MAGIC.len() + 4;
+    let mut out = Vec::with_capacity(count.min(4096));
+    let mut total: u64 = 0;
+    for _ in 0..count {
+        if data.len().saturating_sub(pos) < 8 {
+            return Err(format!("{}: truncated player record", path.display()));
+        }
+        let key_len = u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap()) as usize;
+        let value_len =
+            u32::from_le_bytes(data[pos + 4..pos + 8].try_into().unwrap()) as usize;
+        pos += 8;
+        if key_len > MAX_VALUE_LEN || value_len > MAX_VALUE_LEN {
+            return Err(format!("{}: player record over cap", path.display()));
+        }
+        total = total.saturating_add(8 + key_len as u64 + value_len as u64);
+        if total > MAX_PLAYER_TOTAL_BYTES {
+            return Err(format!("{}: player records over cap", path.display()));
+        }
+        let end_key = pos.checked_add(key_len).ok_or("player key overflow")?;
+        let end_val = end_key.checked_add(value_len).ok_or("player value overflow")?;
+        if end_val > data.len() {
+            return Err(format!("{}: truncated player data", path.display()));
+        }
+        let key = data[pos..end_key].to_vec();
+        if !is_player_key(&key) {
+            return Err(format!("{}: unexpected player key", path.display()));
+        }
+        out.push((key, data[end_key..end_val].to_vec()));
+        pos = end_val;
+    }
+    Ok(out)
 }
 
 fn fallback_level_name(source: &Path) -> String {
@@ -2634,6 +3198,1153 @@ fn parse_chunk_coords(key: &[u8]) -> Option<(i32, i32, i32)> {
         }
         _ => None,
     }
+}
+
+// ---------------------------------------------------------------------
+// Export: native store -> Bedrock LevelDB world folder / .mcworld
+// ---------------------------------------------------------------------
+
+/// Result summary for [`export_leveldb`] / [`export_mcworld`].
+#[derive(Clone, Debug, PartialEq)]
+pub struct ExportReport {
+    pub chunks: usize,
+    /// Non-air block cells written across all dimensions.
+    pub blocks: usize,
+    pub block_entities: usize,
+    pub entities: usize,
+    pub pending_ticks: usize,
+    pub players: usize,
+    pub spawn_area_records: usize,
+    pub legacy_terrain_chunks: usize,
+    pub extra_block_data_records: usize,
+    pub second_layer_blocks: usize,
+    /// Loss counters carried over from the imported metadata.
+    pub unknown_blocks: usize,
+    pub substituted_blocks: usize,
+    pub second_layer_blocks_dropped: usize,
+    pub crc_errors: usize,
+    /// Bytes written to the output (LevelDB world total / zip size).
+    pub bytes_written: u64,
+}
+
+fn push_uvarint_export(out: &mut Vec<u8>, mut value: u64) {
+    loop {
+        if value < 0x80 {
+            out.push(value as u8);
+            return;
+        }
+        out.push((value as u8 & 0x7f) | 0x80);
+        value >>= 7;
+    }
+}
+
+struct JournalFileWriter {
+    out: File,
+    block_pos: usize,
+    written: u64,
+}
+
+impl JournalFileWriter {
+    fn create(path: &Path) -> Result<Self, String> {
+        let out = File::create(path)
+            .map_err(|e| format!("create {}: {e}", path.display()))?;
+        Ok(Self { out, block_pos: 0, written: 0 })
+    }
+
+    fn write_all_counted(&mut self, bytes: &[u8]) -> Result<(), String> {
+        self.out.write_all(bytes).map_err(|e| format!("write journal: {e}"))?;
+        self.written += bytes.len() as u64;
+        Ok(())
+    }
+
+    /// Write one LevelDB journal record, splitting into FIRST/MIDDLE/
+    /// LAST fragments at 32 KiB block boundaries with CRC-32C.
+    fn write_record(&mut self, data: &[u8]) -> Result<(), String> {
+        const BLOCK: usize = 32 * 1024;
+        let mut offset = 0usize;
+        let mut first = true;
+        loop {
+            let remaining = BLOCK - self.block_pos;
+            if remaining < 8 {
+                if remaining > 0 {
+                    let pad = [0u8; 7];
+                    self.write_all_counted(&pad[..remaining])?;
+                    self.block_pos = 0;
+                }
+                continue;
+            }
+            let avail = remaining - 7;
+            let chunk = (data.len() - offset).min(avail);
+            let last = offset + chunk == data.len();
+            let kind = if first && last {
+                1u8
+            } else if first {
+                2u8
+            } else if last {
+                4u8
+            } else {
+                3u8
+            };
+            let payload = &data[offset..offset + chunk];
+            let crc = journal_record_crc(kind, payload);
+            self.write_all_counted(&crc.to_le_bytes())?;
+            self.write_all_counted(&(chunk as u16).to_le_bytes())?;
+            self.write_all_counted(&[kind])?;
+            self.write_all_counted(payload)?;
+            self.block_pos += 7 + chunk;
+            if self.block_pos == BLOCK {
+                self.block_pos = 0;
+            }
+            offset += chunk;
+            first = false;
+            if last {
+                return Ok(());
+            }
+        }
+    }
+
+    fn sync_all(&self) -> Result<(), String> {
+        self.out.sync_all().map_err(|e| format!("sync journal: {e}"))
+    }
+}
+
+/// Streams puts into a LevelDB write-ahead log as bounded write
+/// batches. The batch payload is only held in memory up to
+/// `MAX_EXPORT_BATCH_BYTES` (or one oversized single value).
+struct LevelDbLogWriter {
+    journal: JournalFileWriter,
+    batch: Vec<u8>,
+    ops: u32,
+    next_seq: u64,
+}
+
+const MAX_EXPORT_BATCH_BYTES: usize = 512 * 1024;
+
+impl LevelDbLogWriter {
+    fn create(path: &Path) -> Result<Self, String> {
+        Ok(Self {
+            journal: JournalFileWriter::create(path)?,
+            batch: Vec::with_capacity(MAX_EXPORT_BATCH_BYTES + 4096),
+            ops: 0,
+            next_seq: 1,
+        })
+    }
+
+    fn put(&mut self, key: &[u8], value: &[u8]) -> Result<(), String> {
+        let need = 1 + 10 + key.len() + 10 + value.len();
+        if self.ops > 0 && self.batch.len() + need > MAX_EXPORT_BATCH_BYTES {
+            self.flush_batch()?;
+        }
+        if self.ops == 0 {
+            self.batch.clear();
+            self.batch.extend_from_slice(&self.next_seq.to_le_bytes());
+            self.batch.extend_from_slice(&0u32.to_le_bytes());
+        }
+        self.batch.push(1); // kTypeValue
+        push_uvarint_export(&mut self.batch, key.len() as u64);
+        self.batch.extend_from_slice(key);
+        push_uvarint_export(&mut self.batch, value.len() as u64);
+        self.batch.extend_from_slice(value);
+        self.ops += 1;
+        if self.batch.len() >= MAX_EXPORT_BATCH_BYTES {
+            self.flush_batch()?;
+        }
+        Ok(())
+    }
+
+    fn flush_batch(&mut self) -> Result<(), String> {
+        if self.ops == 0 {
+            return Ok(());
+        }
+        let count = self.ops.to_le_bytes();
+        self.batch[8..12].copy_from_slice(&count);
+        self.journal.write_record(&self.batch)?;
+        self.next_seq += self.ops as u64;
+        self.ops = 0;
+        self.batch.clear();
+        Ok(())
+    }
+
+    fn finish(mut self) -> Result<(u64, u64), String> {
+        self.flush_batch()?;
+        self.journal.sync_all()?;
+        Ok((self.next_seq, self.journal.written))
+    }
+}
+
+fn make_chunk_key_pub(
+    dim: i32,
+    cx: i32,
+    cz: i32,
+    tag: u8,
+    sub: Option<i8>,
+) -> Vec<u8> {
+    let mut key = Vec::with_capacity(14);
+    key.extend_from_slice(&cx.to_le_bytes());
+    key.extend_from_slice(&cz.to_le_bytes());
+    if dim != 0 {
+        key.extend_from_slice(&dim.to_le_bytes());
+    }
+    key.push(tag);
+    if let Some(sub) = sub {
+        key.push(sub as u8);
+    }
+    key
+}
+
+fn chunk_coords_bytes(dim: i32, cx: i32, cz: i32) -> Vec<u8> {
+    let mut out = Vec::with_capacity(12);
+    out.extend_from_slice(&cx.to_le_bytes());
+    out.extend_from_slice(&cz.to_le_bytes());
+    if dim != 0 {
+        out.extend_from_slice(&dim.to_le_bytes());
+    }
+    out
+}
+
+fn bits_for_palette_len(len: usize) -> u8 {
+    match len {
+        0..=1 => 0,
+        2 => 1,
+        3..=4 => 2,
+        5..=8 => 3,
+        9..=16 => 4,
+        17..=32 => 5,
+        33..=64 => 6,
+        65..=256 => 8,
+        _ => 16,
+    }
+}
+
+fn pack_indices_into(out: &mut Vec<u8>, indices: &[u16; 4096], bits: u8) {
+    if bits == 0 {
+        return;
+    }
+    let per_word = 32 / bits as usize;
+    let word_count = 4096usize.div_ceil(per_word);
+    for word_index in 0..word_count {
+        let mut word: u32 = 0;
+        for slot in 0..per_word {
+            let index = word_index * per_word + slot;
+            if index < 4096 {
+                word |= (indices[index] as u32) << (slot * bits as usize);
+            }
+        }
+        out.extend_from_slice(&word.to_le_bytes());
+    }
+}
+
+fn palette_entry_nbt_for_runtime(
+    runtime: i32,
+    cache: &mut HashMap<i32, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if let Some(bytes) = cache.get(&runtime) {
+        return Ok(bytes.clone());
+    }
+    let reg = crate::registry::registry();
+    let (name, index) = reg
+        .by_hash
+        .get(&runtime)
+        .ok_or_else(|| format!("export: block runtime id {runtime} not in registry"))?;
+    let def = reg
+        .block(name)
+        .ok_or_else(|| format!("export: block {name} missing from registry"))?;
+    let state = def
+        .states
+        .get(*index)
+        .ok_or_else(|| format!("export: state {index} out of range for {name}"))?;
+    let mut states = Vec::with_capacity(def.state_keys.len());
+    for (key, value) in def.state_keys.iter().zip(state.iter()) {
+        let nbt = match value {
+            StateValue::Str(s) => Nbt::String(s.clone()),
+            StateValue::Int(i) => match reg.state_key_types.get(key).copied() {
+                Some('b') => Nbt::Byte(*i as i8),
+                Some('s') => Nbt::String(i.to_string()),
+                _ => Nbt::Int(*i as i32),
+            },
+        };
+        states.push((key.clone(), nbt));
+    }
+    let entry = Nbt::Compound(vec![
+        ("name".to_string(), Nbt::String(name.clone())),
+        ("states".to_string(), Nbt::Compound(states)),
+        ("version".to_string(), Nbt::Int(18_168_865)),
+    ]);
+    let bytes = encode_nbt_root(&entry)?;
+    cache.insert(runtime, bytes.clone());
+    Ok(bytes)
+}
+
+fn encode_block_layer(
+    blocks: &[i32],
+    palette_cache: &mut HashMap<i32, Vec<u8>>,
+) -> Result<Vec<u8>, String> {
+    if blocks.len() != 4096 {
+        return Err("export: subchunk block count is not 4096".into());
+    }
+    let mut palette: Vec<i32> = Vec::new();
+    let mut lookup: HashMap<i32, u16> = HashMap::new();
+    let mut indices = [0u16; 4096];
+    for (i, &runtime) in blocks.iter().enumerate() {
+        let index = match lookup.get(&runtime) {
+            Some(&index) => index,
+            None => {
+                if palette.len() >= 4096 {
+                    return Err("export: palette overflow".into());
+                }
+                let index = palette.len() as u16;
+                palette.push(runtime);
+                lookup.insert(runtime, index);
+                index
+            }
+        };
+        indices[i] = index;
+    }
+    let bits = bits_for_palette_len(palette.len());
+    let mut out = Vec::new();
+    out.push((bits << 1) as u8);
+    pack_indices_into(&mut out, &indices, bits);
+    out.extend_from_slice(&(palette.len() as i32).to_le_bytes());
+    for runtime in palette {
+        out.extend_from_slice(&palette_entry_nbt_for_runtime(runtime, palette_cache)?);
+    }
+    Ok(out)
+}
+
+fn encode_biome_layer(values: &[i32; 4096]) -> Result<Vec<u8>, String> {
+    let mut palette: Vec<i32> = Vec::new();
+    let mut lookup: HashMap<i32, u16> = HashMap::new();
+    let mut indices = [0u16; 4096];
+    for (i, &biome) in values.iter().enumerate() {
+        let index = match lookup.get(&biome) {
+            Some(&index) => index,
+            None => {
+                let index = palette.len() as u16;
+                palette.push(biome);
+                lookup.insert(biome, index);
+                index
+            }
+        };
+        indices[i] = index;
+    }
+    if palette.len() > 4096 {
+        return Err("export: biome palette overflow".into());
+    }
+    let bits = bits_for_palette_len(palette.len());
+    let mut out = Vec::new();
+    out.push((bits << 1) as u8);
+    pack_indices_into(&mut out, &indices, bits);
+    out.extend_from_slice(&(palette.len() as i32).to_le_bytes());
+    for biome in palette {
+        out.extend_from_slice(&biome.to_le_bytes());
+    }
+    Ok(out)
+}
+
+fn encode_chunk_data3d(chunk: &ChunkData, dim: i32) -> Result<Vec<u8>, String> {
+    // Native store either keeps the 1.21.50 registry biome ids (the
+    // substitute table only downgrades newer ids). Write them as-is so
+    // re-import maps them back to the same ids.
+    let (base_y, storage_count) = if dim == 0 { (MIN_Y, SUBCHUNKS) } else { (0, 16) };
+    let mut storages: Vec<[i32; 4096]> = Vec::with_capacity(storage_count);
+    for _ in 0..storage_count {
+        let mut cells = [0i32; 4096];
+        for lx in 0..16usize {
+            for lz in 0..16usize {
+                let biome = chunk.biomes[lx * 16 + lz];
+                for ly in 0..16usize {
+                    cells[(lx << 8) | (lz << 4) | ly] = biome;
+                }
+            }
+        }
+        storages.push(cells);
+    }
+    // Overlay cave quart samples at the importer's sample coordinates.
+    for sub in 0..SUBCHUNKS {
+        for lyq in 0..4usize {
+            let y = MIN_Y + (sub * 16 + lyq * 4) as i32;
+            let rel = y - base_y;
+            if rel < 0 {
+                continue;
+            }
+            let storage = (rel / 16) as usize;
+            let ly = (rel % 16) as usize;
+            if storage >= storage_count {
+                continue;
+            }
+            for qx in 0..4usize {
+                for qz in 0..4usize {
+                    let cell_index = sub * 64 + (lyq * 4 + qx) * 4 + qz;
+                    if let Some(cave) = chunk.cave_quarts[cell_index] {
+                        let lx = qx * 4;
+                        let lz = qz * 4;
+                        storages[storage][(lx << 8) | (lz << 4) | ly] = cave;
+                    }
+                }
+            }
+        }
+    }
+    let mut out = Vec::new();
+    out.extend_from_slice(&[0u8; 512]); // heightmap slot (ignored on import)
+    for storage in &storages {
+        out.extend_from_slice(&encode_biome_layer(storage)?);
+    }
+    Ok(out)
+}
+
+fn nbt_from_json_value(value: &serde_json::Value) -> Nbt {
+    use serde_json::Value;
+    match value {
+        Value::Null => Nbt::Byte(0),
+        Value::Bool(b) => Nbt::Byte(if *b { 1 } else { 0 }),
+        Value::Number(n) => {
+            if let Some(i) = n.as_i64() {
+                if i32::try_from(i).is_ok() {
+                    Nbt::Int(i as i32)
+                } else {
+                    Nbt::Long(i)
+                }
+            } else if let Some(u) = n.as_u64() {
+                if let Ok(i) = i64::try_from(u) {
+                    Nbt::Long(i)
+                } else {
+                    Nbt::Long(u as i64)
+                }
+            } else {
+                Nbt::Double(n.as_f64().unwrap_or(0.0))
+            }
+        }
+        Value::String(s) => Nbt::String(s.clone()),
+        Value::Array(items) => {
+            Nbt::List(items.iter().map(nbt_from_json_value).collect())
+        }
+        Value::Object(map) => Nbt::Compound(
+            map.iter()
+                .map(|(k, v)| (k.clone(), nbt_from_json_value(v)))
+                .collect(),
+        ),
+    }
+}
+
+fn block_entity_nbt_fallback(record: &BlockEntity) -> Result<Vec<u8>, String> {
+    let parsed: serde_json::Value = serde_json::from_str(&record.data_json)
+        .unwrap_or(serde_json::Value::Null);
+    let mut root = nbt_from_json_value(&parsed);
+    if !matches!(root, Nbt::Compound(_)) {
+        root = Nbt::Compound(vec![
+            ("id".to_string(), Nbt::String("Chest".to_string())),
+        ]);
+    }
+    if let Nbt::Compound(entries) = &mut root {
+        let ensure_int = |entries: &mut Vec<(String, Nbt)>,
+                          key: &str,
+                          value: i32| {
+            if let Some((_, v)) = entries.iter_mut().find(|(k, _)| k == key) {
+                *v = Nbt::Int(value);
+            } else {
+                entries.push((key.to_string(), Nbt::Int(value)));
+            }
+        };
+        ensure_int(entries, "x", record.x);
+        ensure_int(entries, "y", record.y);
+        ensure_int(entries, "z", record.z);
+    }
+    encode_nbt_root(&root)
+}
+
+fn entity_nbt_fallback(record: &EntitySpawn) -> Result<Vec<u8>, String> {
+    let parsed: serde_json::Value = if record.nbt_json.trim().is_empty() {
+        serde_json::Value::Null
+    } else {
+        serde_json::from_str(&record.nbt_json)
+            .unwrap_or(serde_json::Value::Null)
+    };
+    let mut root = nbt_from_json_value(&parsed);
+    if !matches!(root, Nbt::Compound(_)) {
+        root = Nbt::Compound(Vec::new());
+    }
+    let entries = match &mut root {
+        Nbt::Compound(entries) => entries,
+        _ => unreachable!(),
+    };
+    let set = |entries: &mut Vec<(String, Nbt)>, key: &str, value: Nbt| {
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+            *slot = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
+    };
+    if !entries.iter().any(|(k, _)| k == "identifier") {
+        set(
+            entries,
+            "identifier",
+            Nbt::String(record.identifier.clone()),
+        );
+    }
+    set(
+        entries,
+        "Pos",
+        Nbt::List(vec![
+            Nbt::Double(record.x),
+            Nbt::Double(record.y),
+            Nbt::Double(record.z),
+        ]),
+    );
+    set(
+        entries,
+        "Rotation",
+        Nbt::List(vec![Nbt::Float(record.yaw), Nbt::Float(record.pitch)]),
+    );
+    set(entries, "Persistent", Nbt::Byte(record.persistent as i8));
+    encode_nbt_root(&root)
+}
+
+fn prepare_entity_nbt(
+    raw: Option<&[u8]>,
+    record: &EntitySpawn,
+    next_uid: &mut i64,
+    used_uids: &mut std::collections::HashSet<i64>,
+) -> Result<(i64, Vec<u8>), String> {
+    let mut root = match raw {
+        Some(bytes) if !bytes.is_empty() => NbtReader::new(bytes).root()?,
+        _ => {
+            let bytes = entity_nbt_fallback(record)?;
+            NbtReader::new(&bytes).root()?
+        }
+    };
+    let entries = match &mut root {
+        Nbt::Compound(entries) => entries,
+        _ => return Err("export: entity NBT root is not a compound".into()),
+    };
+    let existing = entries
+        .iter()
+        .find(|(k, _)| k == "UniqueID" || k == "UniqueId")
+        .and_then(|(_, v)| v.as_i64());
+    let uid = match existing {
+        Some(uid) if !used_uids.contains(&uid) => uid,
+        _ => {
+            while used_uids.contains(next_uid) {
+                *next_uid = next_uid.saturating_add(1);
+            }
+            let uid = *next_uid;
+            *next_uid = next_uid.saturating_add(1);
+            uid
+        }
+    };
+    used_uids.insert(uid);
+    let set = |entries: &mut Vec<(String, Nbt)>, key: &str, value: Nbt| {
+        if let Some((_, slot)) = entries.iter_mut().find(|(k, _)| k == key) {
+            *slot = value;
+        } else {
+            entries.push((key.to_string(), value));
+        }
+    };
+    if let Some(pos) = entries.iter().position(|(k, _)| k == "UniqueId") {
+        entries[pos].0 = "UniqueID".to_string();
+    }
+    set(entries, "UniqueID", Nbt::Long(uid));
+    if !entries.iter().any(|(k, _)| k == "identifier") {
+        set(
+            entries,
+            "identifier",
+            Nbt::String(record.identifier.clone()),
+        );
+    }
+    if !entries.iter().any(|(k, _)| k == "Pos") {
+        set(
+            entries,
+            "Pos",
+            Nbt::List(vec![
+                Nbt::Double(record.x),
+                Nbt::Double(record.y),
+                Nbt::Double(record.z),
+            ]),
+        );
+    }
+    if !entries.iter().any(|(k, _)| k == "Rotation") {
+        set(
+            entries,
+            "Rotation",
+            Nbt::List(vec![Nbt::Float(record.yaw), Nbt::Float(record.pitch)]),
+        );
+    }
+    if !entries.iter().any(|(k, _)| k == "Persistent") {
+        set(entries, "Persistent", Nbt::Byte(record.persistent as i8));
+    }
+    let bytes = encode_nbt_root(&root)?;
+    Ok((uid, bytes))
+}
+
+fn pending_ticks_nbt_fallback(ticks: &[PendingTick]) -> Result<Vec<u8>, String> {
+    if ticks.is_empty() {
+        return Ok(Vec::new());
+    }
+    let mut tick_entries = Vec::with_capacity(ticks.len());
+    for tick in ticks {
+        let (name, _index) = crate::registry::registry()
+            .by_hash
+            .get(&tick.block_hash)
+            .cloned()
+            .ok_or_else(|| format!(
+                "export: pending tick block runtime id {} not in registry",
+                tick.block_hash
+            ))?;
+        tick_entries.push(Nbt::Compound(vec![
+            ("x".to_string(), Nbt::Int(tick.x)),
+            ("y".to_string(), Nbt::Int(tick.y)),
+            ("z".to_string(), Nbt::Int(tick.z)),
+            ("time".to_string(), Nbt::Long(tick.delay as i64)),
+            (
+                "blockState".to_string(),
+                Nbt::Compound(vec![
+                    ("name".to_string(), Nbt::String(name)),
+                    ("states".to_string(), Nbt::Compound(Vec::new())),
+                ]),
+            ),
+        ]));
+    }
+    let root = Nbt::Compound(vec![
+        ("currentTick".to_string(), Nbt::Int(0)),
+        ("tickList".to_string(), Nbt::List(tick_entries)),
+    ]);
+    encode_nbt_root(&root)
+}
+
+fn build_level_dat(metadata: &ImportedMetadata) -> Result<Vec<u8>, String> {
+    let spawn_x = (metadata.spawn[0] - 0.5).floor() as i32;
+    let spawn_y = metadata.spawn[1].floor() as i32;
+    let spawn_z = (metadata.spawn[2] - 0.5).floor() as i32;
+    let mut entries = vec![
+        ("LevelName".to_string(), Nbt::String(metadata.level_name.clone())),
+        ("RandomSeed".to_string(), Nbt::Long(metadata.seed)),
+        ("SpawnX".to_string(), Nbt::Int(spawn_x)),
+        ("SpawnY".to_string(), Nbt::Int(spawn_y)),
+        ("SpawnZ".to_string(), Nbt::Int(spawn_z)),
+        ("Generator".to_string(), Nbt::Int(
+            if metadata.generator.eq_ignore_ascii_case("flat")
+                || metadata.generator.eq_ignore_ascii_case("void")
+            {
+                2
+            } else {
+                1
+            },
+        )),
+        ("StorageVersion".to_string(), Nbt::Int(10)),
+    ];
+    if let Some(gamemode) = metadata.gamemode {
+        entries.push(("GameType".to_string(), Nbt::Int(gamemode)));
+    }
+    if let Some(difficulty) = metadata.difficulty {
+        entries.push(("Difficulty".to_string(), Nbt::Int(difficulty)));
+    }
+    if let Some(time) = metadata.time {
+        entries.push(("Time".to_string(), Nbt::Long(time)));
+    }
+    if metadata.generator.eq_ignore_ascii_case("void") {
+        entries.push((
+            "FlatWorldLayers".to_string(),
+            Nbt::String(
+                r#"{"biome_id":1,"block_layers":[{"block_name":"minecraft:air","count":1}],"encoding_version":6,"structure_options":null}"#
+                    .to_string(),
+            ),
+        ));
+    }
+    let root = Nbt::Compound(entries);
+    let nbt = encode_nbt_root(&root)?;
+    let mut out = Vec::with_capacity(8 + nbt.len());
+    out.extend_from_slice(&10u32.to_le_bytes());
+    out.extend_from_slice(&(nbt.len() as u32).to_le_bytes());
+    out.extend_from_slice(&nbt);
+    Ok(out)
+}
+
+fn write_manifest(
+    db_dir: &Path,
+    comparer: &str,
+    log_num: u64,
+    next_file: u64,
+    last_seq: u64,
+) -> Result<u64, String> {
+    let mut edit = Vec::new();
+    edit.push(1); // comparer
+    push_uvarint_export(&mut edit, comparer.len() as u64);
+    edit.extend_from_slice(comparer.as_bytes());
+    edit.push(2); // log number
+    push_uvarint_export(&mut edit, log_num);
+    edit.push(3); // next file number
+    push_uvarint_export(&mut edit, next_file);
+    edit.push(4); // last sequence
+    push_uvarint_export(&mut edit, last_seq);
+
+    let manifest_path = db_dir.join("MANIFEST-000001");
+    let mut journal = JournalFileWriter::create(&manifest_path)?;
+    journal.write_record(&edit)?;
+    journal.sync_all()?;
+    let manifest_bytes = journal.written;
+
+    let current_path = db_dir.join("CURRENT");
+    {
+        let mut current = File::create(&current_path)
+            .map_err(|e| format!("create {}: {e}", current_path.display()))?;
+        current
+            .write_all(b"MANIFEST-000001\n")
+            .map_err(|e| format!("write CURRENT: {e}"))?;
+        current.sync_all().map_err(|e| format!("sync CURRENT: {e}"))?;
+    }
+    Ok(manifest_bytes)
+}
+
+fn build_world_dir(
+    store: &ImportedWorldStore,
+    native_dir: &Path,
+    world_dir: &Path,
+    palette_cache: &mut HashMap<i32, Vec<u8>>,
+) -> Result<ExportReport, String> {
+    let db_dir = world_dir.join("db");
+    std::fs::create_dir_all(&db_dir)
+        .map_err(|e| format!("create {}: {e}", db_dir.display()))?;
+
+    let level_dat = build_level_dat(store.metadata())?;
+    std::fs::write(world_dir.join("level.dat"), &level_dat)
+        .map_err(|e| format!("write level.dat: {e}"))?;
+    std::fs::write(
+        world_dir.join("levelname.txt"),
+        format!("{}\n", store.metadata().level_name),
+    )
+    .map_err(|e| format!("write levelname.txt: {e}"))?;
+
+    let log_num = 2u64;
+    let log_path = db_dir.join(format!("{log_num:06}.log"));
+    let mut writer = LevelDbLogWriter::create(&log_path)?;
+
+    let metadata = store.metadata();
+    let mut report = ExportReport {
+        chunks: 0,
+        blocks: 0,
+        block_entities: 0,
+        entities: 0,
+        pending_ticks: 0,
+        players: 0,
+        spawn_area_records: 0,
+        legacy_terrain_chunks: 0,
+        extra_block_data_records: 0,
+        second_layer_blocks: 0,
+        unknown_blocks: metadata.unknown_blocks,
+        substituted_blocks: metadata.substituted_blocks,
+        second_layer_blocks_dropped: metadata.second_layer_blocks_dropped,
+        crc_errors: metadata.crc_errors,
+        bytes_written: 0,
+    };
+
+    // Players (raw NBT key/value records, including server data).
+    let players = read_players_file(native_dir)?;
+    for (key, value) in &players {
+        writer.put(key, value)?;
+        report.players += 1;
+    }
+
+    let registry = crate::registry::registry();
+    let air = crate::registry::air_hash();
+    let water_hash = registry
+        .runtime_id_strict("minecraft:water", &[])
+        .ok_or("export: water block missing from registry")?;
+    let mut next_uid: i64 = 1;
+    let mut used_uids: std::collections::HashSet<i64> = std::collections::HashSet::new();
+
+    for entry in &store.index {
+        let imported = store.read_chunk(entry)?;
+        let dim = imported.dimension;
+        let cx = imported.chunk_x;
+        let cz = imported.chunk_z;
+        let chunk = &imported.chunk;
+
+        // Version and finalisation markers.
+        writer.put(
+            &make_chunk_key_pub(dim, cx, cz, TAG_VERSION, None),
+            &[CHUNK_VERSION],
+        )?;
+        writer.put(
+            &make_chunk_key_pub(dim, cx, cz, TAG_FINALIZED_STATE, None),
+            &2u32.to_le_bytes(),
+        )?;
+
+        let stored_subs = chunk.blocks.len() / 4096;
+        let second_by_sub: HashMap<u8, Vec<(u16, i32)>> = {
+            let mut map: HashMap<u8, Vec<(u16, i32)>> = HashMap::new();
+            for &(sub, cell, runtime) in &imported.second_layer {
+                map.entry(sub).or_default().push((cell, runtime));
+            }
+            map
+        };
+        for sub in 0..stored_subs {
+            let first = &chunk.blocks[sub * 4096..(sub + 1) * 4096];
+            let extras = second_by_sub.get(&(sub as u8));
+            let mut has_water = false;
+            for cell in 0..4096usize {
+                let bit = sub * 4096 + cell;
+                if imported
+                    .water
+                    .get(bit / 8)
+                    .is_some_and(|b| b >> (bit % 8) & 1 == 1)
+                {
+                    has_water = true;
+                    break;
+                }
+            }
+            let has_second = extras.is_some_and(|v| !v.is_empty());
+            let first_all_air = first.iter().all(|&b| b == air);
+            if first_all_air && !has_water && !has_second {
+                continue;
+            }
+            let mut layers: Vec<Vec<u8>> = Vec::new();
+            layers.push(encode_block_layer(first, palette_cache)?);
+            if has_water || has_second {
+                let mut second = vec![air; 4096];
+                for cell in 0..4096usize {
+                    let bit = sub * 4096 + cell;
+                    if imported
+                        .water
+                        .get(bit / 8)
+                        .is_some_and(|b| b >> (bit % 8) & 1 == 1)
+                    {
+                        second[cell] = water_hash;
+                    }
+                }
+                if let Some(extras) = extras {
+                    for &(cell, runtime) in extras {
+                        second[cell as usize] = runtime;
+                    }
+                }
+                layers.push(encode_block_layer(&second, palette_cache)?);
+            }
+            let y_index = (MIN_Y + (sub as i32) * 16) / 16;
+            let mut value = Vec::new();
+            value.push(9u8); // subchunk version 9
+            value.push(layers.len() as u8);
+            value.push(y_index as i8 as u8);
+            for layer in &layers {
+                value.extend_from_slice(layer);
+            }
+            writer.put(
+                &make_chunk_key_pub(
+                    dim,
+                    cx,
+                    cz,
+                    TAG_SUBCHUNK,
+                    Some(y_index as i8),
+                ),
+                &value,
+            )?;
+        }
+
+        let data3d = encode_chunk_data3d(chunk, dim)?;
+        writer.put(
+            &make_chunk_key_pub(dim, cx, cz, TAG_DATA3D, None),
+            &data3d,
+        )?;
+
+        // Block entities (concatenated typed NBT roots).
+        if !imported.block_entities.is_empty() {
+            let mut value = Vec::new();
+            let have_raw =
+                imported.block_entity_nbt.len() == imported.block_entities.len();
+            for (i, record) in imported.block_entities.iter().enumerate() {
+                if have_raw {
+                    value.extend_from_slice(&imported.block_entity_nbt[i]);
+                } else {
+                    value.extend_from_slice(&block_entity_nbt_fallback(record)?);
+                }
+                report.block_entities += 1;
+            }
+            writer.put(
+                &make_chunk_key_pub(dim, cx, cz, TAG_BLOCK_ENTITY, None),
+                &value,
+            )?;
+        }
+
+        // Entities in modern digp + actorprefix storage.
+        if !imported.entities.is_empty() {
+            let mut uids: Vec<i64> = Vec::with_capacity(imported.entities.len());
+            for (i, record) in imported.entities.iter().enumerate() {
+                let raw = if i < imported.entity_nbt.len() {
+                    Some(imported.entity_nbt[i].as_slice())
+                } else {
+                    None
+                };
+                let (uid, nbt_bytes) =
+                    prepare_entity_nbt(raw, record, &mut next_uid, &mut used_uids)?;
+                let mut key = b"actorprefix".to_vec();
+                key.extend_from_slice(&uid.to_le_bytes());
+                writer.put(&key, &nbt_bytes)?;
+                uids.push(uid);
+                report.entities += 1;
+            }
+            let mut digp_key = b"digp".to_vec();
+            digp_key.extend_from_slice(&chunk_coords_bytes(dim, cx, cz));
+            let mut digp_value = Vec::with_capacity(uids.len() * 8);
+            for uid in uids {
+                digp_value.extend_from_slice(&uid.to_le_bytes());
+            }
+            writer.put(&digp_key, &digp_value)?;
+        }
+
+        // Pending ticks: preserve the original NBT when available.
+        let ticks_raw = if !imported.pending_ticks_nbt.is_empty() {
+            imported.pending_ticks_nbt.clone()
+        } else {
+            pending_ticks_nbt_fallback(&imported.ticks)?
+        };
+        if !ticks_raw.is_empty() {
+            writer.put(
+                &make_chunk_key_pub(dim, cx, cz, TAG_PENDING_TICKS, None),
+                &ticks_raw,
+            )?;
+            report.pending_ticks += imported.ticks.len();
+        }
+
+        if !imported.spawn_areas.is_empty() {
+            writer.put(
+                &make_chunk_key_pub(dim, cx, cz, TAG_HARDCODED_SPAWN_AREAS, None),
+                &imported.spawn_areas,
+            )?;
+            report.spawn_area_records += 1;
+        }
+        if !imported.legacy_terrain.is_empty() {
+            writer.put(
+                &make_chunk_key_pub(dim, cx, cz, TAG_LEGACY_TERRAIN, None),
+                &imported.legacy_terrain,
+            )?;
+            report.legacy_terrain_chunks += 1;
+        }
+        if !imported.extra_block_data.is_empty() {
+            writer.put(
+                &make_chunk_key_pub(dim, cx, cz, TAG_LEGACY_BLOCK_EXTRA_DATA, None),
+                &imported.extra_block_data,
+            )?;
+            report.extra_block_data_records += 1;
+        }
+
+        report.chunks += 1;
+        report.blocks += chunk.blocks.iter().filter(|&&b| b != air).count();
+        report.second_layer_blocks += imported.second_layer.len();
+    }
+
+    let (_next_seq, log_bytes) = writer.finish()?;
+    // The manifest describes the (empty) table state before this
+    // journal: last sequence 0; journal batches start at sequence 1.
+    let manifest_bytes = write_manifest(
+        &db_dir,
+        "leveldb.BytewiseComparator",
+        log_num,
+        3,
+        0,
+    )?;
+
+    let level_meta = std::fs::metadata(world_dir.join("level.dat"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let levelname_meta = std::fs::metadata(world_dir.join("levelname.txt"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    let current_meta = std::fs::metadata(db_dir.join("CURRENT"))
+        .map(|m| m.len())
+        .unwrap_or(0);
+    report.bytes_written =
+        level_meta + levelname_meta + log_bytes + manifest_bytes + current_meta;
+    Ok(report)
+}
+
+fn clean_abs_path(path: &Path) -> PathBuf {
+    let joined = if path.is_absolute() {
+        path.to_path_buf()
+    } else {
+        std::env::current_dir()
+            .unwrap_or_else(|_| PathBuf::from("."))
+            .join(path)
+    };
+    let mut out = PathBuf::new();
+    for component in joined.components() {
+        use std::path::Component;
+        match component {
+            Component::CurDir => {}
+            Component::ParentDir => {
+                out.pop();
+            }
+            other => out.push(other.as_os_str()),
+        }
+    }
+    out
+}
+
+fn validate_export_destination(
+    native_dir: &Path,
+    destination: &Path,
+) -> Result<PathBuf, String> {
+    let source_canon = std::fs::canonicalize(native_dir)
+        .map_err(|e| format!("resolve {}: {e}", native_dir.display()))?;
+    let dest_clean = clean_abs_path(destination);
+    let dest_canon_parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .and_then(|p| std::fs::canonicalize(p).ok());
+    let dest_check = match (dest_canon_parent, destination.file_name()) {
+        (Some(parent), Some(name)) => parent.join(name),
+        _ => dest_clean.clone(),
+    };
+    if dest_check.starts_with(&source_canon)
+        || dest_clean.starts_with(&source_canon)
+        || dest_check == source_canon
+        || dest_clean == source_canon
+    {
+        return Err(format!(
+            "refusing to write export inside the source store: {}",
+            destination.display()
+        ));
+    }
+    if destination.exists() {
+        return Err(format!(
+            "export destination already exists: {}",
+            destination.display()
+        ));
+    }
+    let parent = destination
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    std::fs::create_dir_all(parent)
+        .map_err(|e| format!("create {}: {e}", parent.display()))?;
+    Ok(destination.to_path_buf())
+}
+
+/// Export a native imported store (`velors-import.json` present in
+/// `native_dir`) as a full Bedrock world folder using a LevelDB `db/`:
+/// `level.dat`, `levelname.txt`, `db/CURRENT`, `db/MANIFEST-000001`
+/// and a CRC-checked LevelDB journal containing chunks, dimensions,
+/// players, entities, block entities (containers) and pending ticks.
+///
+/// The source directory and files are only read. The output is staged
+/// beside `out_world_dir` and renamed into place; an existing
+/// destination is refused rather than overwritten.
+pub fn export_leveldb(
+    native_dir: &Path,
+    out_world_dir: &Path,
+) -> Result<ExportReport, String> {
+    let store = ImportedWorldStore::open_native(native_dir)?
+        .ok_or_else(|| format!(
+            "{} holds no native imported store to export",
+            native_dir.display()
+        ))?;
+    validate_export_destination(native_dir, out_world_dir)?;
+    let parent = out_world_dir
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = parent.join(format!(
+        ".velors-export-world-{}-{}",
+        std::process::id(),
+        staging_nonce()
+    ));
+    let mut palette_cache: HashMap<i32, Vec<u8>> = HashMap::new();
+    let result = (|| -> Result<ExportReport, String> {
+        std::fs::create_dir_all(&stage)
+            .map_err(|e| format!("create {}: {e}", stage.display()))?;
+        build_world_dir(&store, native_dir, &stage, &mut palette_cache)
+    })();
+    match result {
+        Ok(report) => {
+            if let Err(e) = std::fs::rename(&stage, out_world_dir) {
+                let _ = std::fs::remove_dir_all(&stage);
+                return Err(format!("install exported world: {e}"));
+            }
+            Ok(report)
+        }
+        Err(e) => {
+            let _ = std::fs::remove_dir_all(&stage);
+            Err(e)
+        }
+    }
+}
+
+/// Export a native imported store as a `.mcworld` zip (same world
+/// folder contents as [`export_leveldb`], deflated entry by entry).
+/// Neither the native store nor any source archive is modified; an
+/// existing destination is refused.
+pub fn export_mcworld(
+    native_dir: &Path,
+    out_archive: &Path,
+) -> Result<ExportReport, String> {
+    let store = ImportedWorldStore::open_native(native_dir)?
+        .ok_or_else(|| format!(
+            "{} holds no native imported store to export",
+            native_dir.display()
+        ))?;
+    validate_export_destination(native_dir, out_archive)?;
+    let parent = out_archive
+        .parent()
+        .filter(|p| !p.as_os_str().is_empty())
+        .unwrap_or(Path::new("."));
+    let stage = parent.join(format!(
+        ".velors-export-mcworld-{}-{}",
+        std::process::id(),
+        staging_nonce()
+    ));
+    let tmp_zip = parent.join(format!(
+        ".velors-export-zip-{}-{}.tmp",
+        std::process::id(),
+        staging_nonce()
+    ));
+    let mut palette_cache: HashMap<i32, Vec<u8>> = HashMap::new();
+    let result = (|| -> Result<ExportReport, String> {
+        std::fs::create_dir_all(&stage)
+            .map_err(|e| format!("create {}: {e}", stage.display()))?;
+        let mut report = build_world_dir(&store, native_dir, &stage, &mut palette_cache)?;
+        let file = File::create(&tmp_zip)
+            .map_err(|e| format!("create {}: {e}", tmp_zip.display()))?;
+        let mut zip = zip::ZipWriter::new(file);
+        let options = zip::write::SimpleFileOptions::default()
+            .compression_method(zip::CompressionMethod::Deflated);
+        let mut add_file = |name: &str, path: &Path| -> Result<(), String> {
+            let mut input = File::open(path)
+                .map_err(|e| format!("open {}: {e}", path.display()))?;
+            zip.start_file(name, options)
+                .map_err(|e| format!("zip {name}: {e}"))?;
+            std::io::copy(&mut input, &mut zip)
+                .map_err(|e| format!("zip {name}: {e}"))?;
+            Ok(())
+        };
+        add_file("level.dat", &stage.join("level.dat"))?;
+        add_file("levelname.txt", &stage.join("levelname.txt"))?;
+        let db_dir = stage.join("db");
+        let mut db_files: Vec<PathBuf> = std::fs::read_dir(&db_dir)
+            .map_err(|e| format!("read {}: {e}", db_dir.display()))?
+            .filter_map(|entry| entry.ok().map(|e| e.path()))
+            .filter(|path| path.is_file())
+            .collect();
+        db_files.sort();
+        for path in &db_files {
+            let Some(name) = path.file_name().and_then(|n| n.to_str()) else {
+                continue;
+            };
+            add_file(&format!("db/{name}"), path)?;
+        }
+        drop(add_file);
+        let file = zip.finish().map_err(|e| format!("finish zip: {e}"))?;
+        file.sync_all().map_err(|e| format!("sync zip: {e}"))?;
+        let zip_len = file
+            .metadata()
+            .map_err(|e| format!("stat zip: {e}"))?
+            .len();
+        drop(file);
+        std::fs::rename(&tmp_zip, out_archive)
+            .map_err(|e| format!("install {}: {e}", out_archive.display()))?;
+        report.bytes_written = zip_len;
+        Ok(report)
+    })();
+    let _ = std::fs::remove_dir_all(&stage);
+    if result.is_err() {
+        let _ = std::fs::remove_file(&tmp_zip);
+    }
+    result
 }
 
 // ---------------------------------------------------------------------
@@ -2903,9 +4614,12 @@ mod tests {
             (block, 0u8)
         };
         let block_len = payload.len() as u64;
+        let mut crc_input = payload.clone();
+        crc_input.push(compression);
+        let crc = mask_crc32c(crc32c(&crc_input));
         out.extend_from_slice(&payload);
         out.push(compression);
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&crc.to_le_bytes());
         // Index block: separator = last key, value = block handle.
         let index_offset = out.len() as u64;
         let mut handle = varint(0);
@@ -2913,9 +4627,12 @@ mod tests {
         let separator = sorted.last().map(|(k, _)| k.clone()).unwrap_or_default();
         let index_block = leveldb_block(&[(separator, handle)]);
         let index_len = index_block.len() as u64;
+        let mut crc_input = index_block.clone();
+        crc_input.push(0);
+        let crc = mask_crc32c(crc32c(&crc_input));
         out.extend_from_slice(&index_block);
         out.push(0);
-        out.extend_from_slice(&[0; 4]);
+        out.extend_from_slice(&crc.to_le_bytes());
         // Footer: metaindex handle (0,0), index handle, pad, magic.
         let mut footer = varint(0);
         footer.extend_from_slice(&varint(0));
@@ -2943,7 +4660,8 @@ mod tests {
             }
             // Single full record (fixtures stay under 32 KiB).
             assert!(batch.len() < 32 * 1024 - 7);
-            out.extend_from_slice(&[0; 4]); // crc ignored
+            let crc = journal_record_crc(1, &batch);
+            out.extend_from_slice(&crc.to_le_bytes());
             out.extend_from_slice(&(batch.len() as u16).to_le_bytes());
             out.push(1);
             out.extend_from_slice(&batch);
@@ -3014,11 +4732,15 @@ mod tests {
         let mut water_indices = [0u16; 4096];
         water_indices[idx(1, 1, 1)] = 1; // water over stone
         water_indices[idx(6, 1, 6)] = 1; // water over air -> water block
+        water_indices[idx(7, 1, 7)] = 2; // non-water second layer (stone)
         push(
             chunk_key(0, 0, 0, TAG_SUBCHUNK, Some(0)),
             subchunk_v8(&[
                 storage(&indices, &[air.clone(), stone.clone(), grass, unknown, door]),
-                storage(&water_indices, &[air.clone(), water.clone()]),
+                storage(
+                    &water_indices,
+                    &[air.clone(), water.clone(), stone.clone()],
+                ),
             ]),
         );
         // Data3D: 24 biome storages, desert(2) surface, taiga(5) deep.
@@ -3090,6 +4812,29 @@ mod tests {
                 ),
             ]),
         );
+        // Preserved raw records: spawn areas, legacy terrain, extra data.
+        push(
+            chunk_key(0, 0, 0, TAG_HARDCODED_SPAWN_AREAS, None),
+            nbt_root(&[t_list_compound("spawners", &[])]),
+        );
+        push(
+            chunk_key(0, 0, 0, TAG_LEGACY_TERRAIN, None),
+            b"legacy-terrain-raw".to_vec(),
+        );
+        push(
+            chunk_key(0, 0, 0, TAG_LEGACY_BLOCK_EXTRA_DATA, None),
+            b"extra-block-data-raw".to_vec(),
+        );
+        // Player records preserved verbatim in the sidecar.
+        push(
+            b"player_00000000-0000-0000-0000-000000000001".to_vec(),
+            nbt_root(&[t_string("PlayerUUID", "p1")]),
+        );
+        push(
+            b"player_server_00000000-0000-0000-0000-000000000001".to_vec(),
+            nbt_root(&[t_int("SpawnX", 12)]),
+        );
+        push(b"~local_player".to_vec(), nbt_root(&[t_byte("Local", 1)]));
         // Overworld chunk (1,0): Data2D biomes only + v1 subchunk.
         let mut data2d = vec![0u8; 512];
         let mut biome_bytes = [1u8; 256];
@@ -3143,6 +4888,15 @@ mod tests {
         assert_eq!(metadata.dimension_chunk_counts, [2, 1, 0]);
         assert_eq!(metadata.unknown_blocks, 3);
         assert_eq!(metadata.substituted_blocks, 1);
+        assert_eq!(metadata.spawn_area_records, 1);
+        assert_eq!(metadata.legacy_terrain_chunks, 1);
+        assert_eq!(metadata.extra_block_data_records, 1);
+        assert_eq!(metadata.second_layer_blocks, 1);
+        assert_eq!(metadata.second_layer_blocks_dropped, 0);
+        assert_eq!(metadata.crc_errors, 0);
+        assert_eq!(metadata.player_records, 3);
+        assert_eq!(metadata.losses_json()["unknown_blocks"], 3);
+        assert_eq!(metadata.losses_json()["legacy_terrain_chunks"], 1);
 
         let store = ImportedWorldStore::open_native(&target).unwrap().unwrap();
         assert_eq!(store.metadata(), &metadata);
@@ -3191,6 +4945,19 @@ mod tests {
         assert_eq!(imported.ticks.len(), 1);
         assert_eq!(imported.ticks[0].delay, 40);
         assert_eq!(imported.ticks[0].block_hash, runtime("minecraft:stone"));
+        // Non-water second layer preserved for export.
+        assert_eq!(imported.second_layer.len(), 1);
+        assert_eq!(
+            imported.second_layer[0],
+            (4u8, idx(7, 1, 7) as u16, runtime("minecraft:stone"))
+        );
+        // Raw records preserved verbatim.
+        assert!(!imported.spawn_areas.is_empty());
+        assert_eq!(imported.legacy_terrain, b"legacy-terrain-raw");
+        assert_eq!(imported.extra_block_data, b"extra-block-data-raw");
+        assert_eq!(imported.block_entity_nbt.len(), 1);
+        assert_eq!(imported.entity_nbt.len(), 2);
+        assert!(!imported.pending_ticks_nbt.is_empty());
 
         // Data2D chunk: biome transpose z*16+x -> lx*16+lz, v1 stone.
         let other = store.chunk(0, 1, 0).unwrap().unwrap();
@@ -3337,5 +5104,267 @@ mod tests {
         // "abc" literal + copy offset 3 len 6 => "abcabcabc".
         let data = [9u8, (2 << 2), b'a', b'b', b'c', (5 << 2) | 2, 3, 0];
         assert_eq!(snappy_decompress(&data, 1024).unwrap(), b"abcabcabc");
+    }
+
+    fn snapshot_tree(dir: &Path) -> std::collections::BTreeMap<PathBuf, Vec<u8>> {
+        let mut out = std::collections::BTreeMap::new();
+        let mut stack = vec![dir.to_path_buf()];
+        while let Some(path) = stack.pop() {
+            let Ok(read) = std::fs::read_dir(&path) else { continue };
+            for entry in read.flatten() {
+                let child = entry.path();
+                if child.is_dir() {
+                    stack.push(child);
+                } else if child.is_file() {
+                    let rel = child.strip_prefix(dir).unwrap().to_path_buf();
+                    out.insert(rel, std::fs::read(&child).unwrap());
+                }
+            }
+        }
+        out
+    }
+
+    fn assert_chunks_equivalent(a: &ImportedChunk, b: &ImportedChunk) {
+        assert_eq!((a.dimension, a.chunk_x, a.chunk_z), (b.dimension, b.chunk_x, b.chunk_z));
+        assert_eq!(a.chunk.blocks, b.chunk.blocks);
+        assert_eq!(a.chunk.heights, b.chunk.heights);
+        assert_eq!(a.chunk.biomes, b.chunk.biomes);
+        assert_eq!(a.chunk.cave_quarts, b.chunk.cave_quarts);
+        assert_eq!(a.chunk.top_y, b.chunk.top_y);
+        assert_eq!(a.water, b.water);
+        assert_eq!(a.second_layer, b.second_layer);
+        assert_eq!(a.spawn_areas, b.spawn_areas);
+        assert_eq!(a.legacy_terrain, b.legacy_terrain);
+        assert_eq!(a.extra_block_data, b.extra_block_data);
+        assert_eq!(a.pending_ticks_nbt, b.pending_ticks_nbt);
+        assert_eq!(a.block_entity_nbt, b.block_entity_nbt);
+        assert_eq!(a.block_entities.len(), b.block_entities.len());
+        for (x, y) in a.block_entities.iter().zip(b.block_entities.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z));
+            assert_eq!(x.loot_table, y.loot_table);
+            assert_eq!(x.loot_seed, y.loot_seed);
+            assert_eq!(x.data_json, y.data_json);
+        }
+        assert_eq!(a.entities.len(), b.entities.len());
+        for (x, y) in a.entities.iter().zip(b.entities.iter()) {
+            assert_eq!(x.x.to_bits(), y.x.to_bits());
+            assert_eq!(x.y.to_bits(), y.y.to_bits());
+            assert_eq!(x.z.to_bits(), y.z.to_bits());
+            assert_eq!(x.yaw.to_bits(), y.yaw.to_bits());
+            assert_eq!(x.pitch.to_bits(), y.pitch.to_bits());
+            assert_eq!(x.identifier, y.identifier);
+            assert_eq!(x.event, y.event);
+            assert_eq!(x.persistent, y.persistent);
+            assert_eq!(x.source, y.source);
+            assert_eq!(x.one_in, y.one_in);
+            assert_eq!(x.loot_table, y.loot_table);
+        }
+        assert_eq!(a.ticks.len(), b.ticks.len());
+        for (x, y) in a.ticks.iter().zip(b.ticks.iter()) {
+            assert_eq!((x.x, x.y, x.z), (y.x, y.y, y.z));
+            assert_eq!(x.block_hash, y.block_hash);
+            assert_eq!(x.delay, y.delay);
+        }
+    }
+
+    #[test]
+    fn export_round_trip_leveldb_and_mcworld() {
+        let root = temp_dir("export");
+        let world = root.join("world");
+        write_world(&world, false);
+        let native = root.join("native");
+        let md1 = import_source(&world, &native).unwrap();
+        let store1 = ImportedWorldStore::open_native(&native).unwrap().unwrap();
+        let before = snapshot_tree(&native);
+
+        let out_dir = root.join("exported_world");
+        let report = export_leveldb(&native, &out_dir).unwrap();
+        assert_eq!(report.chunks, 3);
+        assert!(report.blocks > 0);
+        assert_eq!(report.block_entities, 1);
+        assert_eq!(report.entities, 2);
+        assert_eq!(report.pending_ticks, 1);
+        assert_eq!(report.players, 3);
+        assert_eq!(report.spawn_area_records, 1);
+        assert_eq!(report.legacy_terrain_chunks, 1);
+        assert_eq!(report.extra_block_data_records, 1);
+        assert_eq!(report.second_layer_blocks, 1);
+        assert_eq!(report.unknown_blocks, 3);
+        assert_eq!(report.substituted_blocks, 1);
+        assert_eq!(report.crc_errors, 0);
+        assert_eq!(report.second_layer_blocks_dropped, 0);
+        assert!(report.bytes_written > 0);
+        assert!(out_dir.join("level.dat").is_file());
+        assert!(out_dir.join("levelname.txt").is_file());
+        assert!(out_dir.join("db/CURRENT").is_file());
+        assert!(out_dir.join("db/MANIFEST-000001").is_file());
+        assert!(out_dir.join("db/000002.log").is_file());
+        // Source store untouched by export.
+        assert_eq!(snapshot_tree(&native), before);
+
+        let reimported = root.join("reimported");
+        let md2 = import_source(&out_dir, &reimported).unwrap();
+        assert_eq!(md2.level_name, md1.level_name);
+        assert_eq!(md2.seed, md1.seed);
+        assert_eq!(md2.spawn, md1.spawn);
+        assert_eq!(md2.gamemode, md1.gamemode);
+        assert_eq!(md2.difficulty, md1.difficulty);
+        assert_eq!(md2.generator, md1.generator);
+        assert_eq!(md2.time, md1.time);
+        assert_eq!(md2.chunk_count, md1.chunk_count);
+        assert_eq!(md2.dimension_chunk_counts, md1.dimension_chunk_counts);
+        assert_eq!(md2.unknown_blocks, 0);
+        assert_eq!(md2.substituted_blocks, 0);
+        assert_eq!(md2.spawn_area_records, md1.spawn_area_records);
+        assert_eq!(md2.legacy_terrain_chunks, md1.legacy_terrain_chunks);
+        assert_eq!(md2.extra_block_data_records, md1.extra_block_data_records);
+        assert_eq!(md2.second_layer_blocks, md1.second_layer_blocks);
+        assert_eq!(md2.second_layer_blocks_dropped, 0);
+        assert_eq!(md2.player_records, 3);
+        assert_eq!(md2.crc_errors, 0);
+
+        let store2 = ImportedWorldStore::open_native(&reimported).unwrap().unwrap();
+        assert_eq!(snapshot_tree(&native), before);
+        for (dim, cx, cz) in [(0, 0, 0), (0, 1, 0), (1, 0, 0)] {
+            let a = store1.chunk(dim, cx, cz).unwrap().unwrap();
+            let b = store2.chunk(dim, cx, cz).unwrap().unwrap();
+            assert_chunks_equivalent(&a, &b);
+        }
+
+        // .mcworld is a zip of the same world folder and round-trips.
+        let archive = root.join("exported.mcworld");
+        let zip_report = export_mcworld(&native, &archive).unwrap();
+        assert_eq!(zip_report.chunks, report.chunks);
+        assert_eq!(zip_report.players, report.players);
+        assert_eq!(zip_report.second_layer_blocks, report.second_layer_blocks);
+        assert_eq!(zip_report.bytes_written, std::fs::metadata(&archive).unwrap().len());
+        assert_eq!(snapshot_tree(&native), before);
+        let from_zip = root.join("from_zip");
+        let md3 = import_source(&archive, &from_zip).unwrap();
+        assert_eq!(md3.spawn_area_records, md1.spawn_area_records);
+        assert_eq!(md3.player_records, 3);
+        let store3 = ImportedWorldStore::open_native(&from_zip).unwrap().unwrap();
+        let a = store1.chunk(0, 0, 0).unwrap().unwrap();
+        let b = store3.chunk(0, 0, 0).unwrap().unwrap();
+        assert_chunks_equivalent(&a, &b);
+
+        // Destination guards: existing output and paths inside source refused.
+        assert!(export_leveldb(&native, &out_dir).is_err());
+        assert!(export_mcworld(&native, &archive).is_err());
+        assert!(export_leveldb(&native, &out_dir.join("nested")).is_err());
+        let inside = native.join("nested/export");
+        assert!(export_leveldb(&native, &inside).is_err());
+        assert!(!native.join("nested").exists());
+        assert_eq!(snapshot_tree(&native), before);
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn table_crc_mismatch_rejected() {
+        let root = temp_dir("table-crc");
+        let world = root.join("world");
+        write_world(&world, false);
+        let table_path = world.join("db/000001.ldb");
+        let mut bytes = std::fs::read(&table_path).unwrap();
+        bytes[10] ^= 0xff;
+        std::fs::write(&table_path, bytes).unwrap();
+        let target = root.join("target");
+        let err = import_source(&world, &target).unwrap_err();
+        assert!(err.contains("CRC"), "unexpected error: {err}");
+        assert!(!target.join(STORE_DAT).exists());
+        assert!(!target.join(STORE_JSON).exists());
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn journal_crc_error_counted_and_tail_skipped() {
+        let root = temp_dir("log-crc");
+        let world = root.join("world");
+        write_world(&world, false);
+        let dirt = palette_entry("minecraft:dirt", &[]);
+        let replacement = subchunk_v8(&[filled_storage(0, &[dirt])]);
+        let mut log = leveldb_log(&[
+            (
+                1000,
+                vec![(1, chunk_key(0, 0, 0, TAG_SUBCHUNK, Some(0)), Some(replacement))],
+            ),
+            (
+                1001,
+                vec![(0, chunk_key(1, 0, 0, TAG_SUBCHUNK, Some(0)), None)],
+            ),
+        ]);
+        let first_len = u16::from_le_bytes(log[4..6].try_into().unwrap()) as usize;
+        let second_start = 7 + first_len;
+        log[second_start] ^= 0xff; // corrupt second record's checksum
+        std::fs::write(world.join("db/000002.log"), log).unwrap();
+        let target = root.join("target");
+        let metadata = import_source(&world, &target).unwrap();
+        assert_eq!(metadata.crc_errors, 1);
+        assert_eq!(metadata.dimension_chunk_counts, [2, 1, 0]);
+        let store = ImportedWorldStore::open_native(&target).unwrap().unwrap();
+        let imported = store.chunk(0, 0, 0).unwrap().unwrap();
+        assert_eq!(imported.chunk.block_at(0, 0, 0), runtime("minecraft:dirt"));
+        assert!(store.contains(1, 0, 0));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn v1_payload_and_old_metadata_still_decode() {
+        let mut w = PayloadWriter { buf: Vec::new() };
+        w.u8(1); // old payload version
+        w.i32(-64);
+        for _ in 0..256 {
+            w.u16((-64i16) as u16);
+        }
+        for _ in 0..256 {
+            w.i32(1);
+        }
+        w.buf.extend_from_slice(&[0u8; 1536 / 8]);
+        w.u16(0); // no cave quats
+        w.u8(0); // no subchunks
+        w.bytes(&[]); // water
+        w.u32(0); // block entities
+        w.u32(0); // entities
+        w.u32(0); // ticks
+        let entry = IndexEntry {
+            dimension: 0,
+            chunk_x: 2,
+            chunk_z: 3,
+            offset: 0,
+            len: 0,
+        };
+        let imported = decode_chunk_payload(&entry, 42, &w.buf).unwrap();
+        assert_eq!((imported.chunk_x, imported.chunk_z), (2, 3));
+        assert!(imported.second_layer.is_empty());
+        assert!(imported.spawn_areas.is_empty());
+        assert!(imported.legacy_terrain.is_empty());
+        assert!(imported.extra_block_data.is_empty());
+        assert!(imported.block_entity_nbt.is_empty());
+        assert!(imported.entity_nbt.is_empty());
+        assert!(imported.pending_ticks_nbt.is_empty());
+
+        // Metadata written by the previous version (no new counters).
+        let old = serde_json::json!({
+            "level_name": "Old",
+            "seed": 7,
+            "spawn": [0.5, 64.0, 0.5],
+            "gamemode": null,
+            "difficulty": null,
+            "generator": "normal",
+            "time": null,
+            "chunk_count": 0,
+            "dimension_chunk_counts": [0, 0, 0],
+            "unknown_blocks": 0,
+            "substituted_blocks": 0,
+        });
+        let md = metadata_from_json(&old).unwrap();
+        assert_eq!(md.level_name, "Old");
+        assert_eq!(md.spawn_area_records, 0);
+        assert_eq!(md.legacy_terrain_chunks, 0);
+        assert_eq!(md.extra_block_data_records, 0);
+        assert_eq!(md.second_layer_blocks, 0);
+        assert_eq!(md.second_layer_blocks_dropped, 0);
+        assert_eq!(md.crc_errors, 0);
+        assert_eq!(md.player_records, 0);
     }
 }

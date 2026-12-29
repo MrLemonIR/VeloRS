@@ -102,6 +102,18 @@
 - Fixed a pre-existing test-only compile error in
   `src/redstone.rs` (shared `lever` fixture cfg).
 
+## Unreleased — world import/export preservation
+
+- Bedrock map import verifies LevelDB table/journal CRC-32C checksums,
+  preserves spawn areas, legacy terrain, extra block data, non-water
+  second-layer blocks, raw NBT for block entities/entities/pending ticks
+  and player records, and reports every remaining loss explicitly.
+- New `bedrock_import::export_leveldb` / `export_mcworld` APIs write
+  imported worlds back to a self-contained Bedrock LevelDB world folder
+  or `.mcworld`, covering dimensions, players, entities, containers and
+  preserved records; imported stores are opened read-only and left
+  untouched.
+
 ## Unreleased — velors harmonization wave (2026-12-15, not released, no push)
 
 Summary of the harmonization wave only. This entry is **not** a
