@@ -31,7 +31,9 @@ jobs:
       - uses: Swatinem/rust-cache@v2
       # Includes tests/join_integration.rs: staggered heavy join
       # packets (~13 s of the run is the +3/+6/+9/+12 s steps).
-      - run: cargo test -j2 --release
+      # --no-fail-fast: one red test binary must not hide the
+      # results of every later binary in the same run.
+      - run: cargo test -j2 --release --no-fail-fast
       - name: version sync (Cargo.toml vs AndroidManifest)
         run: bash scripts/verify-dist.sh
 
@@ -46,6 +48,20 @@ jobs:
         with:
           go-version: "1.23"
           cache-dependency-path: tools/gophertest/go.sum
+      # The default engine selection (worldgenerator/mobai)
+      # refuses to start without its engine sidecar binaries,
+      # and the workflow never built them: the server died at
+      # boot and the harness only saw connection refused.
+      # Build both sidecars from their pinned sources so this
+      # job exercises the real default boot path. Their
+      # go.mod needs a newer Go than the harness; GOTOOLCHAIN
+      # lets the installed Go fetch it.
+      - name: build engine sidecars (default engine boot path)
+        env:
+          GOTOOLCHAIN: auto
+        run: |
+          bash tools/bedrock-sidecar/install.sh
+          bash tools/bedrock-entity-sidecar/install.sh
       - run: cargo build -j2 --release --bin velors
       - name: build gophertest harness
         working-directory: tools/gophertest
@@ -62,8 +78,24 @@ jobs:
             ./target/release/velors 19199 > "$DATA/server.log" 2>&1 &
           SERVER_PID=$!
           trap 'kill $SERVER_PID || true; tail -n 50 "$DATA/server.log" || true' EXIT
-          sleep 5
-          kill -0 $SERVER_PID
+          # Wait until the server is actually ready for a join:
+          # first boot downloads engine data and pre-generates
+          # the spawn area, which can take well over a fixed
+          # sleep on a cold runner (the harness then dials a
+          # closed port or times out mid-join). Fail fast with
+          # the server log if it dies during boot instead.
+          for i in $(seq 1 180); do
+            if ! kill -0 $SERVER_PID 2>/dev/null; then
+              echo "server died during boot"
+              exit 1
+            fi
+            grep -q "spawn area ready" "$DATA/server.log" && break
+            sleep 1
+          done
+          grep -q "spawn area ready" "$DATA/server.log" || {
+            echo "server not ready for join within 180s"
+            exit 1
+          }
           # Default: 20 s window, zero decode errors, staggered
           # heavy join packets, chat echo, /list. Non-zero exit
           # on any decode error / failed assertion.
