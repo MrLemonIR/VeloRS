@@ -10,7 +10,7 @@
 //! [`World`] trait directly and report a `BlocksChanged` effect so
 //! the server can broadcast UpdateBlock / resend chunks.
 //!
-//! Implementation status: 44 full, 68 partial, 5 unsupported
+//! Implementation status: 45 full, 67 partial, 5 unsupported
 //! (honest errors, like Python). BH-lane18 added 6 Bedrock
 //! commands (clearspawnpoint, daylock, titleraw, testfor,
 //! testforblock, replaceitem) on top of the 87 Java/Paper-shaped
@@ -358,7 +358,7 @@ pub static COMMAND_ENUMS: &[(&str, &[&str])] = &[
     ("TimeQueryType", &["daytime", "gametime", "day"]),
     ("Weather", &["clear", "rain", "thunder"]),
     ("Difficulty", &["peaceful", "easy", "normal", "hard", "0", "1", "2", "3"]),
-    ("GameRule", &["commandblockoutput", "dodaylightcycle", "doentitydrops", "dofiretick", "doimmediaterespawn", "doinsomnia", "domobloot", "domobspawning", "dotiledrops", "doweathercycle", "drowningdamage", "falldamage", "firedamage", "freezedamage", "keepinventory", "maxcommandchainlength", "mobgriefing", "naturalregeneration", "pvp", "randomtickspeed", "respawnblocksexplode", "sendcommandfeedback", "showcoordinates", "showdeathmessages", "spawnradius", "tntexplodes", "dolimitedcrafting", "commandblocksenabled", "functioncommandlimit", "playerssleepingpercentage", "recipesunlock", "showbordereffect", "showdaysplayed", "showrecipemessages", "showtags"]),
+    ("GameRule", &["commandblockoutput", "dodaylightcycle", "doentitydrops", "dofiretick", "doimmediaterespawn", "doinsomnia", "domobloot", "domobspawning", "dotiledrops", "doweathercycle", "drowningdamage", "falldamage", "firedamage", "freezedamage", "keepinventory", "maxcommandchainlength", "mobgriefing", "naturalregeneration", "projectilescanbreakblocks", "pvp", "randomtickspeed", "respawnblocksexplode", "sendcommandfeedback", "showcoordinates", "showdeathmessages", "spawnradius", "tntexplodes", "tntexplosiondropdecay", "dolimitedcrafting", "commandblocksenabled", "functioncommandlimit", "playerssleepingpercentage", "recipesunlock", "showbordereffect", "showdaysplayed", "showrecipemessages", "showtags"]),
     ("Boolean", &["true", "false"]),
     // All 36 names packets::effect_id knows (ids 1..=36);
     // trial_omen/raid_omen/wind_charged/weaving/oozing/
@@ -548,7 +548,7 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("fill", "partial: replace/destroy/keep/hollow/outline run live with filter block states enforced (inline or Bedrock separate [states] after the filter block); strict is Java-only (not a Bedrock mode), is not advertised, and a typed strict is an honest error, never faked as replace"),
     ("clone", "partial: replace/masked/filtered (filter states enforced, inline or Bedrock separate [states]; Bedrock filtered <cloneMode> <block> order accepted beside Java filtered <block>) and move/force/normal overlap rules run live; block entities are not cloned and the advertised overload still shows a single mode param"),
     ("testforblock", "partial: block name and block states are tested; a legacy numeric data value above 0 is an honest error (refusing to report a match that was not checked), data 0/-1 test the named block"),
-    ("weather", "partial: weather kind is set live; a duration is disclosed as not applied yet (server weather has no duration timer)"),
+    ("weather", "full: clear/rain/thunder with optional duration applied through vanilla rain/thunder/clearWeatherTime timers and LevelEvent weather sync"),
     ("particle", "partial: Bedrock /particle <particle> <position> runs live and is now the advertised AvailableCommands overload (required position, no Java count param); one particle packet is sent live, the Bedrock Molang variable tail is not advertised or implemented yet (a variable tail is an honest error, never misparsed as a count), and the legacy handler-only count form discloses a count above 1 as not applied yet"),
     ("playsound", "partial: Bedrock /playsound <sound> [player] [position] [volume] [pitch] [minimumVolume] runs live and is now the advertised AvailableCommands overload (no Java source param); minimumVolume is disclosed as not applied yet (Effect::PlaySound has no min-volume channel), and a typed Java source stays a handler-only validated extension, likewise disclosed as not applied"),
     ("stopsound", "partial: Bedrock /stopsound <player> [sound] stops by sound name live and is now the advertised AvailableCommands overload (no Java source param); a typed Java source argument is a handler-only honest error (refusing to stop sounds outside the named source)"),
@@ -559,13 +559,11 @@ pub static COMMAND_STATUS: &[(&str, &str)] = &[
     ("damage", "partial: Bedrock /damage <target> <amount:int> [cause:DamageCause] and /damage <target> <amount:int> <cause> entity <damager> run live and are now the advertised AvailableCommands overloads (int amount, DamageCause enum validated, default cause none); still partial because a named damager is validated (exactly one entity) but not attributed yet (Effect::Damage has no damager channel, disclosed in the reply)"),
     ("title", "partial: Bedrock /title <player> clear|reset, /title <player> title|subtitle|actionbar <titleText>, and /title <player> times <fadeIn> <stay> <fadeOut> (int ticks) run live and are now the advertised AvailableCommands overloads (no optional text after clear/reset/times); still partial because Bedrock plain title text that looks like JSON is flattened like /titleraw instead of shown literally, and negative times are an honest error instead of being treated as 0"),
 ];
-/// Bedrock gamerules missing from packets::default_gamerules (26);
-/// defaults are the Bedrock 1.21.50 vanilla values (W109). Velors
-/// (Java) gamerule.rs only queries/sets by name, so the table is the
-/// Bedrock harmonization. Integrator: packets::default_gamerules
-/// should also carry these so StartGame syncs them before any set;
-/// until then /gamerule query falls back here and set emits
-/// Effect::SetGameRule, which the server stores + broadcasts.
+/// Legacy Bedrock gamerule fallback table: `packets::default_gamerules`
+/// now carries all 37 Bedrock rules (including these nine) with the
+/// same Bedrock 1.21.50 vanilla defaults (W109), so StartGame syncs
+/// them before any set. `/gamerule` query falls back here and set
+/// emits Effect::SetGameRule, which the server stores + broadcasts.
 pub static BEDROCK_EXTRA_GAMERULES: &[(&str, bool, i64)] = &[
     // (name, is_bool, default: bool as 0/1 or int value)
     ("dolimitedcrafting", true, 0),
@@ -613,8 +611,10 @@ pub fn all_default_gamerules() -> Vec<(String, GameRuleValue)> {
 /// Vanilla value range for int gamerules, if bounded.
 pub fn gamerule_int_range(rule: &str) -> Option<(i64, i64)> {
     match rule {
-        // Bedrock caps: randomtickspeed 0..=4096, spawnradius 0..=128.
-        "randomtickspeed" => Some((0, 4096)),
+        // Bedrock caps: randomtickspeed accepts negative ints
+        // (<= 0 disables random ticks) and caps at 4096;
+        // spawnradius 0..=128.
+        "randomtickspeed" => Some((i32::MIN as i64, 4096)),
         "spawnradius" => Some((0, 128)),
         "maxcommandchainlength" | "functioncommandlimit" => Some((0, i64::MAX)),
         // playerssleepingpercentage is unclamped in vanilla:
@@ -778,11 +778,12 @@ pub fn status_counts() -> (usize, usize, usize) {
 /// integrator's wiring checklist — when a row's `missing`
 /// packet/setter/consumer lands in the server, flip that
 /// handler to a real success reply, drop the row, and update
-/// its `COMMAND_STATUS` text; the counts (44 full / 68
+/// its `COMMAND_STATUS` text; the counts (45 full / 67
 /// partial / 5 unsupported) only move when a row actually
 /// leaves (or a disclosed sub-field moves a command from
-/// full to partial, as weather/particle/playsound/
-/// stopsound/spreadplayers/forceload/xp/effect/title/damage did).
+/// full to partial, as particle/playsound/stopsound/
+/// spreadplayers/forceload/xp/effect/title/damage did, and
+/// weather moved back to full when its duration timer landed).
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
 pub struct PacketOnlyCommand {
     pub name: &'static str,
@@ -1158,6 +1159,8 @@ pub struct ContextSnapshot {
     pub total_ticks: i64,
     pub weather: String,
     pub difficulty: i32,
+    /// Hardcore worlds lock difficulty to Hard.
+    pub hardcore: bool,
     pub gamerules: Vec<(String, GameRuleValue)>,
     pub world_spawn: Vec3,
     pub default_gamemode: i32,
@@ -1216,6 +1219,7 @@ impl Default for ContextSnapshot {
             total_ticks: 0,
             weather: "clear".into(),
             difficulty: 1,
+            hardcore: false,
             gamerules: all_default_gamerules(),
             world_spawn: (8.5, 4.0, 8.5),
             default_gamemode: 0,
@@ -4378,19 +4382,13 @@ impl Exec {
             .args
             .get(1)
             .and_then(|a| velors_core::text::parse_java_long(a));
+        // Duration is applied by the server's vanilla
+        // setWeatherParameters timer path; the explicit
+        // duration is already validated 0..=i32::MAX by the
+        // gate, and an omitted one is sampled server-side.
         self.snap.weather = weather.clone();
-        // Production audit: the server's SetWeather arm drops
-        // duration (`duration: ..`); disclose, never claim it.
         ok_fx(
-            format!(
-                "Changing to {} weather{}",
-                weather,
-                if duration.is_some() {
-                    " (duration not applied yet: server weather has no duration timer)"
-                } else {
-                    ""
-                }
-            ),
+            format!("Changing to {} weather", weather),
             vec![Effect::SetWeather { weather, duration }],
         )
     }
@@ -4723,6 +4721,9 @@ impl Exec {
                     self.snap.difficulty
                 )
             ));
+        }
+        if self.snap.hardcore {
+            return err("Difficulty is locked to Hard in hardcore worlds");
         }
         let Some(level) = (c.args.len() == 1)
             .then(|| {
@@ -13981,7 +13982,7 @@ mod tests {
     #[test]
     fn defs_count_and_status() {
         assert_eq!(COMMAND_DEFS.len(), 118);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(implementation_status("give"), ImplementationStatus::Partial);
         assert_eq!(
             implementation_status("datapack"),
@@ -13992,9 +13993,9 @@ mod tests {
         // packet-only commands + mobevent set, whose missing
         // consumer is the mob spawner), each a real partial
         // command whose status text admits stored-not-applied
-        // / success=false until wired. Counts are 44/68/5
+        // / success=false until wired. Counts are 45/67/5
         // (clear/setblock/fill/clone/testforblock, then
-        // weather/particle/playsound/stopsound/spreadplayers/
+        // particle/playsound/stopsound/spreadplayers/
         // forceload/xp/effect/title, moved to partial when their
         // unapplied pieces were disclosed in the reply/status).
         // /title advertises the three Bedrock overloads
@@ -14112,7 +14113,8 @@ mod tests {
         // suffix table, player optional), and the Java
         // add|set|query extension third (see
         // COMMAND_STATUS "xp"; /xp itself did not move the
-        // counts, now 44/68/5 after the /damage downgrade).
+        // counts, now 45/67/5 after the /damage downgrade and
+        // /weather duration wiring).
         let xp = def.commands.iter().find(|c| c.name == "xp").unwrap();
         assert_eq!(xp.overloads.len(), 3);
         assert_eq!(xp.overloads[0].len(), 2);
@@ -15149,13 +15151,17 @@ mod tests {
             if rule == "dolimitedcrafting" && *value == GameRuleValue::Bool(true)));
         let r = mock.run("/gamerule dolimitedcrafting 1");
         assert!(!r.success);
-        // Int caps: randomtickspeed 0..=4096, spawnradius 0..=128.
-        assert_eq!(gamerule_int_range("randomtickspeed"), Some((0, 4096)));
+        // Int caps: randomtickspeed i32 range..=4096 (negative
+        // disables ticks per vanilla), spawnradius 0..=128.
+        assert_eq!(gamerule_int_range("randomtickspeed"),
+                   Some((i32::MIN as i64, 4096)));
         assert_eq!(gamerule_int_range("spawnradius"), Some((0, 128)));
         for (line, want) in [
             ("/gamerule randomtickspeed 4096", true),
             ("/gamerule randomtickspeed 4097", false),
-            ("/gamerule randomtickspeed -1", false),
+            ("/gamerule randomtickspeed -1", true),
+            ("/gamerule randomtickspeed -2147483648", true),
+            ("/gamerule randomtickspeed -2147483649", false),
             ("/gamerule spawnradius 128", true),
             ("/gamerule spawnradius 129", false),
             ("/gamerule spawnradius -1", false),
@@ -15163,10 +15169,58 @@ mod tests {
             let r = mock.run(line);
             assert_eq!(r.success, want, "{} -> {:?}", line, r.messages);
         }
+        let r = mock.run("/gamerule randomtickspeed -1");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "randomtickspeed" && *value == GameRuleValue::Int(-1)));
         let r = mock.run("/gamerule commandblocksenabled false");
         assert!(r.success);
-        // 26 packets defaults + 9 Bedrock extras = all 35 Bedrock rules.
-        assert_eq!(all_default_gamerules().len(), 35);
+        let r = mock.run("/gamerule commandblockoutput false");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "commandblockoutput" && *value == GameRuleValue::Bool(false)),
+            "{:?}", r.messages);
+        let r = mock.run("/gamerule sendcommandfeedback false");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "sendcommandfeedback" && *value == GameRuleValue::Bool(false)),
+            "{:?}", r.messages);
+        let r = mock.run("/gamerule maxcommandchainlength 100");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "maxcommandchainlength" && *value == GameRuleValue::Int(100)),
+            "{:?}", r.messages);
+        for line in ["/gamerule maxcommandchainlength -1",
+                     "/gamerule functioncommandlimit -1"] {
+            let r = mock.run(line);
+            assert!(!r.success && r.effects.is_empty(),
+                    "{} -> {:?}", line, r.messages);
+        }
+        let r = mock.run("/gamerule functioncommandlimit 500");
+        assert!(matches!(&r.effects[0], Effect::SetGameRule { rule, value }
+            if rule == "functioncommandlimit" && *value == GameRuleValue::Int(500)),
+            "{:?}", r.messages);
+        // packets::default_gamerules carries all 37 Bedrock rules.
+        assert_eq!(all_default_gamerules().len(), 37);
+        // New bool rules query/set through the same command path.
+        for (name, default) in [("tntexplosiondropdecay", false),
+                                ("projectilescanbreakblocks", true)] {
+            let r = mock.run(&format!("/gamerule {name}"));
+            assert!(r.messages[0].1
+                        .contains(&format!("{name} = {default}")),
+                    "{name}: {:?}", r.messages);
+            let flipped = !default;
+            let r = mock.run(&format!("/gamerule {name} {flipped}"));
+            assert!(matches!(&r.effects[0],
+                Effect::SetGameRule { rule, value }
+                    if rule == name
+                        && *value == GameRuleValue::Bool(flipped)),
+                "{name}: {:?}", r.messages);
+            let r = mock.run(&format!("/gamerule {name} 1"));
+            assert!(!r.success, "{name} rejects non-bool: {:?}", r.messages);
+        }
+        // Hardcore locks difficulty.
+        mock.snap.hardcore = true;
+        let r = mock.run("/difficulty peaceful");
+        assert!(!r.success && r.effects.is_empty(),
+                "{:?}", r.messages);
+        mock.snap.hardcore = false;
         // Locate: Bedrock syntax + names
         for line in ["/locate village", "/locate buriedtreasure",
                      "/locate temple", "/locate structure trial_chambers"] {
@@ -16048,7 +16102,7 @@ mod tests {
             implementation_status("scoreboard"),
             ImplementationStatus::Partial
         );
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
     }
 
     #[test]
@@ -16852,11 +16906,23 @@ mod tests {
             .success);
         let r = mock.run("/team join red @a");
         assert!(r.success, "{:?}", r.messages);
-        // Weather duration / particle count are disclosed as
-        // not applied, not silently dropped or claimed.
+        // Weather duration is applied by the server timer path
+        // (explicit duration carried in the effect), not silently
+        // dropped; particle count remains disclosed as not applied.
         let r = mock.run("/weather rain 100");
-        assert!(r.success && r.messages[0].1.contains("duration not applied"));
+        assert!(r.success && !r.messages[0].1.contains("not applied"));
+        assert!(matches!(
+            &r.effects[0],
+            Effect::SetWeather { weather, duration }
+                if weather == "rain" && *duration == Some(100)
+        ));
         assert!(!mock.run("/weather rain bogus").success);
+        let r = mock.run("/weather clear 0");
+        assert!(matches!(
+            &r.effects[0],
+            Effect::SetWeather { weather, duration }
+                if weather == "clear" && *duration == Some(0)
+        ));
         let r = mock.run("/particle minecraft:heart_particle ~ ~1 ~ 5");
         assert!(r.success && r.messages[0].1.contains("count not applied"));
         assert!(!mock
@@ -17397,7 +17463,7 @@ mod tests {
             .run("/worldborder warning distance 2147483647")
             .success);
         assert!(mock.run("/forceload query").success);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         for name in [
             "clear",
             "setblock",
@@ -19226,7 +19292,7 @@ mod tests {
         assert_eq!(mock.run("/kill @a[x_rotation=0]").effects.len(), 2);
         assert_eq!(mock.run("/kill @a[distance=junk]").effects.len(), 2);
         assert_eq!(mock.run("/kill @a[x_rotation=junk]").effects.len(), 2);
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(PACKET_ONLY_COMMANDS.len(), 13);
     }
 
@@ -19282,7 +19348,7 @@ mod tests {
             implementation_status("damage"),
             ImplementationStatus::Partial
         );
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
     }
 
     #[test]
@@ -19799,7 +19865,7 @@ mod tests {
         assert!(r.success, "{:?}", r.messages);
         assert_eq!(mock.blocks[&(10, 64, 10)], "minecraft:stone");
         assert_eq!(mock.blocks[&(11, 64, 10)], "minecraft:stone");
-        assert_eq!(status_counts(), (44, 68, 5));
+        assert_eq!(status_counts(), (45, 67, 5));
         assert_eq!(PACKET_ONLY_COMMANDS.len(), 13);
     }
 }
