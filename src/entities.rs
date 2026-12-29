@@ -22035,7 +22035,9 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                  p.position[1] + PLAYER_HEIGHT,
                  p.position[2] + 0.4])
             {
+                if e.trident.is_none() || velors_gameplay::trident::BedrockTrident::swept_hit(pos, next, [p.position[0] - 0.4, p.position[1] - 0.2, p.position[2] - 0.4], [p.position[0] + 0.4, p.position[1] + PLAYER_HEIGHT, p.position[2] + 0.4]) {
                 consider(t, Some(TargetRef::Player(p.runtime_id)), None);
+                }
             }
         }
     }
@@ -22055,7 +22057,9 @@ fn tick_one_projectile(e: &mut Projectile, world: &dyn BlockAccess,
                 [m.position[0] + half, m.position[1] + m.height(),
                  m.position[2] + half])
             {
+                if e.trident.is_none() || velors_gameplay::trident::BedrockTrident::swept_hit(pos, next, [m.position[0] - half, m.position[1] - 0.2, m.position[2] - half], [m.position[0] + half, m.position[1] + m.height(), m.position[2] + half]) {
                 consider(t, Some(TargetRef::Mob(m.runtime_id)), None);
+                }
             }
         }
     }
