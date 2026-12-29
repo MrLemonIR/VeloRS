@@ -881,10 +881,12 @@ impl From<i32> for GameRuleValue {
     fn from(v: i32) -> Self { GameRuleValue::Int(v as i64) }
 }
 
-/// All 35 Bedrock 1.21.50 gamerules with vanilla defaults,
-/// except `showcoordinates`, which defaults on here so the
-/// HUD coordinates show without a manual /gamerule. The eight
-/// Bedrock extras (commandblocksenabled, functioncommandlimit,
+/// All 37 Bedrock gamerules (the 35 1.21.50 rules plus
+/// `tntexplosiondropdecay` and `projectilescanbreakblocks`)
+/// with vanilla defaults, except `showcoordinates`, which
+/// defaults on here so the HUD coordinates show without a
+/// manual /gamerule. The eight Bedrock extras
+/// (commandblocksenabled, functioncommandlimit,
 /// playerssleepingpercentage, recipesunlock, showbordereffect,
 /// showdaysplayed, showrecipemessages, showtags — formerly only
 /// in commands::BEDROCK_EXTRA_GAMERULES) and dolimitedcrafting
@@ -904,7 +906,9 @@ pub fn default_gamerules() -> Vec<(String, GameRuleValue)> {
         ("drowningdamage", Bool(true)), ("falldamage", Bool(true)),
         ("firedamage", Bool(true)), ("freezedamage", Bool(true)),
         ("keepinventory", Bool(false)), ("mobgriefing", Bool(true)),
-        ("naturalregeneration", Bool(true)), ("pvp", Bool(true)),
+        ("naturalregeneration", Bool(true)),
+        ("projectilescanbreakblocks", Bool(true)),
+        ("pvp", Bool(true)),
         ("recipesunlock", Bool(true)),
         ("respawnblocksexplode", Bool(true)), ("sendcommandfeedback", Bool(true)),
         ("showbordereffect", Bool(true)),
@@ -913,7 +917,9 @@ pub fn default_gamerules() -> Vec<(String, GameRuleValue)> {
         ("showdeathmessages", Bool(true)),
         ("showrecipemessages", Bool(true)),
         ("showtags", Bool(true)),
-        ("tntexplodes", Bool(true)), ("randomtickspeed", Int(1)),
+        ("tntexplodes", Bool(true)),
+        ("tntexplosiondropdecay", Bool(false)),
+        ("randomtickspeed", Int(1)),
         ("spawnradius", Int(5)), ("maxcommandchainlength", Int(65536)),
         ("functioncommandlimit", Int(10000)),
         ("playerssleepingpercentage", Int(100)),
@@ -1524,6 +1530,16 @@ fn wire_u32(v: u64) -> u64 {
 pub fn play_status_packet(status: i32) -> Vec<u8> {
     let mut w = pkt(PK_PLAY_STATUS);
     w.be32(status as u32);
+    w.finish()
+}
+
+/// ServerToClientHandshake (0x03): signed ES384 JWT naming the
+/// server's ephemeral P-384 public key (`x5u`) and the base64
+/// 16-byte salt. Sent unencrypted; every later batch body is
+/// encrypted with the derived AES-256-CTR key + checksum.
+pub fn server_to_client_handshake_packet(jwt: &str) -> Vec<u8> {
+    let mut w = pkt(PK_SERVER_TO_CLIENT_HANDSHAKE);
+    w.string(jwt);
     w.finish()
 }
 
@@ -7231,6 +7247,12 @@ pub struct LoginInfo {
     /// ClientData `LanguageCode`, sanitised; empty =
     /// absent/unusable.
     pub locale: String,
+    /// Raw login auth JSON (`chain`/`Certificate`/`Token`)
+    /// captured for asynchronous verification. Empty when the
+    /// login blob was malformed.
+    pub raw_auth_json: String,
+    /// Raw ClientData JWT captured for signature verification.
+    pub client_data_jwt: String,
 }
 
 pub fn uuid_to_string(u: &[u8; 16]) -> String {
@@ -7543,6 +7565,8 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
         skin: SkinClaims::default(),
         build_platform: 0,
         locale: String::new(),
+        raw_auth_json: String::new(),
+        client_data_jwt: String::new(),
     };
     let mut player_uuid: Option<[u8; 16]> = None;
     if payload.len() >= 4 {
@@ -7558,6 +7582,13 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
                     u32::from_le_bytes([blob[0], blob[1], blob[2], blob[3]]) as usize;
                 if auth_len <= blob.len() - 4 {
                     let auth_text = String::from_utf8_lossy(&blob[4..4 + auth_len]);
+                    // Capture for verified login only within the
+                    // evidence cap auth::prepare_login_evidence
+                    // enforces; an oversized blob must not add a
+                    // second full copy to every offline login.
+                    if !auth_text.is_empty() && auth_len <= 512 * 1024 {
+                        info.raw_auth_json = auth_text.clone().into_owned();
+                    }
                     if let Some(auth) = parse_json(&auth_text) {
                         // Real 1.21.50 clients send {"Token": "<jwt>"};
                         // older/offline clients send {"chain": [...]}.
@@ -7629,6 +7660,12 @@ pub fn parse_login(payload: &[u8]) -> LoginInfo {
                             u32::from_le_bytes([rest[0], rest[1], rest[2], rest[3]]) as usize;
                         if cd_len <= rest.len() - 4 {
                             let cd_text = String::from_utf8_lossy(&rest[4..4 + cd_len]);
+                            if !cd_text.is_empty()
+                                && cd_len <= 4 * 1024 * 1024
+                            {
+                                info.client_data_jwt =
+                                    cd_text.clone().into_owned();
+                            }
                             if let Some(claims) = decode_jwt_claims(&cd_text) {
                                 info.skin = skin_claims_from_json(&claims);
                                 info.build_platform = info.skin.device_os;
@@ -13376,13 +13413,14 @@ mod tests {
     fn bh_default_gamerules_complete_bedrock_set() {
         use GameRuleValue::{Bool, Int};
         let rules = default_gamerules();
-        // 26 original + 8 Bedrock extras + dolimitedcrafting.
-        assert_eq!(rules.len(), 35, "{rules:?}");
+        // 35 Bedrock 1.21.50 rules + tntexplosiondropdecay
+        // + projectilescanbreakblocks.
+        assert_eq!(rules.len(), 37, "{rules:?}");
         let mut names: Vec<&str> =
             rules.iter().map(|(n, _)| n.as_str()).collect();
         names.sort_unstable();
         names.dedup();
-        assert_eq!(names.len(), 35, "duplicate gamerule names");
+        assert_eq!(names.len(), 37, "duplicate gamerule names");
         let get = |name: &str| {
             rules.iter().find(|(n, _)| n == name)
                 .map(|(_, v)| v.clone())
@@ -13400,6 +13438,8 @@ mod tests {
         assert_eq!(get("showtags"), Some(Bool(true)));
         // Plus dolimitedcrafting (vanilla default off).
         assert_eq!(get("dolimitedcrafting"), Some(Bool(false)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(false)));
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(true)));
         // Pre-existing defaults unchanged.
         assert_eq!(get("keepinventory"), Some(Bool(false)));
         assert_eq!(get("doimmediaterespawn"), Some(Bool(false)));
@@ -13420,7 +13460,7 @@ mod tests {
         for start_game in [true, false] {
             let bytes = gamerules_bytes(&rules, start_game);
             let mut r = Reader::new(&bytes);
-            assert_eq!(r.varuint(), Some(35));
+            assert_eq!(r.varuint(), Some(37));
             for (name, value) in &sorted {
                 assert_eq!(r.string().as_deref(), Some(name.as_str()));
                 assert_eq!(r.bool(), Some(true),
@@ -13451,7 +13491,9 @@ mod tests {
                      "commandblocksenabled", "functioncommandlimit",
                      "playerssleepingpercentage", "recipesunlock",
                      "showbordereffect", "showdaysplayed",
-                     "showrecipemessages", "showtags"] {
+                     "showrecipemessages", "showtags",
+                     "tntexplosiondropdecay",
+                     "projectilescanbreakblocks"] {
             assert!(wire.windows(name.len())
                         .any(|w| w == name.as_bytes()),
                     "{name} missing from gamerules wire bytes");

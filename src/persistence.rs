@@ -5908,9 +5908,10 @@ pub enum GameRuleScalar {
     Int(i64),
 }
 
-/// World/level state: the `level.dat` equivalent the KV snapshot
-/// never carried (time/weather/gamerules reset every restart).
-/// Field names follow Velors/vanilla saved data (`Time`,
+/// World/level state: the Velors `level.dat` equivalent persisted
+/// in NBT (the KV snapshot carries the time/weather subset too;
+/// gamerules/spawn are NBT-only). Field names follow
+/// Velors/vanilla saved data (`Time`,
 /// `DayTime`, `raining`, `rainTime`, `thundering`, `thunderTime`,
 /// `GameType`, `Difficulty`, `hardcore`, `SpawnX/Y/Z`,
 /// `LastPlayed`, gamerules under `data` + `DataVersion`).
@@ -12464,9 +12465,16 @@ mod tests {
         let state = WorldStateRecord {
             level_name: "world".into(), seed: -42, day_time: 18000,
             time_ticks: 123_456, raining: true, rain_time: 600,
+            thundering: true, thunder_time: 7_777,
+            clear_weather_time: 42,
+            hardcore: true,
             gamerules: vec![
                 ("keepinventory".into(), GameRuleScalar::Bool(true)),
                 ("randomtickspeed".into(), GameRuleScalar::Int(3)),
+                ("projectilescanbreakblocks".into(),
+                 GameRuleScalar::Bool(false)),
+                ("tntexplosiondropdecay".into(),
+                 GameRuleScalar::Bool(true)),
             ],
             extra_nbt: vec![("future".into(), nbt::Tag::string("kept"))],
             ..WorldStateRecord::default()
@@ -15294,17 +15302,21 @@ mod tests {
         // oversized i32 fields clamp instead of wrapping.
         let partial = WorldStateRecord::decode_nbt(&root(vec![
             ("RandomSeed", nbt::Tag::Long(-42)),
+            ("hardcore", nbt::Tag::Byte(1)),
             ("SpawnX", nbt::Tag::Long(i64::from(i32::MAX) + 5)),
             (
                 "data",
                 nbt::Tag::compound([
                     ("keepinventory", nbt::Tag::Byte(1)),
                     ("randomtickspeed", nbt::Tag::Int(3)),
+                    ("projectilescanbreakblocks", nbt::Tag::Byte(0)),
+                    ("tntexplosiondropdecay", nbt::Tag::Byte(1)),
                 ]),
             ),
         ]))
         .unwrap();
         assert_eq!(partial.seed, -42);
+        assert!(partial.hardcore);
         assert_eq!(partial.spawn, [i32::MAX, 64, 0]);
         assert_eq!(
             partial.gamerules,
@@ -15316,6 +15328,14 @@ mod tests {
                 (
                     "randomtickspeed".to_string(),
                     GameRuleScalar::Int(3),
+                ),
+                (
+                    "projectilescanbreakblocks".to_string(),
+                    GameRuleScalar::Bool(false),
+                ),
+                (
+                    "tntexplosiondropdecay".to_string(),
+                    GameRuleScalar::Bool(true),
                 ),
             ]
         );
@@ -16952,5 +16972,86 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(records.len(), 1);
         assert_eq!(records[0].position, [5.0, 64.0, 6.0]);
+    }
+}
+
+#[cfg(test)]
+mod weather_persistence_tests {
+    use super::{nbt, WorldStateRecord, NBT_DATA_VERSION};
+
+    fn root(entries: Vec<(&str, nbt::Tag)>) -> Vec<u8> {
+        let mut all = vec![(
+            "DataVersion",
+            nbt::Tag::Int(NBT_DATA_VERSION),
+        )];
+        all.extend(entries);
+        nbt::write_named(
+            "",
+            &nbt::Tag::compound(all),
+            nbt::Limits::saved(),
+        )
+        .unwrap()
+    }
+
+    #[test]
+    fn weather_state_nbt_roundtrips_all_five_fields() {
+        let state = WorldStateRecord {
+            raining: true,
+            rain_time: 321,
+            thundering: true,
+            thunder_time: 6_543,
+            clear_weather_time: 8_765,
+            ..WorldStateRecord::default()
+        };
+        let bytes = state.encode_nbt().unwrap();
+        assert_eq!(
+            WorldStateRecord::decode_nbt(&bytes).unwrap(),
+            state);
+
+        // Hidden thundering flag (thundering true, raining false)
+        // also survives untouched; effective weather derives clear.
+        let hidden = WorldStateRecord {
+            raining: false,
+            rain_time: 1,
+            thundering: true,
+            thunder_time: 2,
+            clear_weather_time: 3,
+            ..WorldStateRecord::default()
+        };
+        let bytes = hidden.encode_nbt().unwrap();
+        assert_eq!(
+            WorldStateRecord::decode_nbt(&bytes).unwrap(),
+            hidden);
+    }
+
+    #[test]
+    fn weather_state_nbt_clamps_hostile_timers() {
+        let decoded = WorldStateRecord::decode_nbt(&root(vec![
+            ("raining", nbt::Tag::Byte(1)),
+            ("rainTime", nbt::Tag::Long(i64::MAX)),
+            ("thundering", nbt::Tag::Byte(1)),
+            ("thunderTime", nbt::Tag::Long(-99)),
+            ("clearWeatherTime", nbt::Tag::Long(i64::MAX)),
+        ]))
+        .unwrap();
+        assert!(decoded.raining && decoded.thundering);
+        assert_eq!(decoded.rain_time, i32::MAX);
+        assert_eq!(decoded.thunder_time, 0);
+        assert_eq!(decoded.clear_weather_time, i32::MAX);
+
+        // A present field of the wrong shape is unreadable, not
+        // a silent zero timer that would reset the cycle.
+        for key in [
+            "raining", "rainTime", "thundering",
+            "thunderTime", "clearWeatherTime",
+        ] {
+            let entries = vec![
+                ("LevelName", nbt::Tag::string("world")),
+                (key, nbt::Tag::string("1")),
+            ];
+            let err = WorldStateRecord::decode_nbt(
+                &root(entries)).unwrap_err();
+            assert!(err.contains(key), "{key}: {err}");
+        }
     }
 }
