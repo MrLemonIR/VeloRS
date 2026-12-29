@@ -49,8 +49,9 @@ helmet prevents daylight burning but has a 50% chance per
 eligible tick to lose 1 durability (breaking exposes the mob to
 burning). Naturally spawned gear drops at 25% + 1%/Looting on a
 player-credited kill (vexes never drop it), carrying tracked
-damage/enchantments; picked-up gear keeps its accumulated
-damage and enchantments and always drops.
+damage/enchantments; picked-up gear (held and worn) keeps its
+accumulated damage and enchantments and always drops. Custom
+names and other item components are not tracked on mobs.
 
 | Mob | Weapon | Armour |
 | --- | --- | --- |
@@ -108,8 +109,10 @@ despawn.
   sky/block light cache (`LightCache`, local BFS light approximation);
   places outside its model (roofs beyond the 15-block box margin,
   shape-aware opacity) still approximate.
-- Entity AI and pathfinding block reads are cached-only: an
-  unloaded chunk reads as air/unknown instead of forcing
-  synchronous worldgen on the tick thread.
+- Entity AI, pathfinding and light block reads are cached-only:
+  an unloaded chunk reads as air/unknown (light queries fall
+  back to the surface/time model) instead of forcing synchronous
+  worldgen on the tick thread; cached light sections are dropped
+  when a neighbouring chunk arrives.
 - Bedrock population caps are approximated by category caps.
 - Drowned swim by floating + melee pathing, not true swimming.

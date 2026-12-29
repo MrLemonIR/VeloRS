@@ -1323,6 +1323,13 @@ pub struct Connection {
     pub last_seen: f64,
 
     compression: bool,
+    /// Transport encryption enabled by the login handshake:
+    /// batch bodies after `0xFE` are encrypted + checksummed and
+    /// inbound bodies are decrypted/verified before decompression.
+    cipher: Option<crate::auth::PacketCipher>,
+    /// The first inbound encrypted batch must be the empty
+    /// ClientToServerHandshake (0x04) acknowledging the handshake.
+    expect_client_handshake: bool,
     last_now: f64,
 
     // send counters
@@ -1423,6 +1430,19 @@ pub struct Connection {
 }
 
 impl Connection {
+    /// Enable batch-body encryption after the ServerToClientHandshake
+    /// was queued ahead of this control entry. Inbound batches must
+    /// decrypt + checksum-verify; the first one must be the client's
+    /// empty ClientToServerHandshake (0x04).
+    pub fn enable_encryption(&mut self, cipher: crate::auth::PacketCipher) {
+        self.cipher = Some(cipher);
+        self.expect_client_handshake = true;
+    }
+
+    pub fn encryption_enabled(&self) -> bool {
+        self.cipher.is_some()
+    }
+
     pub fn new(addr: SocketAddr, mtu: u16, client_guid: i64) -> Self {
         let now = monotonic_now();
         Self {
@@ -1433,6 +1453,8 @@ impl Connection {
             disconnected: false,
             last_seen: now,
             compression: false,
+            cipher: None,
+            expect_client_handshake: false,
             last_now: now,
             send_seq: 0,
             send_ordinal: 0,
@@ -2380,6 +2402,7 @@ impl Connection {
         now: f64,
     ) -> Vec<Vec<u8>> {
         if self.compression
+            && self.cipher.is_none()
             && packets.len() == 1
             && packets[0].len() >= COMPRESSION_THRESHOLD
             && !self.is_terminal()
@@ -2458,6 +2481,14 @@ impl Connection {
                 v.extend_from_slice(&comp);
                 payload = v;
             }
+        }
+        if let Some(cipher) = self.cipher.as_mut() {
+            // The 0xFE batch header stays in the clear; the body
+            // (compression-type byte + framed packets + checksum
+            // state inside the cipher) is encrypted as one stream.
+            let encrypted = cipher.encrypt(&payload[1..]);
+            payload.truncate(1);
+            payload.extend_from_slice(&encrypted);
         }
         out.extend(self.encapsulate_inner(&payload, RELIABLE_ORDERED, now));
     }
@@ -3905,6 +3936,25 @@ impl Connection {
         // hanging with no signal. Signal teardown instead,
         // as with every other ACKed-but-lost payload here.
         // An empty uncompressed batch stays a harmless no-op.
+        // Encryption wraps the whole body after 0xFE (including
+        // the compression-type byte), so decrypt+verify first;
+        // a failed checksum is unrecoverable like malformed framing.
+        let decrypted: Vec<u8>;
+        let body: &[u8] = if self.cipher.is_some() {
+            let result = self.cipher.as_mut().map(|c| c.decrypt(body));
+            match result {
+                Some(Ok(plain)) => {
+                    decrypted = plain;
+                    &decrypted
+                }
+                _ => {
+                    self.signal_unrecoverable();
+                    return;
+                }
+            }
+        } else {
+            body
+        };
         let owned: Vec<u8>;
         let body: &[u8] = if self.compression {
             let Some((&ctype, rest)) = body.split_first() else {
@@ -3935,6 +3985,22 @@ impl Connection {
         } else {
             body
         };
+        if self.expect_client_handshake {
+            // First encrypted batch must be the client's empty
+            // ClientToServerHandshake (0x04) ack; consume it at
+            // the transport layer instead of dispatching gameplay.
+            let handshake_ok = {
+                let mut check = Reader::new(body);
+                matches!(check.framed_packet(), Some(pkt) if pkt == &[0x04u8][..])
+                    && check.remaining() == 0
+            };
+            if !handshake_ok {
+                self.signal_unrecoverable();
+                return;
+            }
+            self.expect_client_handshake = false;
+            return;
+        }
         let mut r = Reader::new(body);
         // BH-wave29: single-pass dispatch with rollback,
         // replacing BH-wave10's whole-batch pre-validation
@@ -4252,6 +4318,65 @@ mod tests {
         assert_eq!(a.unacked_count(), 0);
         // Nothing to resend after ACK, even long past the timeout.
         assert!(a.tick(200.0).is_empty());
+    }
+
+    #[test]
+    fn encryption_batch_roundtrip_handshake_and_tamper_reject() {
+        let key = [0x5au8; 32];
+        let (mut a, mut b) = pair(1492);
+        a.enable_encryption(crate::auth::PacketCipher::new(key));
+        b.enable_encryption(crate::auth::PacketCipher::new(key));
+        // First encrypted batch must be the empty 0x04 handshake ack.
+        let hs = a.encapsulate_batch(&[vec![0x04u8]]);
+        let mut out = Vec::new();
+        for d in &hs {
+            out.extend(b.handle_datagram(d, 1.0));
+        }
+        assert!(out.is_empty());
+        assert!(!b.disconnected);
+        // Normal encrypted batches roundtrip (compression on).
+        a.set_compression(true);
+        b.set_compression(true);
+        let packets = vec![vec![0x2Au8, 1, 2], vec![0x2B, 3]];
+        let ds = a.encapsulate_batch(&packets);
+        let mut got = Vec::new();
+        for d in &ds {
+            got.extend(b.handle_datagram(d, 2.0));
+        }
+        assert_eq!(got, packets);
+        // Shared-batch path bypasses the compressed single-packet
+        // cache while encrypted and still roundtrips.
+        let big: Arc<[u8]> =
+            Arc::from(vec![0x2Au8; COMPRESSION_THRESHOLD + 100]);
+        let ds = a.encapsulate_shared_batch_at(&[big.clone()], 3.0);
+        let mut got = Vec::new();
+        for d in &ds {
+            got.extend(b.handle_datagram(d, 3.1));
+        }
+        assert_eq!(got, vec![big.to_vec()]);
+        // Tampered ciphertext fails the checksum and tears down.
+        let (mut c, mut d) = pair(1492);
+        c.enable_encryption(crate::auth::PacketCipher::new(key));
+        d.enable_encryption(crate::auth::PacketCipher::new(key));
+        let hs = c.encapsulate_batch(&[vec![0x04u8]]);
+        for dg in &hs {
+            let _ = d.handle_datagram(dg, 4.0);
+        }
+        let bad = c.encapsulate_batch(&[vec![0x2Au8, 9]]);
+        let mut corrupted = bad[0].clone();
+        let last = corrupted.len() - 1;
+        corrupted[last] ^= 0x01;
+        assert!(d.handle_datagram(&corrupted, 4.1).is_empty());
+        assert!(d.disconnected);
+        // Pre-handshake encrypted gameplay data is rejected.
+        let (mut e, mut f) = pair(1492);
+        e.enable_encryption(crate::auth::PacketCipher::new(key));
+        f.enable_encryption(crate::auth::PacketCipher::new(key));
+        let nope = e.encapsulate_batch(&[vec![0x2Au8, 1]]);
+        for dg in &nope {
+            let _ = f.handle_datagram(dg, 5.0);
+        }
+        assert!(f.disconnected);
     }
 
     #[test]

@@ -104,6 +104,12 @@ pub struct ImportedMetadata {
     pub crc_errors: usize,
     /// Player/player-server key/value records preserved verbatim.
     pub player_records: usize,
+    /// Block-entity NBT roots dropped because they carried no
+    /// usable x/y/z (their raw bytes are not preserved).
+    pub block_entities_dropped: usize,
+    /// Entity NBT roots dropped because they carried no usable
+    /// identifier/Pos, or did not parse (raw bytes not preserved).
+    pub entities_dropped: usize,
 }
 
 impl ImportedMetadata {
@@ -120,6 +126,8 @@ impl ImportedMetadata {
             "spawn_area_records": self.spawn_area_records,
             "extra_block_data_records": self.extra_block_data_records,
             "crc_errors": self.crc_errors,
+            "block_entities_dropped": self.block_entities_dropped,
+            "entities_dropped": self.entities_dropped,
         })
     }
 }
@@ -215,6 +223,36 @@ impl ImportedWorldStore {
         let count = u32::from_le_bytes(head[8..12].try_into().unwrap()) as usize;
         if count > MAX_CHUNKS {
             return Err(format!("{}: chunk count {count} over cap", dat_path.display()));
+        }
+        // Partial-install guard: metadata is the commit
+        // marker (renamed last) and records the store it
+        // belongs to. Older metadata without store_bytes
+        // still gets the chunk-count cross-check.
+        if metadata.chunk_count != count
+            || metadata.dimension_chunk_counts.iter().sum::<usize>()
+                != count
+        {
+            return Err(format!(
+                "{}: metadata chunk count {} disagrees with store {count} (partial import install?)",
+                dir.display(),
+                metadata.chunk_count
+            ));
+        }
+        if let Ok(text) = std::fs::read_to_string(&json_path) {
+            if let Ok(value) =
+                serde_json::from_str::<serde_json::Value>(&text)
+            {
+                if let Some(store_bytes) =
+                    value.get("store_bytes").and_then(|v| v.as_u64())
+                {
+                    if store_bytes != file_len {
+                        return Err(format!(
+                            "{}: metadata store_bytes {store_bytes} disagrees with store length {file_len} (partial import install?)",
+                            dir.display()
+                        ));
+                    }
+                }
+            }
         }
         let index_bytes = (count as u64)
             .checked_mul(INDEX_ENTRY_LEN)
@@ -1160,8 +1198,12 @@ impl LevelDb {
     fn index_log(&mut self, path: &Path) -> Result<(), String> {
         let data = std::fs::read(path).map_err(|e| format!("read {}: {e}", path.display()))?;
         // 32 KiB blocks of records: crc32c u32, length u16, type u8.
-        // A torn/corrupt tail (crash mid-write) ends the log; a bad
-        // checksum is counted as a CRC error and reported in metadata.
+        // A torn tail (crash mid-write) ends the log. A corrupt
+        // record (bad checksum / unknown type / impossible length)
+        // is counted in metadata and skipped by resyncing to the
+        // next 32 KiB block boundary -- the LevelDB reader's own
+        // recovery -- so valid records in later blocks survive
+        // instead of the whole tail being dropped.
         let mut batch: Vec<u8> = Vec::new();
         let mut in_batch = false;
         let mut pos = 0usize;
@@ -1183,17 +1225,32 @@ impl LevelDb {
                 u32::from_le_bytes(data[pos..pos + 4].try_into().unwrap());
             let len = u16::from_le_bytes(data[pos + 4..pos + 6].try_into().unwrap()) as usize;
             let kind = data[pos + 6];
-            if !matches!(kind, 1..=4) {
-                break; // unknown record type: stop this log
+            // Resync helper state: corrupt records skip the
+            // rest of this 32 KiB block (their length field
+            // cannot be trusted to find the next record).
+            let corrupt = !matches!(kind, 1..=4)
+                || len > block_remaining - 7
+                || (pos + 7 + len <= data.len()
+                    && journal_record_crc(
+                        kind,
+                        &data[pos + 7..pos + 7 + len],
+                    ) != stored_crc);
+            if corrupt {
+                if pos + block_remaining >= data.len()
+                    && pos + 7 + len > data.len()
+                {
+                    break; // torn tail in the final block
+                }
+                self.crc_errors += 1;
+                batch.clear();
+                in_batch = false;
+                pos += block_remaining;
+                continue;
             }
-            if len > block_remaining - 7 || pos + 7 + len > data.len() {
+            if pos + 7 + len > data.len() {
                 break; // torn tail
             }
             let payload = &data[pos + 7..pos + 7 + len];
-            if journal_record_crc(kind, payload) != stored_crc {
-                self.crc_errors += 1;
-                break; // checksum failure: ignore this record and the tail
-            }
             pos += 7 + len;
             match kind {
                 1 => {
@@ -1212,6 +1269,8 @@ impl LevelDb {
                         if batch.len() > MAX_VALUE_LEN * 4 {
                             return Err("leveldb: log batch over cap".into());
                         }
+                    } else {
+                        self.crc_errors += 1;
                     }
                 }
                 4 => {
@@ -1661,6 +1720,8 @@ struct ConvertedChunk {
     unknown_blocks: usize,
     substituted_blocks: usize,
     second_layer_dropped: usize,
+    block_entities_dropped: usize,
+    entities_dropped: usize,
 }
 
 const MIN_Y: i32 = -64;
@@ -1798,12 +1859,18 @@ fn convert_chunk(
 
     let mut block_entities = Vec::new();
     let mut block_entity_nbt = Vec::new();
+    let mut block_entities_dropped = 0usize;
     if let Some(key) = &keys.block_entity {
         if let Some(value) = db.get(key)? {
             for (nbt, raw) in parse_nbt_sequence_raw(&value, 100_000)? {
-                if let Some(record) = block_entity_from_nbt(&nbt) {
-                    block_entity_nbt.push(raw);
-                    block_entities.push(record);
+                match block_entity_from_nbt(&nbt) {
+                    Some(record) => {
+                        block_entity_nbt.push(raw);
+                        block_entities.push(record);
+                    }
+                    // No usable x/y/z: counted in metadata,
+                    // never silently lost.
+                    None => block_entities_dropped += 1,
                 }
             }
         }
@@ -1811,12 +1878,16 @@ fn convert_chunk(
 
     let mut entities = Vec::new();
     let mut entity_nbt = Vec::new();
+    let mut entities_dropped = 0usize;
     if let Some(key) = &keys.entity {
         if let Some(value) = db.get(key)? {
             for (nbt, raw) in parse_nbt_sequence_raw(&value, 100_000)? {
-                if let Some(record) = entity_from_nbt(&nbt) {
-                    entity_nbt.push(raw);
-                    entities.push(record);
+                match entity_from_nbt(&nbt) {
+                    Some(record) => {
+                        entity_nbt.push(raw);
+                        entities.push(record);
+                    }
+                    None => entities_dropped += 1,
                 }
             }
         }
@@ -1826,11 +1897,15 @@ fn convert_chunk(
         if let Some(key) = actor_keys.get(uid) {
             if let Some(value) = db.get(key)? {
                 let mut reader = NbtReader::new(&value);
-                if let Ok(nbt) = reader.root() {
-                    if let Some(record) = entity_from_nbt(&nbt) {
-                        entity_nbt.push(value.clone());
-                        entities.push(record);
-                    }
+                match reader.root() {
+                    Ok(nbt) => match entity_from_nbt(&nbt) {
+                        Some(record) => {
+                            entity_nbt.push(value.clone());
+                            entities.push(record);
+                        }
+                        None => entities_dropped += 1,
+                    },
+                    Err(_) => entities_dropped += 1,
                 }
             }
         }
@@ -1871,6 +1946,8 @@ fn convert_chunk(
         unknown_blocks,
         substituted_blocks,
         second_layer_dropped,
+        block_entities_dropped,
+        entities_dropped,
     })
 }
 
@@ -2534,8 +2611,14 @@ fn decode_chunk_payload(
 // Metadata JSON
 // ---------------------------------------------------------------------
 
-fn metadata_to_json(metadata: &ImportedMetadata) -> String {
+fn metadata_to_json(metadata: &ImportedMetadata, store_bytes: u64) -> String {
     serde_json::json!({
+        // Install commit check: the metadata file is renamed
+        // into place last, and open_native refuses a store
+        // whose .dat length/chunk count disagree with it
+        // (a crash mid-install must not mix new chunks with
+        // the previous import's seed/spawn).
+        "store_bytes": store_bytes,
         "level_name": metadata.level_name,
         "seed": metadata.seed,
         "spawn": metadata.spawn,
@@ -2554,6 +2637,8 @@ fn metadata_to_json(metadata: &ImportedMetadata) -> String {
         "second_layer_blocks_dropped": metadata.second_layer_blocks_dropped,
         "crc_errors": metadata.crc_errors,
         "player_records": metadata.player_records,
+        "block_entities_dropped": metadata.block_entities_dropped,
+        "entities_dropped": metadata.entities_dropped,
         "losses": metadata.losses_json(),
     })
     .to_string()
@@ -2633,6 +2718,8 @@ fn metadata_from_json(value: &serde_json::Value) -> Result<ImportedMetadata, Str
         second_layer_blocks_dropped: opt_usize("second_layer_blocks_dropped")?,
         crc_errors: opt_usize("crc_errors")?,
         player_records: opt_usize("player_records")?,
+        block_entities_dropped: opt_usize("block_entities_dropped")?,
+        entities_dropped: opt_usize("entities_dropped")?,
     })
 }
 
@@ -2904,7 +2991,14 @@ fn import_world_dir(
         }
         if let Some(rest) = key.strip_prefix(b"digp") {
             if let Some((dim, cx, cz)) = parse_chunk_coords(rest) {
-                digp.insert((dim, cx, cz), key.clone());
+                if (0..=2).contains(&dim) {
+                    digp.insert((dim, cx, cz), key.clone());
+                    // An entity-only chunk (digp with no
+                    // other chunk records) still imports:
+                    // without an entry its actors would be
+                    // silently lost.
+                    chunks.entry((dim, cx, cz)).or_default();
+                }
             }
             continue;
         }
@@ -2976,6 +3070,28 @@ fn import_world_dir(
         let mut extra_block_data_records = 0usize;
         let mut second_layer_blocks = 0usize;
         let mut second_layer_blocks_dropped = 0usize;
+        let mut block_entities_dropped = 0usize;
+        let mut entities_dropped = 0usize;
+        // Orphan actor records (no digp references them)
+        // cannot be placed in any chunk: counted, not
+        // silently lost.
+        {
+            let mut referenced: std::collections::HashSet<i64> =
+                std::collections::HashSet::new();
+            for digp_key in digp.values() {
+                if let Some(value) = db.get(digp_key)? {
+                    for b in value.chunks_exact(8) {
+                        referenced.insert(i64::from_le_bytes(
+                            b.try_into().unwrap(),
+                        ));
+                    }
+                }
+            }
+            entities_dropped += actor_keys
+                .keys()
+                .filter(|uid| !referenced.contains(uid))
+                .count();
+        }
         for (&(dim, cx, cz), keys) in &chunks {
             let actor_uids = match digp.get(&(dim, cx, cz)) {
                 Some(digp_key) => match db.get(digp_key)? {
@@ -3002,6 +3118,8 @@ fn import_world_dir(
             substituted_blocks += converted.substituted_blocks;
             second_layer_blocks += converted.second_layer.len();
             second_layer_blocks_dropped += converted.second_layer_dropped;
+            block_entities_dropped += converted.block_entities_dropped;
+            entities_dropped += converted.entities_dropped;
             if !converted.spawn_areas.is_empty() {
                 spawn_area_records += 1;
             }
@@ -3060,15 +3178,31 @@ fn import_world_dir(
             second_layer_blocks_dropped,
             crc_errors: db.crc_errors,
             player_records,
+            block_entities_dropped,
+            entities_dropped,
         };
-        std::fs::write(&tmp_json, metadata_to_json(&metadata))
-            .map_err(|e| format!("write {}: {e}", tmp_json.display()))?;
-        std::fs::rename(&tmp_dat, target_dir.join(STORE_DAT))
-            .map_err(|e| format!("install store: {e}"))?;
+        let store_bytes = std::fs::metadata(&tmp_dat)
+            .map(|m| m.len())
+            .map_err(|e| format!("stat {}: {e}", tmp_dat.display()))?;
+        std::fs::write(
+            &tmp_json,
+            metadata_to_json(&metadata, store_bytes),
+        )
+        .map_err(|e| format!("write {}: {e}", tmp_json.display()))?;
+        // Players first, chunk store second, metadata last:
+        // the metadata rename is the commit point, and its
+        // store_bytes/chunk_count check makes a crash
+        // between renames detectable instead of silently
+        // mixing two imports.
         std::fs::rename(&tmp_players, target_dir.join(PLAYERS_DAT))
             .map_err(|e| format!("install players: {e}"))?;
+        std::fs::rename(&tmp_dat, target_dir.join(STORE_DAT))
+            .map_err(|e| format!("install store: {e}"))?;
         std::fs::rename(&tmp_json, target_dir.join(STORE_JSON))
             .map_err(|e| format!("install metadata: {e}"))?;
+        if let Ok(dir_file) = File::open(target_dir) {
+            let _ = dir_file.sync_all();
+        }
         Ok(metadata)
     })();
     if result.is_err() {
@@ -4183,13 +4317,34 @@ fn validate_export_destination(
     let source_canon = std::fs::canonicalize(native_dir)
         .map_err(|e| format!("resolve {}: {e}", native_dir.display()))?;
     let dest_clean = clean_abs_path(destination);
-    let dest_canon_parent = destination
-        .parent()
-        .filter(|p| !p.as_os_str().is_empty())
-        .and_then(|p| std::fs::canonicalize(p).ok());
-    let dest_check = match (dest_canon_parent, destination.file_name()) {
-        (Some(parent), Some(name)) => parent.join(name),
-        _ => dest_clean.clone(),
+    // Canonicalize the nearest existing ancestor (resolving
+    // any symlink in it) and re-append the not-yet-existing
+    // tail: canonicalizing only the immediate parent misses
+    // `link/new/world` where `link` points into the source
+    // store and `new` does not exist yet.
+    let dest_check = {
+        let mut ancestor = dest_clean.as_path();
+        let mut tail: Vec<std::ffi::OsString> = Vec::new();
+        loop {
+            match std::fs::canonicalize(ancestor) {
+                Ok(canon) => {
+                    let mut resolved = canon;
+                    for part in tail.iter().rev() {
+                        resolved.push(part);
+                    }
+                    break resolved;
+                }
+                Err(_) => match ancestor.parent() {
+                    Some(parent) => {
+                        if let Some(name) = ancestor.file_name() {
+                            tail.push(name.to_os_string());
+                        }
+                        ancestor = parent;
+                    }
+                    None => break dest_clean.clone(),
+                },
+            }
+        }
     };
     if dest_check.starts_with(&source_canon)
         || dest_clean.starts_with(&source_canon)
@@ -4206,6 +4361,23 @@ fn validate_export_destination(
             "export destination already exists: {}",
             destination.display()
         ));
+    }
+    // Refuse nesting inside an existing world/store folder:
+    // writing an export into another world's tree corrupts
+    // both (and a staged rename would hide inside it).
+    {
+        let mut ancestor = dest_check.parent();
+        while let Some(dir) = ancestor {
+            if dir.join("level.dat").is_file()
+                || dir.join("velors-import.json").is_file()
+            {
+                return Err(format!(
+                    "refusing to write export inside an existing world: {}",
+                    destination.display()
+                ));
+            }
+            ancestor = dir.parent();
+        }
     }
     let parent = destination
         .parent()
@@ -4301,8 +4473,11 @@ pub fn export_mcworld(
         let file = File::create(&tmp_zip)
             .map_err(|e| format!("create {}: {e}", tmp_zip.display()))?;
         let mut zip = zip::ZipWriter::new(file);
+        // large_file: a big world's journal entry passes
+        // 4 GiB and needs zip64 instead of failing mid-export.
         let options = zip::write::SimpleFileOptions::default()
-            .compression_method(zip::CompressionMethod::Deflated);
+            .compression_method(zip::CompressionMethod::Deflated)
+            .large_file(true);
         let mut add_file = |name: &str, path: &Path| -> Result<(), String> {
             let mut input = File::open(path)
                 .map_err(|e| format!("open {}: {e}", path.display()))?;
@@ -5305,6 +5480,38 @@ mod tests {
         let imported = store.chunk(0, 0, 0).unwrap().unwrap();
         assert_eq!(imported.chunk.block_at(0, 0, 0), runtime("minecraft:dirt"));
         assert!(store.contains(1, 0, 0));
+        std::fs::remove_dir_all(&root).ok();
+    }
+
+    #[test]
+    fn journal_crc_resync_preserves_later_blocks() {
+        // Corrupt record in the first 32 KiB block, valid
+        // record in the second: resync must keep the later
+        // record instead of dropping the whole tail.
+        let root = temp_dir("log-crc-resync");
+        let world = root.join("world");
+        write_world(&world, false);
+        let dirt = palette_entry("minecraft:dirt", &[]);
+        let replacement = subchunk_v8(&[filled_storage(0, &[dirt])]);
+        let mut log = leveldb_log(&[(
+            1000,
+            vec![(1, chunk_key(0, 0, 0, TAG_SUBCHUNK, Some(0)), Some(replacement.clone()))],
+        )]);
+        log[0] ^= 0xff; // corrupt first record's checksum
+        log.resize(32 * 1024, 0);
+        log.extend_from_slice(&leveldb_log(&[(
+            1001,
+            vec![(1, chunk_key(0, 5, 5, TAG_SUBCHUNK, Some(0)), Some(replacement))],
+        )]));
+        std::fs::write(world.join("db/000002.log"), log).unwrap();
+        let target = root.join("target");
+        let metadata = import_source(&world, &target).unwrap();
+        assert_eq!(metadata.crc_errors, 1);
+        let store = ImportedWorldStore::open_native(&target).unwrap().unwrap();
+        // Later-block record landed; corrupt one did not.
+        assert!(store.contains(0, 5, 5));
+        let imported = store.chunk(0, 0, 0).unwrap().unwrap();
+        assert_ne!(imported.chunk.block_at(0, 0, 0), runtime("minecraft:dirt"));
         std::fs::remove_dir_all(&root).ok();
     }
 

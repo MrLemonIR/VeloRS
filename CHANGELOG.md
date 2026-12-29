@@ -1,5 +1,16 @@
 # Changelog
 
+## Unreleased
+
+- Bedrock login authentication foundation: pure-Rust P-384/ES384/ECDH,
+  JWT chain verification to the trusted Mojang root, strict algorithm and
+  expiry/not-before checks, client-key binding and ClientData validation,
+  replay cache, and AES-256-CTR handshake encryption. Identity
+  (`XUID`/`UUID`/name) comes only from verified claims, and access lists,
+  bans, whitelist, ops and plugin permission grants migrate safely to
+  stable `xuid:`/`uuid:` keys with `.bak` backups. Offline mode is
+  unchanged; `online-mode=true` stays fail-closed.
+
 ## 0.8.6 (2026-12-27)
 
 - Plugin API completed: all 223 catalog events are wired to real
@@ -104,15 +115,14 @@
 
 ## Unreleased — world import/export preservation
 
-- Bedrock map import verifies LevelDB table/journal CRC-32C checksums,
-  preserves spawn areas, legacy terrain, extra block data, non-water
-  second-layer blocks, raw NBT for block entities/entities/pending ticks
-  and player records, and reports every remaining loss explicitly.
-- New `bedrock_import::export_leveldb` / `export_mcworld` APIs write
-  imported worlds back to a self-contained Bedrock LevelDB world folder
-  or `.mcworld`, covering dimensions, players, entities, containers and
-  preserved records; imported stores are opened read-only and left
-  untouched.
+- Bedrock map import verifies LevelDB table/journal CRC-32C checksums
+  and preserves spawn areas, legacy terrain, extra block data,
+  second-layer blocks, raw NBT for block entities/entities/pending
+  ticks and player records.
+- Imported worlds export back to a self-contained Bedrock LevelDB
+  world folder or `.mcworld`, covering dimensions, players, entities,
+  containers and preserved records; the velors store is opened
+  read-only and left untouched.
 
 ## Unreleased — velors harmonization wave (2026-12-15, not released, no push)
 

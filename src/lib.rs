@@ -213,6 +213,8 @@ pub use mod_api;
 pub const VELORS_GAMEPLAY_ENABLED: bool = cfg!(velors_gameplay);
 
 pub mod animations;
+pub mod auth;
+pub mod auth_crypto;
 pub mod biome_params;
 pub mod block_tick;
 /// Fetch-at-install vanilla data bundle: downloads the pinned

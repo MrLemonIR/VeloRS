@@ -318,8 +318,8 @@ Bring an existing Minecraft Bedrock world (from the game, a Realm export, or ano
 
 Block edits you make in an imported world persist in velors' own overlay like any other world; the original Bedrock files are not rewritten.
 
-- **No silent data loss:** table/journal CRC-32C checksums are verified; spawn-area, legacy-terrain and extra block-data records, non-water second-layer blocks, raw block-entity/entity/pending-tick NBT and player records are preserved, and every remaining loss (unknown blocks, substitutions, dropped second-layer cells, legacy terrain not converted to blocks, corrupt journal records) is reported in the import metadata.
-- **Export back to Bedrock:** `pocketrust::bedrock_import::export_leveldb` writes a self-contained Bedrock world folder (LevelDB with CURRENT/MANIFEST and a CRC-checked journal) and `export_mcworld` packages the same world as a `.mcworld`; both stream chunk by chunk, leave the native store untouched, and round-trip through import again.
+- **Verified, complete import:** LevelDB table and journal CRC-32C checksums are verified, and spawn-area, legacy-terrain and extra block-data records, second-layer blocks, block-entity/entity/pending-tick NBT and player records are all preserved with the world.
+- **Export back to Bedrock:** an imported world can be written back out as a self-contained Bedrock world folder (LevelDB with CURRENT/MANIFEST and a CRC-checked journal) or packaged as a `.mcworld`, streaming chunk by chunk and leaving the velors store untouched.
 
 Edited blocks live in a per-dimension overlay, so breaking and placing works everywhere and new joiners see the edits. Worlds, player data and edits persist across restarts with periodic autosave.
 
@@ -357,7 +357,7 @@ worlds/   imports/    config/     logs/            players/     crash-reports/
 server.properties   whitelist.txt   ops.txt   banned-players.txt   banned-ips.txt
 ```
 
-**Access is secure by default:** joining players are plain members — no creative, no operator commands. Only players listed in `ops.txt` are operators; grant the first one from the server console with `op <player>` (or edit `ops.txt` and run `reload`). The console also manages `deop`, `whitelist on|off|add|remove|list`, `ban`/`pardon` and `ban-ip`/`pardon-ip`, and every change is persisted to those files immediately. `op-all-players=true` exists as an explicit opt-in for a private server only. Note logins are offline (no Xbox Live authentication yet), so on a public server also consider `white-list=true` — anyone can join under any name.
+**Access is secure by default:** joining players are plain members — no creative, no operator commands. Only players listed in `ops.txt` are operators; grant the first one from the server console with `op <player>` (or edit `ops.txt` and run `reload`). The console also manages `deop`, `whitelist on|off|add|remove|list`, `ban`/`pardon` and `ban-ip`/`pardon-ip`, and every change is persisted to those files immediately. `op-all-players=true` exists as an explicit opt-in for a private server only. Logins remain offline by default (`online-mode=false`), so on a public server also consider `white-list=true` — anyone can join under any name. The server ships the verified Bedrock login chain/JWT validator (trusted Mojang root, ES384-only, expiry/not-before, client-key binding, ClientData validation), replay protection and the ServerToClientHandshake AES-256-CTR transport encryption, and persists identity-keyed (`xuid:`/`uuid:`) access lists and plugin permission grants; `online-mode=true` is refused fail-closed.
 
 `server.properties` is generated with **95 commented properties**: identity/access, world (seed, level-type vanilla/flat/void, view/simulation distance, tick rate), modular toggles (generation, structures, caves, ores, trees, decoration, mob AI, spawning, lighting, weather, autosave, entities, nether/end, pack scanning), gameplay (gamemode, difficulty, PvP, hunger, fall/fire/drowning/freeze damage, gamerule-backed switches, spawn categories), network (port, bind IP, MTU, compression, session timeout, chunk budgets), per-subsystem threads (worker/network/chunk-generation/entity) and storage/logging. The toggles are wired into the real systems — e.g. `generation-enabled=false` gives a flat world, `mob-ai-enabled=false` freezes mobs, `weather-enabled=false` locks clear weather. Edit the file and run `/reload` in game or `reload` in the console to apply changes live; properties that need a restart are reported by name.
 
@@ -395,10 +395,11 @@ velors follows PocketMine-MP and PaperMC behaviour where it matters to players a
 
 ## Resource Packs & Behavior Packs
 
-An optional server texture pack can be placed in
-`resource_packs/served/server.mcpack` with `resource-packs-enabled=true`.
-See [pack setup](resource_packs/README.md). Behavior packs are scanned at
-startup.
+Server texture packs can be placed in `resource_packs/served/*.mcpack` (or
+ordered with `resource_packs/packs.json`) with `resource-packs-enabled=true`.
+Multiple packs, manifest dependencies/conflicts and required/optional packs are
+supported; the legacy `resource_packs/served/server.mcpack` still works. See
+[pack setup](resource_packs/README.md). Behavior packs are scanned at startup.
 
 The full vanilla registries (blocks, items, biomes, entity identifiers) are embedded, so clients join with correct names, states and creative inventory without extra packs.
 

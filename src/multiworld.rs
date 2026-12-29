@@ -733,7 +733,32 @@ impl Multiworld {
         }
         // The folder is created at create time so the world
         // visibly exists on disk; edits land there on save.
-        std::fs::create_dir_all(self.world_dir(&settings.name))
+        // A pre-existing non-empty folder is not this new
+        // world's: reusing it would resurrect a deleted or
+        // orphaned world's block edits under a fresh seed
+        // and generator (clone already refuses the same
+        // destination). An empty folder is fine.
+        let dir = self.world_dir(&settings.name);
+        match std::fs::symlink_metadata(&dir) {
+            Ok(md) if md.is_dir() => {
+                let mut items = std::fs::read_dir(&dir)
+                    .map_err(|e| format!("io_error: {e}"))?;
+                if items.next().is_some() {
+                    return Err(format!(
+                        "already_exists: folder for world {:?} \
+                         already exists with files; delete or \
+                         rename it first",
+                        settings.name));
+                }
+            }
+            Ok(_) => return Err(format!(
+                "already_exists: folder for world {:?} \
+                 already exists; delete or rename it first",
+                settings.name)),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
+            Err(e) => return Err(format!("io_error: {e}")),
+        }
+        std::fs::create_dir_all(&dir)
             .map_err(|e| format!("io_error: {e}"))?;
         let out = settings.clone();
         // Keep the caller's seed choice; 0 is a real seed.
@@ -1082,6 +1107,21 @@ impl Multiworld {
             let (edits, biomes) = world.edits_snapshot();
             std::fs::write(&target_edits,
                 persistence::encode_block_edits(&edits, &biomes))
+                .and_then(|()| {
+                    // An imported clone copied the source
+                    // folder whole, including its edits
+                    // backup. That backup predates this live
+                    // snapshot, so recovery would roll the
+                    // clone back to the source's older edits.
+                    match std::fs::remove_file(
+                        persistence::backup_path(&target_edits))
+                    {
+                        Ok(()) => Ok(()),
+                        Err(e) if e.kind()
+                            == std::io::ErrorKind::NotFound => Ok(()),
+                        Err(e) => Err(e),
+                    }
+                })
         } else if let Some(bytes) = saved {
             std::fs::write(&target_edits, bytes)
         } else {
@@ -1575,6 +1615,8 @@ pub fn metadata_json(md: &ImportedMetadata) -> Json {
         "second_layer_blocks_dropped": md.second_layer_blocks_dropped,
         "crc_errors": md.crc_errors,
         "player_records": md.player_records,
+        "block_entities_dropped": md.block_entities_dropped,
+        "entities_dropped": md.entities_dropped,
         "losses": md.losses_json(),
     })
 }
@@ -2182,6 +2224,24 @@ mod tests {
     }
 
     #[test]
+    fn create_refuses_orphan_folder_with_old_edits() {
+        let mut mw = registry_for_test("create-orphan");
+        let dest = mw.world_dir("other");
+        std::fs::create_dir_all(&dest).unwrap();
+        let edits = dest.join("block-edits.txt");
+        std::fs::write(&edits, "keep").unwrap();
+        assert!(mw.create(settings("other", Generator::Void))
+            .is_err());
+        assert!(mw.settings("other").is_none());
+        assert_eq!(std::fs::read_to_string(&edits).unwrap(),
+                   "keep");
+        // An empty pre-created folder is still usable.
+        std::fs::remove_file(&edits).unwrap();
+        mw.create(settings("other", Generator::Void)).unwrap();
+        let _ = std::fs::remove_dir_all(&mw.base_config.data_dir);
+    }
+
+    #[test]
     fn refuse_unreadable_or_newer_edits_without_overwriting() {
         let mut mw = registry_for_test("refuse-edits");
         let path = mw.world_dir("arena").join("block-edits.txt");
@@ -2584,6 +2644,37 @@ mod tests {
         assert!(settings_from_create_args(&json!({
             "name": "x", "generator": "imported",
         })).is_err());
+        let _ = std::fs::remove_dir_all(&cfg.data_dir);
+    }
+
+    #[test]
+    fn live_imported_clone_drops_stale_edits_backup() {
+        let cfg = temp_config("clone-live-imported");
+        drop_bedrock_folder(
+            &cfg.data_dir.join("worlds/dropped"));
+        let mut mw = Multiworld::new(
+            cfg.clone(), main_info(),
+            Arc::new(World::new(42)), None);
+        wait_imports(&mut mw);
+        let world = mw.load("dropped").unwrap();
+        let gold = crate::registry::registry()
+            .runtime_id("minecraft:gold_block", &[]);
+        world.set_block(1, 64, 1, 0,
+                        "minecraft:gold_block", gold);
+        // Stale backup beside the live source: the clone's
+        // snapshot must not inherit it as its recovery copy.
+        let src_edits = mw.world_dir("dropped")
+            .join("block-edits.txt");
+        std::fs::write(persistence::backup_path(&src_edits),
+                       persistence::encode_block_edits(&[], &[]))
+            .unwrap();
+        mw.clone_world("dropped", "copy").unwrap();
+        let copy_edits = mw.world_dir("copy")
+            .join("block-edits.txt");
+        assert!(!persistence::backup_path(&copy_edits).exists());
+        let copy = mw.load("copy").unwrap();
+        assert_eq!(copy.block_name(1, 64, 1, 0),
+                   "minecraft:gold_block");
         let _ = std::fs::remove_dir_all(&cfg.data_dir);
     }
 
