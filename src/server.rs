@@ -51,7 +51,10 @@ use crate::redstone::{
     RedstoneEngine,
 };
 use crate::registry::{air_hash, registry, StateValue};
-use crate::resource_pack::{ResourcePack, Transfer};
+use crate::resource_pack::{
+    parse_client_response, Outcome, ResourcePackManager, Transfer,
+    PACK_TRANSFER_TIMEOUT,
+};
 use crate::structures;
 use crate::villager::{
     bedrock_trade_price, HeroDiscount, PoiEviction, PoiManager,
@@ -1398,6 +1401,9 @@ impl World {
         store: Arc<crate::bedrock_import::ImportedWorldStore>,
     ) {
         *self.imported.write().unwrap() = Some(store);
+        // Any light computed against generated terrain is wrong
+        // for the imported world.
+        self.light_cache.invalidate_all();
     }
 
     pub fn imported_metadata(
@@ -2742,6 +2748,10 @@ impl World {
             let arc = Arc::new(chunk);
             self.chunks.insert((dim, cx, cz), arc.clone());
             if self.chunk_version(dim, cx, cz) == version {
+                // Light sections computed while this chunk was
+                // unloaded read it as air; drop them now that
+                // the real terrain is here.
+                self.light_cache.invalidate_chunk(dim, cx, cz);
                 return arc;
             }
             // Drop only our own stale entry, then re-apply.
@@ -3490,6 +3500,46 @@ impl World {
         chunk.heights[(x.rem_euclid(16) * 16 + z.rem_euclid(16)) as usize]
     }
 
+    /// Surface height only when the chunk is already cached;
+    /// never generates. Light reads use this: a light-cache miss
+    /// snapshots a 46^3 box, and generating the up-to-9 chunks
+    /// under that box synchronously on the tick thread (spawn
+    /// attempts and daylight checks reach past the loaded area)
+    /// was a lag spike plus chunk-cache pollution.
+    pub fn surface_height_if_cached(
+        &self, x: i32, z: i32, dim: i32,
+    ) -> Option<i32> {
+        let chunk = self.chunk_if_cached(
+            dim, x.div_euclid(16), z.div_euclid(16))?;
+        Some(chunk.heights[
+            (x.rem_euclid(16) * 16 + z.rem_euclid(16)) as usize])
+    }
+
+    /// (opacity, emission) light class from already-known cells
+    /// only (edit overlay or cached chunk); an unloaded cell
+    /// reads as air. Sections computed against an air margin are
+    /// dropped by `LightCache::invalidate_chunk` when the real
+    /// chunk arrives, so the approximation never outlives the
+    /// load. Shared by the engine and entity light adapters so
+    /// both produce identical cached cells.
+    fn light_class_if_cached(
+        &self, dim: i32, pos: (i32, i32, i32),
+    ) -> (i32, i32) {
+        let Some(runtime) =
+            self.block_runtime_if_cached(pos.0, pos.1, pos.2, dim)
+        else {
+            return (0, 0);
+        };
+        if let Some(class) = light_class_table().get(runtime) {
+            return class;
+        }
+        let name =
+            self.block_name_if_cached(pos.0, pos.1, pos.2, dim);
+        let view = block_view_of(&name, runtime);
+        (crate::block_tick::light_opacity(&view),
+         crate::block_tick::light_emission(&view))
+    }
+
     pub fn biome_at(&self, x: i32, z: i32, dim: i32) -> i32 {
         let chunk = self.chunk(dim, x.div_euclid(16), z.div_euclid(16));
         chunk.biomes[(x.rem_euclid(16) * 16 + z.rem_euclid(16)) as usize]
@@ -3938,6 +3988,258 @@ mod chunk_unload_tests {
         ] {
             assert!(mw.contains(seam), "missing {seam}");
         }
+    }
+}
+
+#[cfg(test)]
+mod weather_tests {
+    use super::{
+        advance_weather_timers, normalize_weather_name,
+        normalized_weather_name, parse_kv_timer,
+        sample_weather_duration, weather_level_events,
+        weather_name_for, weather_parameters_for_kind,
+        world_state_from_kv,
+    };
+
+    fn timers(
+        raining: bool, thundering: bool, clear: i32,
+        rain: i32, thunder: i32,
+    ) -> (bool, bool, i32, i32, i32) {
+        (raining, thundering, clear, rain, thunder)
+    }
+
+    fn step(
+        state: &mut (bool, bool, i32, i32, i32),
+        seed: u64,
+    ) -> &'static str {
+        let (raining, thundering, clear, rain, thunder) = state;
+        let mut rng = crate::entities::Rng::new(seed);
+        advance_weather_timers(
+            raining, thundering, clear, rain, thunder, &mut rng,
+        )
+    }
+
+    #[test]
+    fn weather_names_and_aliases_are_canonical() {
+        assert_eq!(weather_name_for(false, false), "clear");
+        // Vanilla isThundering() requires rain; a hidden
+        // thundering flag stays effective clear.
+        assert_eq!(weather_name_for(false, true), "clear");
+        assert_eq!(weather_name_for(true, false), "rain");
+        assert_eq!(weather_name_for(true, true), "thunder");
+
+        for (raw, want) in [
+            ("clear", "clear"), (" sunny ", "clear"),
+            ("SUN", "clear"), ("rain", "rain"),
+            ("Raining", "rain"), ("thunder", "thunder"),
+            ("ThunderStorm", "thunder"), (" storm ", "thunder"),
+        ] {
+            assert_eq!(normalized_weather_name(raw), Some(want), "{raw}");
+            assert_eq!(normalize_weather_name(raw), want, "{raw}");
+        }
+        assert_eq!(normalized_weather_name("snow"), None);
+        assert_eq!(normalized_weather_name(""), None);
+        // Commands/plugins reject unknown names before this
+        // low-level fallback; unknown maps to clear.
+        assert_eq!(normalize_weather_name("snow"), "clear");
+    }
+
+    #[test]
+    fn weather_command_parameters_match_vanilla_and_clamp() {
+        assert_eq!(
+            weather_parameters_for_kind("clear", 100),
+            (100, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("sunny", 0),
+            (0, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("rain", 200),
+            (0, 200, true, false));
+        assert_eq!(
+            weather_parameters_for_kind("thunder", 300),
+            (0, 300, true, true));
+        assert_eq!(
+            weather_parameters_for_kind("clear", -7),
+            (0, 0, false, false));
+        assert_eq!(
+            weather_parameters_for_kind("rain", -7),
+            (0, 0, true, false));
+        assert_eq!(
+            weather_parameters_for_kind("clear", i32::MAX),
+            (i32::MAX, 0, false, false));
+    }
+
+    #[test]
+    fn weather_level_events_follow_bedrock_ids() {
+        assert_eq!(
+            weather_level_events("clear", "rain"),
+            vec![(3001, 10000)]);
+        assert_eq!(
+            weather_level_events("rain", "thunder"),
+            vec![(3002, 10000)]);
+        assert_eq!(
+            weather_level_events("clear", "thunder"),
+            vec![(3001, 10000), (3002, 10000)]);
+        assert_eq!(
+            weather_level_events("rain", "clear"),
+            vec![(3003, 0)]);
+        assert_eq!(
+            weather_level_events("thunder", "rain"),
+            vec![(3004, 0)]);
+        assert_eq!(
+            weather_level_events("thunder", "clear"),
+            vec![(3003, 0), (3004, 0)]);
+        assert!(weather_level_events("rain", "rain").is_empty());
+        assert!(weather_level_events("clear", "clear").is_empty());
+    }
+
+    #[test]
+    fn weather_duration_sampling_is_inclusive_vanilla_range() {
+        let mut sampled =
+            crate::entities::Rng::new(0x5eed_2026_1214);
+        let mut expected =
+            crate::entities::Rng::new(0x5eed_2026_1214);
+        for _ in 0..200 {
+            // Bedrock omitted-duration default is one range
+            // for every kind: 6000..=18000 ticks.
+            for kind in ["rain", "thunder", "clear"] {
+                let d =
+                    sample_weather_duration(&mut sampled, kind);
+                assert!((6_000..=18_000).contains(&d), "{kind} {d}");
+                assert_eq!(d, expected.randint(6_000, 18_000));
+            }
+        }
+    }
+
+    #[test]
+    fn fresh_weather_timers_sample_delays_then_toggle() {
+        let mut s = timers(false, false, 0, 0, 0);
+        assert_eq!(step(&mut s, 1), "clear");
+        assert!(!s.0 && !s.1);
+        assert!((12_000..=180_000).contains(&s.3));
+        assert!((12_000..=180_000).contains(&s.4));
+        // Negative hostile timers clamp to 0 and resample delays
+        // rather than toggling or wrapping.
+        let mut hostile = timers(false, false, -9, -5, -1);
+        assert_eq!(step(&mut hostile, 2), "clear");
+        assert!(!hostile.0 && !hostile.1);
+        assert!((12_000..=180_000).contains(&hostile.3));
+        assert!((12_000..=180_000).contains(&hostile.4));
+
+        let mut due = timers(false, false, 0, 1, 1);
+        assert_eq!(step(&mut due, 3), "thunder");
+        assert!(due.0 && due.1);
+        assert_eq!((due.2, due.3, due.4), (0, 0, 0));
+        // Next tick samples fresh durations for the active
+        // rain + thunder state.
+        assert_eq!(step(&mut due, 4), "thunder");
+        assert!(due.0 && due.1);
+        assert!((12_000..=24_000).contains(&due.3));
+        assert!((3_600..=15_600).contains(&due.4));
+    }
+
+    #[test]
+    fn hidden_thunder_and_rain_toggle_independently() {
+        // thundering without rain is effective clear.
+        let mut hidden = timers(false, true, 0, 2, 9);
+        assert_eq!(step(&mut hidden, 5), "clear");
+        assert!(!hidden.0 && hidden.1);
+        assert_eq!((hidden.3, hidden.4), (1, 8));
+        // Both timers reach 0 on the same tick: each flag
+        // toggles independently, so rain starts and hidden
+        // thunder ends -> rain.
+        let mut both = timers(false, true, 0, 1, 1);
+        assert_eq!(step(&mut both, 6), "rain");
+        assert!(both.0 && !both.1);
+        // Rain ending while thunder stays hidden on its timer.
+        let mut ending = timers(true, false, 0, 1, 50);
+        assert_eq!(step(&mut ending, 7), "clear");
+        assert!(!ending.0 && !ending.1);
+        assert_eq!((ending.3, ending.4), (0, 49));
+    }
+
+    #[test]
+    fn clear_weather_time_counts_down_then_flips_both_flags() {
+        let mut s = timers(true, true, 2, 0, 0);
+        // First tick: force clear, timers set 0/1 from the
+        // pre-clear flags.
+        assert_eq!(step(&mut s, 8), "clear");
+        assert_eq!(s, (false, false, 1, 0, 0));
+        // Second tick schedules 1-tick timers while forcing clear.
+        assert_eq!(step(&mut s, 9), "clear");
+        assert_eq!(s, (false, false, 0, 1, 1));
+        // First tick after clearWeatherTime hits 0: both
+        // timers expire together and flip both flags -> thunder.
+        assert_eq!(step(&mut s, 10), "thunder");
+        assert!(s.0 && s.1);
+
+        // clearWeatherTime already clear: resets both timers
+        // to 1 and clears flags.
+        let mut from_clear = timers(false, false, 1, 42, 43);
+        assert_eq!(step(&mut from_clear, 11), "clear");
+        assert_eq!(from_clear, (false, false, 0, 1, 1));
+        assert_eq!(step(&mut from_clear, 12), "thunder");
+
+        // From rain-only: clear forces clear, then the 1-tick
+        // thunder timer expires hidden while rain resamples
+        // its off delay -> remains effective clear.
+        let mut rain_only = timers(true, false, 1, 0, 0);
+        assert_eq!(step(&mut rain_only, 13), "clear");
+        assert_eq!(rain_only, (false, false, 0, 0, 1));
+        assert_eq!(step(&mut rain_only, 14), "clear");
+        assert!(!rain_only.0 && rain_only.1);
+        assert_eq!(rain_only.2, 0);
+        assert!((12_000..=180_000).contains(&rain_only.3));
+        assert_eq!(rain_only.4, 0);
+    }
+
+    #[test]
+    fn kv_weather_parsing_reads_flags_timers_and_clamps_hostile() {
+        assert_eq!(parse_kv_timer("150"), 150);
+        assert_eq!(parse_kv_timer("0"), 0);
+        assert_eq!(parse_kv_timer("-1"), 0);
+        assert_eq!(parse_kv_timer("not-a-number"), 0);
+        assert_eq!(
+            parse_kv_timer("999999999999999999999"), 0);
+        assert_eq!(
+            parse_kv_timer(&(i64::from(i32::MAX) + 10).to_string()),
+            i32::MAX);
+        assert_eq!(
+            parse_kv_timer(&i64::MIN.to_string()), 0);
+
+        let rec = world_state_from_kv(
+            "weather=thunder\ndifficulty=2\n").unwrap();
+        assert!(rec.raining && rec.thundering);
+        assert_eq!(
+            (rec.rain_time, rec.thunder_time,
+             rec.clear_weather_time),
+            (0, 0, 0));
+        assert_eq!(rec.difficulty, 2);
+
+        let rec = world_state_from_kv(
+            "weather=rain\nraining=true\nthundering=true\n\
+             rain-time=150\nthunder-time=9999999999\n\
+             clear-weather-time=-7\n").unwrap();
+        assert!(rec.raining && rec.thundering);
+        assert_eq!(
+            (rec.rain_time, rec.thunder_time,
+             rec.clear_weather_time),
+            (150, i32::MAX, 0));
+
+        // Explicit flag lines win over a reordered legacy
+        // weather line (hostile/crafted text).
+        let rec = world_state_from_kv(
+            "raining=false\nthundering=false\nweather=thunder\n")
+            .unwrap();
+        assert!(!rec.raining && !rec.thundering);
+        assert_eq!(rec.rain_time, 0);
+        let rec = world_state_from_kv(
+            "weather=clear\nraining=1\nthundering=false\n")
+            .unwrap();
+        assert!(rec.raining && !rec.thundering);
+
+        // No known key at all is not a world snapshot.
+        assert!(world_state_from_kv("future=1\n").is_none());
     }
 }
 
@@ -4716,6 +5018,12 @@ impl BlockAccess for World {
     }
     fn light_at(&self, x: i32, y: i32, z: i32,
                 dimension: i32) -> Option<(i32, i32)> {
+        // No real light for an unloaded chunk: answering from
+        // an air-margin box would both invent light and cache
+        // it. `None` keeps callers on their surface/time
+        // fallback until the chunk exists.
+        self.chunk_if_cached(
+            dimension, x.div_euclid(16), z.div_euclid(16))?;
         let adapter = WorldLight::new(self);
         Some(self.light_cache.channels(
             &adapter, dimension, (x, y, z)))
@@ -4990,7 +5298,23 @@ fn encode_dimension_chunk(
 // Shared state + task plumbing
 // ---------------------------------------------------------------------------
 
+/// In-flight verified login: only a result matching the same
+/// `session_gen` and arriving before `expires_at` is accepted.
+struct PendingAuth {
+    session_gen: u64,
+    expires_at: u64,
+    info: crate::packets::LoginInfo,
+}
+
 enum GameMsg {
+    /// Async authentication result from `AuthWorkers` (worker
+    /// thread, never the tick thread). Carries the session gen
+    /// so a rejoin/expiry cannot apply an old identity.
+    AuthResult {
+        addr: SocketAddr,
+        session_gen: u64,
+        result: Result<crate::auth::AuthSuccess, crate::auth::AuthError>,
+    },
     /// `session_gen` is the SessionHandle generation that
     /// spawned this session. Every session-scoped message
     /// carries it so a fast same-addr rejoin can never be
@@ -8845,7 +9169,10 @@ fn take_next_outbound_windowed(
         }
     }
     let control_queued = pending.iter().any(|o| matches!(
-        o, Outbound::Close | Outbound::SetCompression(_)));
+        o,
+        Outbound::Close
+            | Outbound::SetCompression(_)
+            | Outbound::EnableEncryption(_)));
     let chunk_blocked = |packets: &[SharedPacket]| -> bool {
         if control_queued || !is_chunk_stream_batch(packets) {
             return false;
@@ -8884,7 +9211,8 @@ fn take_next_outbound_windowed(
                 }
                 match entry {
                     Outbound::Close
-                    | Outbound::SetCompression(_) => true,
+                    | Outbound::SetCompression(_)
+                    | Outbound::EnableEncryption(_) => true,
                     Outbound::Batch(p) => {
                         batch_blocks_heavy(
                             p, packets, gate.spawn_sent_at)
@@ -8928,7 +9256,8 @@ fn take_next_outbound_windowed(
                             let big_blocked = pending.iter()
                                 .any(|entry| match entry {
                                     Outbound::Close
-                                    | Outbound::SetCompression(_) =>
+                                    | Outbound::SetCompression(_)
+                                    | Outbound::EnableEncryption(_) =>
                                         true,
                                     Outbound::Batch(p) =>
                                         batch_blocks_heavy(
@@ -8971,7 +9300,8 @@ fn take_next_outbound_windowed(
                         }
                         match entry {
                             Outbound::Close
-                            | Outbound::SetCompression(_) => true,
+                            | Outbound::SetCompression(_)
+                            | Outbound::EnableEncryption(_) => true,
                             Outbound::Batch(p) => {
                                 (j < i && is_heavy_join_batch(p))
                                     || batch_blocks_heavy(
@@ -9442,6 +9772,9 @@ async fn session_task(
                 }
             }
             Event::Outbound(Outbound::SetCompression(on)) => conn.set_compression(on),
+            Event::Outbound(Outbound::EnableEncryption(cipher)) => {
+                conn.enable_encryption(cipher);
+            }
             Event::Outbound(Outbound::Close) => {
                 close_after_flush = true;
                 let before: usize = pending.iter()
@@ -10362,6 +10695,17 @@ struct BedrockGridScratch {
 struct Game {
     shared: Arc<Shared>,
     world: Arc<World>,
+    /// Fixed-size authentication worker pool (lazily created on the
+    /// first verified login; `None` fails closed, never tick-blocks).
+    auth_workers: Option<crate::auth::AuthWorkers>,
+    /// Trusted-root verifier (Mojang root). `None` if the embedded
+    /// root key cannot be parsed, in which case verified login fails
+    /// closed instead of trusting unverified claims.
+    auth_verifier: Option<crate::auth::AuthVerifier>,
+    /// Logins awaiting background crypto verification.
+    pending_auth: HashMap<SocketAddr, PendingAuth>,
+    /// Consumed login-evidence digests (replay blacklist, TTL bounded).
+    auth_replay: crate::auth::ReplayCache,
     /// Multiworld registry (extra worlds beside the main
     /// one), shared with the plugin manager so worlds.*
     /// host calls answer synchronously. Lock briefly,
@@ -10442,8 +10786,18 @@ struct Game {
     next_runtime: i64,
     time_of_day: i64,
     total_ticks: u64,
+    /// Effective derived weather name (`clear`/`rain`/`thunder`):
+    /// thunder requires rain, matching vanilla `isThundering()`.
     weather: String,
+    raining: bool,
+    thundering: bool,
+    clear_weather_time: i32,
+    rain_time: i32,
+    thunder_time: i32,
     difficulty: i32,
+    /// Effective hardcore flag for this world (locked from the
+    /// persisted world state once created; config seeds new worlds).
+    hardcore: bool,
     gamerules: Vec<(String, GameRuleValue)>,
     world_spawn: Vec3,
     // command state (Python _init_command_state)
@@ -10570,7 +10924,6 @@ struct Game {
     /// it before writing its own set, so two generations
     /// never interleave on disk.
     snapshot_writer: Option<std::thread::JoinHandle<()>>,
-    last_weather_change: u64,
     /// Lane52: tick before which a cancelled sleep
     /// time_skip is not re-gated (SleepReady fires every
     /// tick while players stay in bed).
@@ -10751,7 +11104,7 @@ struct Game {
     // Bind timed use to the server's hand, including same-slot
     // replacements. Never trust a client-supplied stack id.
     timed_hand: HashMap<SocketAddr, (usize, i64, i16)>,
-    resource_pack: Option<ResourcePack>,
+    resource_pack: Option<ResourcePackManager>,
     pack_transfers: HashMap<SocketAddr, Transfer>,
     /// Attached elytra-boost rockets per player:
     /// (rocket actor id, `velors_gameplay::fireworks`
@@ -11123,9 +11476,9 @@ fn log_bds_snapshot(cfg: &Config, when: &str) {
     // Parse-only / unconsumed naming comes from config.rs
     // (semantic comparison against vanilla defaults), so
     // every changed-but-not-live key is named individually
-    // at startup and on reload -- including online-mode and
-    // hardcore, which the old hand-rolled grouped list
-    // missed. Two lines, never merged: parse-only keys may
+    // at startup and on reload -- including online-mode,
+    // which the old hand-rolled grouped list missed.
+    // Two lines, never merged: parse-only keys may
     // ride the wire but are not enforced; unconsumed keys
     // have zero consumers and no effect at all. The lists
     // shrink by different events (enforcement landing vs
@@ -11187,6 +11540,48 @@ fn log_bds_snapshot(cfg: &Config, when: &str) {
 }
 
 /// Gamerules initialised from server.properties gameplay toggles.
+/// Validate/clamp a persisted gamerule value against the known
+/// rule table. Returns None for unknown rule names (preserved on
+/// disk for forward compatibility, never broadcast to clients).
+fn known_gamerule_name(name: &str) -> bool {
+    crate::commands::gamerule_default(name).is_some()
+}
+
+/// TNT minecarts cannot be ignited while `tntexplodes` is off
+/// (powered activator rail or collision detonation). A cart
+/// already primed while the rule was on still counts down and
+/// explodes after activation.
+fn tnt_cart_ignition_allowed(
+    tnt_explodes: bool, would_ignite: bool,
+) -> bool {
+    tnt_explodes && would_ignite
+}
+
+fn normalize_known_gamerule(
+    name: &str, value: GameRuleValue,
+) -> Option<GameRuleValue> {
+    use GameRuleValue::{Bool, Int};
+    let default = crate::commands::gamerule_default(name)?;
+    match default {
+        Bool(_) => Some(Bool(match value {
+            Bool(b) => b,
+            Int(i) => i != 0,
+        })),
+        Int(_) => {
+            let mut i = match value {
+                Int(i) => i,
+                Bool(b) => i64::from(b),
+            };
+            if let Some((lo, hi)) =
+                crate::commands::gamerule_int_range(name)
+            {
+                i = i.clamp(lo, hi);
+            }
+            Some(Int(i))
+        }
+    }
+}
+
 fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     let mut rules = default_gamerules();
     let set = |rules: &mut Vec<(String, GameRuleValue)>,
@@ -11208,6 +11603,10 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     set(&mut rules, "dotiledrops", Bool(cfg.do_tile_drops));
     set(&mut rules, "doentitydrops", Bool(cfg.do_entity_drops));
     set(&mut rules, "tntexplodes", Bool(cfg.tnt_explodes));
+    set(&mut rules, "tntexplosiondropdecay",
+        Bool(cfg.tnt_explosion_drop_decay));
+    set(&mut rules, "projectilescanbreakblocks",
+        Bool(cfg.projectiles_can_break_blocks));
     set(&mut rules, "respawnblocksexplode",
         Bool(cfg.respawn_blocks_explode));
     set(&mut rules, "showcoordinates", Bool(cfg.show_coordinates));
@@ -11227,7 +11626,7 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
         Int(cfg.max_command_chain_length));
     // Bedrock gamerules added to Config in the BH audit
     // (config.rs fields / commands.rs BEDROCK_EXTRA_GAMERULES);
-    // default_gamerules already carries all 35 names, so these
+    // default_gamerules already carries all 37 names, so these
     // sets land. commandblocksenabled predates that audit but
     // was likewise never forwarded.
     set(&mut rules, "commandblocksenabled",
@@ -11248,16 +11647,29 @@ fn gamerules_from_config(cfg: &Config) -> Vec<(String, GameRuleValue)> {
     rules
 }
 
+/// KV weather timer: hostile/overflowing text clamps into
+/// 0..=i32::MAX instead of wrapping negative or panicking.
+fn parse_kv_timer(v: &str) -> i32 {
+    v.parse::<i64>()
+        .unwrap_or(0)
+        .clamp(0, i64::from(i32::MAX)) as i32
+}
+
 /// BH-hooks: parse the legacy KV level-snapshot.txt into a
 /// WorldStateRecord (the KV fallback when no NBT state is
 /// readable). Only the keys write_snapshot emits; spawn and
 /// gamerules are absent in KV, so callers must not apply
-/// those fields from a KV record.
+/// those fields from a KV record. Weather flags/timers are
+/// read when present; older snapshots carrying only `weather`
+/// derive the flags with zeroed timers.
 fn world_state_from_kv(text: &str)
     -> Option<persistence::WorldStateRecord>
 {
     let mut rec = persistence::WorldStateRecord::default();
     let mut seen = false;
+    let mut legacy_weather: Option<String> = None;
+    let mut explicit_raining: Option<bool> = None;
+    let mut explicit_thundering: Option<bool> = None;
     for line in text.lines() {
         let Some((k, v)) = line.split_once('=') else { continue };
         let v = v.trim();
@@ -11276,8 +11688,33 @@ fn world_state_from_kv(text: &str)
                 seen = true;
             }
             "weather" => {
-                rec.thundering = v == "thunder";
-                rec.raining = rec.thundering || v == "rain";
+                // Legacy line only: derive flags after the loop
+                // so explicit `raining`/`thundering` lines win
+                // regardless of order (hostile reordered text).
+                legacy_weather =
+                    Some(v.to_ascii_lowercase());
+                seen = true;
+            }
+            "raining" => {
+                explicit_raining =
+                    Some(matches!(v, "true" | "1"));
+                seen = true;
+            }
+            "thundering" => {
+                explicit_thundering =
+                    Some(matches!(v, "true" | "1"));
+                seen = true;
+            }
+            "rain-time" => {
+                rec.rain_time = parse_kv_timer(v);
+                seen = true;
+            }
+            "thunder-time" => {
+                rec.thunder_time = parse_kv_timer(v);
+                seen = true;
+            }
+            "clear-weather-time" => {
+                rec.clear_weather_time = parse_kv_timer(v);
                 seen = true;
             }
             "difficulty" => {
@@ -11287,6 +11724,21 @@ fn world_state_from_kv(text: &str)
             }
             _ => {}
         }
+    }
+    if let Some(legacy) = legacy_weather {
+        if explicit_raining.is_none() {
+            rec.raining =
+                legacy == "rain" || legacy == "thunder";
+        }
+        if explicit_thundering.is_none() {
+            rec.thundering = legacy == "thunder";
+        }
+    }
+    if let Some(raining) = explicit_raining {
+        rec.raining = raining;
+    }
+    if let Some(thundering) = explicit_thundering {
+        rec.thundering = thundering;
     }
     seen.then_some(rec)
 }
@@ -11763,6 +12215,143 @@ impl velors_world::teleport_consume::BedrockTeleportHost
     }
 }
 
+/// Outcome of a gated natural weather transition.
+enum NaturalWeatherOutcome {
+    /// A `before` listener cancelled; nothing changed.
+    Cancelled,
+    /// The gate passed (possibly rewriting the weather); `changed`
+    /// is true only when the committed effective weather differed
+    /// from the previous one and an `after` event fired.
+    Applied { weather: String, changed: bool },
+}
+
+/// Canonical effective weather name, when the input names one.
+/// Plugin rewrites with an unknown spelling keep the requested
+/// weather instead of silently clearing it.
+fn normalized_weather_name(name: &str) -> Option<&'static str> {
+    match name.trim().to_ascii_lowercase().as_str() {
+        "clear" | "sunny" | "sun" => Some("clear"),
+        "rain" | "raining" => Some("rain"),
+        "thunder" | "thunderstorm" | "storm" => Some("thunder"),
+        _ => None,
+    }
+}
+
+/// Canonical effective weather names accepted from commands/plugins.
+fn normalize_weather_name(name: &str) -> &'static str {
+    normalized_weather_name(name).unwrap_or("clear")
+}
+
+/// Effective weather name from the two vanilla flags:
+/// thunder is only visible while raining.
+fn weather_name_for(raining: bool, thundering: bool) -> &'static str {
+    if raining {
+        if thundering { "thunder" } else { "rain" }
+    } else {
+        "clear"
+    }
+}
+
+/// Bedrock LevelEvent weather transitions: 3001 start rain,
+/// 3002 start thunder, 3003 stop rain, 3004 stop thunder.
+/// Wire data convention kept: 10000 on start, 0 on stop.
+/// Returns the (event, data) pairs for a weather string change.
+fn weather_level_events(previous: &str, next: &str) -> Vec<(i64, i64)> {
+    let was_rain = matches!(previous, "rain" | "thunder");
+    let was_thunder = previous == "thunder";
+    let is_rain = matches!(next, "rain" | "thunder");
+    let is_thunder = next == "thunder";
+    let mut events = Vec::new();
+    if is_rain && !was_rain {
+        events.push((3001, 10000));
+    } else if !is_rain && was_rain {
+        events.push((3003, 0));
+    }
+    if is_thunder && !was_thunder {
+        events.push((3002, 10000));
+    } else if !is_thunder && was_thunder {
+        events.push((3004, 0));
+    }
+    events
+}
+
+/// Vanilla `advanceWeatherCycle` timer/flag step (`UniformInt`
+/// ranges are inclusive; `Rng::randint` is inclusive too).
+/// Returns the new effective weather name; the caller gates
+/// any effective change before committing its flags.
+fn advance_weather_timers(
+    raining: &mut bool,
+    thundering: &mut bool,
+    clear_weather_time: &mut i32,
+    rain_time: &mut i32,
+    thunder_time: &mut i32,
+    rng: &mut entities::Rng,
+) -> &'static str {
+    let mut r = *raining;
+    let mut t = *thundering;
+    let mut clear = (*clear_weather_time).max(0);
+    let mut rain = (*rain_time).max(0);
+    let mut thunder = (*thunder_time).max(0);
+    if clear > 0 {
+        clear -= 1;
+        thunder = if t { 0 } else { 1 };
+        rain = if r { 0 } else { 1 };
+        t = false;
+        r = false;
+    } else {
+        if thunder > 0 {
+            thunder -= 1;
+            if thunder == 0 {
+                t = !t;
+            }
+        } else if t {
+            thunder = rng.randint(3_600, 15_600);
+        } else {
+            thunder = rng.randint(12_000, 180_000);
+        }
+        if rain > 0 {
+            rain -= 1;
+            if rain == 0 {
+                r = !r;
+            }
+        } else if r {
+            rain = rng.randint(12_000, 24_000);
+        } else {
+            rain = rng.randint(12_000, 180_000);
+        }
+    }
+    *raining = r;
+    *thundering = t;
+    *clear_weather_time = clear;
+    *rain_time = rain;
+    *thunder_time = thunder;
+    weather_name_for(r, t)
+}
+
+/// Vanilla weather command parameter tuple
+/// (`setWeatherParameters(clear, time, raining, thundering)`).
+/// Negative durations clamp to 0 like the timer fields.
+fn weather_parameters_for_kind(
+    kind: &str, duration: i32,
+) -> (i32, i32, bool, bool) {
+    let duration = duration.max(0);
+    match normalize_weather_name(kind) {
+        "rain" => (0, duration, true, false),
+        "thunder" => (0, duration, true, true),
+        _ => (duration, 0, false, false),
+    }
+}
+
+/// Bedrock `/weather` omitted-duration default: a random
+/// 6000..=18000 ticks (300-900 seconds) for every kind. This
+/// is the Bedrock command default, distinct from the natural
+/// cycle's rain/thunder/clear-delay timer ranges above.
+fn sample_weather_duration(
+    rng: &mut entities::Rng, _kind: &str,
+) -> i32 {
+    rng.randint(6_000, 18_000)
+}
+
 impl Game {
     fn new(shared: Arc<Shared>, world: Arc<World>,
            entity_pool: Option<Arc<rayon::ThreadPool>>) -> Self {
@@ -11877,19 +12466,29 @@ impl Game {
              mut init_weather, mut init_difficulty) = (
             cfg.initial_time_of_day.rem_euclid(24000),
             0u64, "clear".to_string(), cfg.difficulty);
+        let mut init_raining = false;
+        let mut init_thundering = false;
+        let mut init_clear_weather_time = 0i32;
+        let mut init_rain_time = 0i32;
+        let mut init_thunder_time = 0i32;
+        let mut init_hardcore = cfg.hardcore;
         let mut world_spawn = world.spawn_point();
         if let Some((rec, from_nbt)) = loaded_state {
             init_time_of_day = rec.day_time.rem_euclid(24000);
             init_total_ticks = rec.time_ticks.max(0) as u64;
-            init_weather = if rec.thundering {
-                "thunder".into()
-            } else if rec.raining {
-                "rain".into()
-            } else {
-                "clear".into()
-            };
+            init_raining = rec.raining;
+            init_thundering = rec.thundering;
+            init_weather =
+                weather_name_for(init_raining, init_thundering)
+                    .into();
+            init_clear_weather_time = rec.clear_weather_time.max(0);
+            init_rain_time = rec.rain_time.max(0);
+            init_thunder_time = rec.thunder_time.max(0);
             init_difficulty = rec.difficulty.clamp(0, 3);
             if from_nbt {
+                // Persisted hardcore flag is the world's locked
+                // creation setting; it wins over the config key.
+                init_hardcore = rec.hardcore;
                 world_spawn = (
                     rec.spawn[0] as f32 + 0.5,
                     rec.spawn[1] as f32,
@@ -11904,10 +12503,24 @@ impl Game {
                     })).collect();
             }
             log_line(format!(
-                "[save] loaded world state ({}): day-time={} total-ticks={} weather={} difficulty={}",
+                "[save] loaded world state ({}): day-time={} total-ticks={} weather={} difficulty={} hardcore={}",
                 if from_nbt { "nbt" } else { "kv" },
                 init_time_of_day, init_total_ticks,
-                init_weather, init_difficulty));
+                init_weather, init_difficulty, init_hardcore));
+        }
+        if init_hardcore {
+            // Hardcore worlds are locked to Hard difficulty.
+            init_difficulty = 3;
+        }
+        if !cfg.weather_enabled {
+            // weather-enabled=false locks the world clear even
+            // when the save/config carried precipitation/timers.
+            init_weather = "clear".into();
+            init_raining = false;
+            init_thundering = false;
+            init_clear_weather_time = 0;
+            init_rain_time = 0;
+            init_thunder_time = 0;
         }
         // Imported main: level.dat time applies on a
         // fresh velors state (a saved level-state above
@@ -12520,19 +13133,37 @@ impl Game {
             }
         }
         let resource_pack = if cfg.resource_packs_enabled {
-            ResourcePack::load(&cfg.data_dir).unwrap_or_else(|e| {
-                log_line(format!("[!] ignoring server.mcpack: {e}"));
+            ResourcePackManager::load(
+                &cfg.data_dir,
+                cfg.texturepack_required,
+            )
+            .unwrap_or_else(|e| {
+                log_line(format!(
+                    "[!] ignoring resource packs: {e}"
+                ));
                 None
             })
         } else {
             None
         };
+        if let Some(mgr) = resource_pack.as_ref() {
+            log_line(format!(
+                "[+] resource packs: {} pack(s), {} KiB{}",
+                mgr.pack_count(),
+                mgr.total_bytes() / 1024,
+                if mgr.forced() { " (required)" } else { "" },
+            ));
+        }
         // Lane 12: main world records inline chunk
         // evictions for world.chunk_unload dispatch;
         // extra multiworld Worlds stay silent.
         world.set_chunk_unload_events(true);
         let world_light_cache = world.light_cache.clone();
         let game = Game {
+            auth_workers: None,
+            auth_verifier: crate::auth::AuthVerifier::mojang(),
+            pending_auth: HashMap::new(),
+            auth_replay: crate::auth::ReplayCache::new(),
             resource_pack,
             pack_transfers: HashMap::new(),
             default_gamemode: cfg.gamemode,
@@ -12546,10 +13177,20 @@ impl Game {
             time_of_day: init_time_of_day,
             total_ticks: init_total_ticks,
             weather: init_weather,
+            raining: init_raining,
+            thundering: init_thundering,
+            clear_weather_time: init_clear_weather_time,
+            rain_time: init_rain_time,
+            thunder_time: init_thunder_time,
             difficulty: init_difficulty,
+            hardcore: init_hardcore,
             gamerules: {
                 let mut rules = gamerules_from_config(&cfg);
                 for (name, value) in loaded_gamerules {
+                    let value = normalize_known_gamerule(
+                        &name, value.clone(),
+                    )
+                    .unwrap_or(value);
                     if let Some(e) = rules.iter_mut()
                         .find(|(n, _)| *n == name)
                     {
@@ -12617,7 +13258,6 @@ impl Game {
             entity_pool,
             last_autosave: Instant::now(),
             snapshot_writer: None,
-            last_weather_change: 0,
             time_skip_retry_after: 0,
             plugin_lightning_origin: false,
             plugins,
@@ -12909,6 +13549,10 @@ impl Game {
                 "effect": name, "amplifier": amp,
                 "duration": ticks,
             })).collect::<Vec<_>>());
+        // Verified identity keys (`xuid:`/`uuid:`) only; empty for
+        // unverified offline sessions.
+        record["identity_keys"] = json!(p.auth_identity_keys);
+        record["authenticated"] = json!(p.authenticated);
         record
     }
 
@@ -14095,12 +14739,19 @@ impl Game {
                         set_time_packet(self.time_of_day), None, None);
                 }
                 "world.set_weather" => {
-                    let weather = action.get("weather")
-                        .and_then(|w| w.as_str()).unwrap_or("clear")
-                        .to_string();
+                    let weather = normalize_weather_name(
+                        action.get("weather")
+                            .and_then(|w| w.as_str()).unwrap_or("clear"));
                     if self.config().weather_enabled {
-                        self.set_weather_broadcast(&weather);
-                        self.last_weather_change = self.total_ticks;
+                        // Host gate already fired weather_change /
+                        // thunder_change; apply directly so this
+                        // arm never double-fires. Default sampled
+                        // duration matches `/weather` without an
+                        // explicit duration.
+                        let duration =
+                            self.sample_weather_duration(weather);
+                        self.apply_weather_parameters_for_kind(
+                            weather, duration);
                     } else {
                         log_line("[plugins] world.set_weather refused: \
                                   weather-enabled=false");
@@ -16236,13 +16887,13 @@ impl Game {
     /// edge thunder_change before (thundering rewrite
     /// upgrades to thunder / downgrades to rain, cancel
     /// keeps the old weather). None = cancelled. Plugin
-    /// set_weather actions apply via set_weather_broadcast
+    /// set_weather actions apply the vanilla parameter tuple
     /// directly and never pass here, so no double-fire.
     fn gate_natural_weather(
         &mut self, next: &str, cause: &str,
     ) -> Option<(String, bool)> {
         let previous = self.weather.clone();
-        let mut weather = next.to_string();
+        let mut weather = normalize_weather_name(next).to_string();
         if self.plugins.has_listeners(
             "world.weather_change", "before")
         {
@@ -16252,17 +16903,14 @@ impl Game {
                     "previous_weather": previous,
                     "dimension": 0, "cause": cause,
                 }))?;
-            weather = match crate::plugins::event_outcome(
+            let rewritten = crate::plugins::event_outcome(
                 "world.weather_change", &ev)
-                .str_or("weather", &weather)
-                .to_lowercase().as_str()
+                .str_or("weather", &weather).to_string();
+            if let Some(normalized) =
+                normalized_weather_name(&rewritten)
             {
-                "clear" | "sunny" | "sun" => "clear".into(),
-                "rain" | "raining" => "rain".into(),
-                "thunder" | "thunderstorm" | "storm" =>
-                    "thunder".into(),
-                _ => weather,
-            };
+                weather = normalized.into();
+            }
         }
         let mut thunder_gated = false;
         if (previous == "thunder") != (weather == "thunder")
@@ -16288,27 +16936,31 @@ impl Game {
                 weather
             };
         }
-        Some((weather, thunder_gated))
+        Some((normalize_weather_name(&weather).into(), thunder_gated))
     }
 
     /// Lane52: gate + apply + after for a natural weather
     /// transition (weather cycle, /weather, sleep clearing
-    /// thunder). Returns true only when the weather
-    /// actually changed; a rewrite back to the current
-    /// weather is a no-change (before fired, no after,
-    /// like a cancel). Thunder after fires on any
+    /// thunder). Returns Cancelled on a before-gate cancel;
+    /// Applied.changed is true only when the effective
+    /// weather changed and the after events fired. A rewrite
+    /// back to the current weather is Applied { changed: false }
+    /// (before fired, no after). Thunder after fires on any
     /// committed thunder edge, gated or not.
     fn apply_natural_weather(
         &mut self, next: &str, cause: &str,
-    ) -> bool {
+    ) -> NaturalWeatherOutcome {
         let previous = self.weather.clone();
         let Some((weather, thunder_gated)) =
             self.gate_natural_weather(next, cause)
         else {
-            return false;
+            return NaturalWeatherOutcome::Cancelled;
         };
         if weather == previous {
-            return false;
+            return NaturalWeatherOutcome::Applied {
+                weather,
+                changed: false,
+            };
         }
         self.set_weather_broadcast(&weather);
         self.fire_plugin_after("world.weather_change", json!({
@@ -16329,7 +16981,10 @@ impl Game {
                     "dimension": 0, "cause": cause,
                 }));
         }
-        true
+        NaturalWeatherOutcome::Applied {
+            weather,
+            changed: true,
+        }
     }
 
     /// Lane52 natural time_change gate (command /time
@@ -17668,6 +18323,55 @@ impl Game {
     }
 
 
+    fn banned_reason_for(&self, keys: &[String]) -> Option<String> {
+        keys.iter().find_map(|k| self.bans.get(k).cloned())
+    }
+
+    fn is_operator_for(&self, keys: &[String]) -> bool {
+        self.config().op_all_players
+            || keys.iter().any(|k| self.ops.contains(k))
+    }
+
+    fn is_whitelisted_for(&self, keys: &[String]) -> bool {
+        !self.whitelist_enabled
+            || keys.iter().any(|k| {
+                self.whitelist.contains(k) || self.ops.contains(k)
+            })
+    }
+
+    /// Safe name -> verified identity migration for ops, whitelist,
+    /// bans and plugin permission grants. Runs only with an
+    /// authenticated identity key (`xuid:`/`uuid:`); each persisted
+    /// file keeps a `.bak` of its pre-migration contents.
+    fn migrate_verified_identity_access(
+        &mut self,
+        legacy_name: &str,
+        identity: &crate::auth::VerifiedIdentity,
+    ) -> bool {
+        let Some(identity_key) = crate::auth::verified_identity_key(identity)
+        else {
+            return false;
+        };
+        let mut lists_changed = false;
+        lists_changed |= crate::auth::migrate_set_entry(
+            &mut self.ops, legacy_name, &identity_key);
+        lists_changed |= crate::auth::migrate_set_entry(
+            &mut self.whitelist, legacy_name, &identity_key);
+        lists_changed |= crate::auth::migrate_ban_entry(
+            &mut self.bans, legacy_name, &identity_key);
+        if lists_changed {
+            self.persist_access_lists();
+        }
+        let grants_changed = self.plugins
+            .migrate_grant_identity(legacy_name, &identity_key);
+        if lists_changed || grants_changed {
+            log_line(format!(
+                "[auth] migrated access entries for {} -> {}",
+                legacy_name, identity_key));
+        }
+        lists_changed || grants_changed
+    }
+
     /// Persist ops/whitelist/bans/ip-bans to their
     /// name-list files. Every mutation (in-game command
     /// effect, plugin action, console) writes through
@@ -18278,9 +18982,9 @@ impl Game {
                  their negotiated compression (no mid-game \
                  toggle)");
         }
-        // online-mode/hardcore are parse-only but not part
-        // of BdsSettings, so a reload flipping only one of
-        // them must still name it (log_bds_snapshot prints
+        // online-mode is parse-only but not part of
+        // BdsSettings, so a reload flipping only it must
+        // still name it (log_bds_snapshot prints
         // the parse-only/unconsumed lines). Keyed on the
         // changed list, not the fresh non-default set, so
         // flipping a key back to its vanilla default is
@@ -18329,8 +19033,16 @@ impl Game {
         // World generation toggles + chunk cache flush.
         self.world.apply_config(&fresh);
         // Gameplay state derived from config.
+        // Keep persisted unknown rules across reload (they are
+        // never broadcast, but saving must not drop them).
+        let unknown_old: Vec<(String, GameRuleValue)> = self.gamerules
+            .iter()
+            .filter(|(n, _)| !known_gamerule_name(n))
+            .cloned()
+            .collect();
         self.gamerules = gamerules_from_config(&fresh);
-        self.difficulty = fresh.difficulty;
+        self.gamerules.extend(unknown_old);
+        self.difficulty = if self.hardcore { 3 } else { fresh.difficulty };
         self.default_gamemode = fresh.gamemode;
         self.whitelist_enabled = fresh.white_list;
         self.whitelist = config::read_name_list(
@@ -18347,7 +19059,7 @@ impl Game {
         self.tick_rate = fresh.tick_rate;
         self.save_enabled = fresh.autosave_enabled;
         if !fresh.weather_enabled {
-            self.weather = "clear".into();
+            self.force_clear_weather();
         }
         // Only a max-world-size change itself re-seeds the
         // border size (0/negative = huge vanilla border,
@@ -18378,7 +19090,15 @@ impl Game {
                     continue;
                 }
                 let uname = player.username().to_lowercase();
-                if let Some(reason) = self.bans.get(&uname) {
+                let mut access_keys = vec![uname.clone()];
+                for key in &player.auth_identity_keys {
+                    if !access_keys.iter().any(|k| k == key) {
+                        access_keys.push(key.clone());
+                    }
+                }
+                if let Some(reason) = access_keys.iter()
+                    .find_map(|k| self.bans.get(k))
+                {
                     kicks.push((*addr, format!(
                         "You are banned from this server: {reason}")));
                     continue;
@@ -18391,10 +19111,14 @@ impl Game {
                          server: {reason}")));
                     continue;
                 }
-                let is_op = op_all || self.ops.contains(&uname);
+                let is_op = op_all || access_keys.iter()
+                    .any(|k| self.ops.contains(k));
                 if self.whitelist_enabled
-                    && !self.whitelist.contains(&uname)
                     && !is_op
+                    && !access_keys.iter().any(|k| {
+                        self.whitelist.contains(k)
+                            || self.ops.contains(k)
+                    })
                 {
                     kicks.push((*addr,
                         "You are not white-listed on this server"
@@ -18413,7 +19137,7 @@ impl Game {
             }
         }
         // Tell clients the new gamerules/difficulty.
-        let pkt = game_rules_changed_packet(&self.gamerules);
+        let pkt = game_rules_changed_packet(&self.wire_gamerules());
         self.broadcast(pkt, None, None);
         self.broadcast(
             set_difficulty_packet(self.difficulty as u64), None, None);
@@ -18784,7 +19508,13 @@ impl Game {
             player.state.head_yaw = record.head_yaw as f32;
             player.state.flying = record.flying
                 && matches!(record.gamemode, 1 | 3);
-            if !force_gamemode {
+            // Hardcore death is permanent: a saved spectator
+            // record (the Spectate World state) stands even
+            // under force-gamemode, which would otherwise
+            // resurrect the player into the default mode.
+            if !force_gamemode
+                || (self.hardcore && record.gamemode == 3)
+            {
                 player.state.gamemode =
                     velors_core::game_mode::GameMode::from_id_clamped(
                         record.gamemode,
@@ -18794,8 +19524,16 @@ impl Game {
             }
             player.inv.gamemode = player.state.gamemode;
             // A dead save respawns at world spawn with full vitals
-            // rather than joining as a corpse.
+            // rather than joining as a corpse. In a hardcore
+            // world that respawn is the Spectate World flow:
+            // disconnecting on the death screen must not
+            // resurrect the player into survival.
             if record.health <= 0.0 {
+                if self.hardcore {
+                    player.state.gamemode = 3;
+                    player.inv.gamemode = 3;
+                    player.gamemode_set = true;
+                }
                 player.state.health = 20.0;
                 player.state.hunger = 20.0;
                 player.state.saturation = 5.0;
@@ -20538,9 +21276,12 @@ impl Game {
         self.save_all_players();
         let mobs: usize = self.dims.iter().map(|d| d.mobs.len()).sum();
         let level_text = format!(
-            "# velors world snapshot ({})\nlevel-name={}\nlevel-seed={}\nlevel-type={}\ntime-of-day={}\ntotal-ticks={}\nweather={}\ndifficulty={}\nplayers-online={}\nmobs={}\nblock-edits={}\ncached-chunks={}\n",
+            "# velors world snapshot ({})\nlevel-name={}\nlevel-seed={}\nlevel-type={}\ntime-of-day={}\ntotal-ticks={}\nweather={}\nraining={}\nthundering={}\nrain-time={}\nthunder-time={}\nclear-weather-time={}\ndifficulty={}\nplayers-online={}\nmobs={}\nblock-edits={}\ncached-chunks={}\n",
             reason, cfg.level_name, cfg.world_seed, cfg.world_type,
             self.time_of_day, self.total_ticks, self.weather,
+            self.raining, self.thundering,
+            self.rain_time.max(0), self.thunder_time.max(0),
+            self.clear_weather_time.max(0),
             self.difficulty,
             self.players.values().filter(|p| p.spawned).count(),
             mobs, self.world.edit_count(), self.world.cached_chunks());
@@ -20697,19 +21438,18 @@ impl Game {
                 seed: cfg.world_seed,
                 gamemode: self.default_gamemode,
                 difficulty: self.difficulty,
-                hardcore: cfg.hardcore,
+                hardcore: self.hardcore,
                 spawn: [
                     self.world_spawn.0.floor() as i32,
                     self.world_spawn.1.floor() as i32,
                     self.world_spawn.2.floor() as i32],
                 time_ticks: self.total_ticks as i64,
                 day_time: self.time_of_day,
-                raining: matches!(
-                    self.weather.as_str(), "rain" | "thunder"),
-                rain_time: 0,
-                thundering: self.weather == "thunder",
-                thunder_time: 0,
-                clear_weather_time: 0,
+                raining: self.raining,
+                rain_time: self.rain_time.max(0),
+                thundering: self.thundering,
+                thunder_time: self.thunder_time.max(0),
+                clear_weather_time: self.clear_weather_time.max(0),
                 last_played_unix: std::time::SystemTime::now()
                     .duration_since(std::time::UNIX_EPOCH)
                     .map(|d| d.as_secs()).unwrap_or(0),
@@ -20847,6 +21587,16 @@ impl Game {
             .unwrap_or(default)
     }
 
+    /// Gamerules safe to send to clients: known rules only.
+    /// Persisted unknown rules stay in `self.gamerules` for
+    /// forward-compatible saves but are never broadcast.
+    fn wire_gamerules(&self) -> Vec<(String, GameRuleValue)> {
+        self.gamerules.iter()
+            .filter(|(n, _)| known_gamerule_name(n))
+            .cloned()
+            .collect()
+    }
+
     fn world_state(&self) -> WorldState {
         WorldState {
             seed: self.config().world_seed,
@@ -20856,8 +21606,8 @@ impl Game {
             spawn: self.world_spawn,
             time_of_day: self.time_of_day,
             weather: self.weather.clone(),
-            hardcore: self.config().hardcore,
-            gamerules: self.gamerules.clone(),
+            hardcore: self.hardcore,
+            gamerules: self.wire_gamerules(),
             world_name: self.config().server_name.clone(),
         }
     }
@@ -21189,6 +21939,9 @@ impl Game {
                     self.handle_game_packet(addr, &packet);
                 }
             }
+            GameMsg::AuthResult { addr, session_gen, result } => {
+                self.handle_auth_result(addr, session_gen, result);
+            }
             GameMsg::Disconnected { addr, session_gen } => {
                 // Only the owning generation may drop the
                 // player; a stale disconnect after a fast
@@ -21336,6 +22089,7 @@ impl Game {
         reason: &str,
     ) {
         crate::player::purge_packet_send_intercepts(addr);
+        self.pending_auth.remove(&addr);
         self.use_pose.remove(&addr);
         self.swing_gates.remove(&addr);
         self.use_start_tick.remove(&addr);
@@ -21985,48 +22739,89 @@ impl Game {
                 let Some(player) = self.players.get(&addr)
                     .filter(|p| p.phase == PlayerStateKind::Packs)
                 else { return };
-                if let (Some(pack), Some(state)) = (
-                    &self.resource_pack, self.pack_transfers.get_mut(&addr),
-                ) {
-                    if let Some(data) = pack.chunk(state, payload) {
-                        player.send_packet(data);
+                let Some(mgr) = self.resource_pack.as_ref() else {
+                    return;
+                };
+                let Some(state) =
+                    self.pack_transfers.get_mut(&addr)
+                else {
+                    return;
+                };
+                if let Outcome::Send(packets) =
+                    mgr.chunk(state, payload)
+                {
+                    for pkt in packets {
+                        player.send_packet(pkt);
                     }
                 }
             }
             PK_RESOURCE_PACK_CLIENT_RESPONSE => {
-                // A duplicate COMPLETED must never resend StartGame.
+                // A duplicate COMPLETED must never resend StartGame:
+                // the phase guard plus pack_transfers removal covers it.
                 let Some(player) = self.players.get(&addr)
                     .filter(|p| p.phase == PlayerStateKind::Packs)
                 else { return };
-                // 2168+ sends the status as a string
-                // discriminator, not a byte; normalise to the
-                // native shape before any status check (the
-                // first byte there is a string length, never
-                // 3/4, so the join stalled in Packs).
                 let protocol = player.adapter.as_ref()
                     .map(|a| a.protocol()).unwrap_or(PROTOCOL_VERSION);
-                let Some((status, native_payload)) =
-                    multiprotocol::resource_pack_response_native(
-                        protocol, payload)
-                else { return };
-                let payload = &native_payload[..];
+                let Some(resp) =
+                    parse_client_response(protocol, payload)
+                else {
+                    return;
+                };
+                let status = resp.status;
                 let pack_id = self.resource_pack.as_ref()
-                    .filter(|_| self.pack_transfers.contains_key(&addr))
-                    .map(|p| p.id.clone());
-                if status == 4 {
+                    .and_then(|m| m.event_pack_id());
+                let mut to_send: Vec<Vec<u8>> = Vec::new();
+                let mut complete = false;
+                let mut disconnect_msg: Option<&'static str> = None;
+                if let Some(mgr) = self.resource_pack.as_ref() {
+                    if let Some(state) =
+                        self.pack_transfers.get_mut(&addr)
+                    {
+                        match mgr.response(state, &resp, protocol) {
+                            Outcome::Send(packets) => to_send = packets,
+                            Outcome::Complete => complete = true,
+                            Outcome::Disconnect(msg) => {
+                                disconnect_msg = Some(msg)
+                            }
+                            Outcome::Ignore => {}
+                        }
+                    }
+                } else {
+                    match status {
+                        // Only the first COMPLETED completes:
+                        // it consumes the transfer state.
+                        4 => {
+                            complete = self
+                                .pack_transfers
+                                .remove(&addr)
+                                .is_some()
+                        }
+                        3 => {
+                            if let Some(state) =
+                                self.pack_transfers.get_mut(&addr)
+                            {
+                                state.touch_now();
+                                to_send.push(
+                                    multiprotocol::resource_pack_stack_packet_for(
+                                        protocol,
+                                    ),
+                                );
+                            }
+                        }
+                        _ => {}
+                    }
+                }
+                if !to_send.is_empty() {
+                    if let Some(player) = self.players.get(&addr) {
+                        for pkt in to_send {
+                            player.send_packet(pkt);
+                        }
+                    }
+                }
+                if complete {
                     self.pack_transfers.remove(&addr);
                     self.send_pre_spawn(addr);
-                } else if let (Some(pack), Some(state)) = (
-                    &self.resource_pack, self.pack_transfers.get_mut(&addr),
-                ) {
-                    if let Some(reply) = pack.response(state, payload) {
-                        player.send_packet(reply);
-                    }
-                } else if status == 3 {
-                    let protocol = player.adapter.as_ref()
-                        .map(|a| a.protocol()).unwrap_or(PROTOCOL_VERSION);
-                    player.send_packet(
-                        multiprotocol::resource_pack_stack_packet_for(protocol));
                 }
                 self.fire_next_wave_after(
                     "player.resource_pack_status", json!({
@@ -22034,6 +22829,9 @@ impl Game {
                         "status": status,
                         "pack_id": pack_id,
                     }));
+                if let Some(msg) = disconnect_msg {
+                    self.disconnect(addr, msg);
+                }
             }
             PK_EMOTE => {
                 // BH wave2 EVENT_WIRING emote: validate the
@@ -22358,6 +23156,152 @@ impl Game {
         }
     }
 
+    /// Queue a login for background JWT/crypto verification. Runs
+    /// only on the tick thread and never blocks: evidence parsing,
+    /// all signature work and the handshake key generation happen
+    /// on the bounded worker pool. The online-mode gate currently
+    /// keeps verified login disabled (fail-closed); this is the
+    /// future-gated wiring, exercised by the auth module tests
+    /// and the result handler below.
+    #[allow(dead_code)]
+    fn begin_verified_login(
+        &mut self,
+        addr: SocketAddr,
+        info: crate::packets::LoginInfo,
+        session_gen: u64,
+    ) {
+        if self.pending_auth.contains_key(&addr) {
+            return;
+        }
+        // Bounded in-flight verifications: each entry owns the
+        // full login evidence, so a flood fails closed here
+        // instead of growing memory behind the worker queue.
+        const MAX_PENDING_AUTH: usize = 256;
+        if self.pending_auth.len() >= MAX_PENDING_AUTH {
+            self.disconnect(
+                addr, "Authentication failed (verification unavailable)");
+            return;
+        }
+        let Some(verifier) = self.auth_verifier.clone() else {
+            self.disconnect(
+                addr, "Authentication failed (trusted root unavailable)");
+            return;
+        };
+        if self.auth_workers.is_none() {
+            self.auth_workers = crate::auth::AuthWorkers::new(2);
+        }
+        let raw_auth_json = info.raw_auth_json.clone();
+        let client_data_jwt = info.client_data_jwt.clone();
+        let tx = self.shared.game_tx.clone();
+        let submitted = match self.auth_workers.as_ref() {
+            Some(workers) => workers.submit(move || {
+                let now = crate::auth::current_unix_time();
+                let result = crate::auth::prepare_login_evidence(
+                    &raw_auth_json, &client_data_jwt, now)
+                    .and_then(|evidence| {
+                        let replay_digest = evidence.replay_digest;
+                        let expires_at = evidence.expires_at;
+                        let identity =
+                            evidence.verify(&verifier, now, true)?;
+                        if !identity.authenticated {
+                            return Err(
+                                crate::auth::AuthError::AuthenticationRequired);
+                        }
+                        let handshake = crate::auth::create_server_handshake(
+                            &identity.client_key)
+                            .ok_or(crate::auth::AuthError::CryptoUnavailable)?;
+                        Ok(crate::auth::AuthSuccess {
+                            identity,
+                            replay_digest,
+                            expires_at,
+                            handshake,
+                        })
+                    });
+                let _ = tx.send(GameMsg::AuthResult {
+                    addr,
+                    session_gen,
+                    result,
+                });
+            }),
+            None => false,
+        };
+        if !submitted {
+            self.disconnect(
+                addr, "Authentication failed (verification unavailable)");
+            return;
+        }
+        // Pending deadline is short and separate from the token
+        // expiry that bounds the replay-cache entry: a result
+        // arriving minutes later must not complete a login.
+        let expires_at =
+            crate::auth::current_unix_time().saturating_add(30);
+        self.pending_auth.insert(addr, PendingAuth {
+            session_gen,
+            expires_at,
+            info,
+        });
+    }
+
+    /// Tick-thread completion of `begin_verified_login`. A stale
+    /// result (rejoin/expiry) is dropped; replay, failure and invalid
+    /// sessions are disconnected without touching trusted state.
+    fn handle_auth_result(
+        &mut self,
+        addr: SocketAddr,
+        session_gen: u64,
+        result: Result<crate::auth::AuthSuccess, crate::auth::AuthError>,
+    ) {
+        // A stale result must not consume a newer session's
+        // pending entry for the same address.
+        match self.pending_auth.get(&addr) {
+            Some(p) if p.session_gen == session_gen => {}
+            _ => return,
+        }
+        let Some(pending) = self.pending_auth.remove(&addr) else {
+            return;
+        };
+        if pending.session_gen != session_gen
+            || self.player_session_gen.get(&addr) != Some(&session_gen)
+            || !self.players.get(&addr)
+                .map(|p| login_allowed(p.phase))
+                .unwrap_or(false)
+        {
+            return;
+        }
+        let now = crate::auth::current_unix_time();
+        if pending.expires_at <= now {
+            self.disconnect(addr, "Authentication timed out");
+            return;
+        }
+        let success = match result {
+            Ok(success) => success,
+            Err(e) => {
+                log_line(format!(
+                    "[auth] login rejected for {}: {}", addr, e.code()));
+                self.disconnect(
+                    addr, "Authentication failed (invalid credentials)");
+                return;
+            }
+        };
+        if !success.identity.authenticated {
+            self.disconnect(addr, "Authentication failed (not authenticated)");
+            return;
+        }
+        const MAX_REPLAY_ENTRIES: usize = 16384;
+        if !self.auth_replay.check_and_insert(
+            success.replay_digest, now, success.expires_at,
+            MAX_REPLAY_ENTRIES,
+        ) {
+            log_line(format!(
+                "[auth] replayed login evidence rejected for {}", addr));
+            self.disconnect(addr, "Authentication failed (replayed login)");
+            return;
+        }
+        self.handle_login_inner(
+            addr, pending.info, Some(success.identity),
+            Some(success.handshake));
+    }
+
     fn handle_login(&mut self, addr: SocketAddr, payload: &[u8]) {
         // Phase guard before parsing: duplicate Login in
         // Raknet/Packs/Spawn/Play has no effect at all.
@@ -22383,7 +23327,44 @@ impl Game {
                  login refused");
             return;
         }
-        let mut info = parse_login(payload);
+        let info = parse_login(payload);
+        self.handle_login_inner(addr, info, None, None);
+    }
+
+    fn handle_login_inner(
+        &mut self,
+        addr: SocketAddr,
+        mut info: crate::packets::LoginInfo,
+        verified: Option<crate::auth::VerifiedIdentity>,
+        handshake: Option<(String, crate::auth::PacketCipher)>,
+    ) {
+        // Only an authenticated identity may carry identity keys
+        // or a handshake. An unauthenticated verified-shaped
+        // result (self-signed/guest) fails closed here instead
+        // of inheriting identity-keyed access entries.
+        if verified.as_ref().is_some_and(|v| !v.authenticated)
+            || (verified.is_some() != handshake.is_some())
+        {
+            self.disconnect(
+                addr, "Authentication failed (not authenticated)");
+            return;
+        }
+        // XUID/UUID/name are taken from verified claims only: an
+        // authenticated session overwrites whatever the unverified
+        // login blob claimed before any plugin or access check sees it.
+        let verified_keys: Vec<String> = if let Some(identity) = &verified {
+            info.username = identity.username.clone();
+            info.uuid = identity.uuid;
+            info.identity = identity.xuid.clone();
+            crate::auth::identity_lookup_keys(
+                identity.xuid.as_deref(), &identity.uuid)
+        } else {
+            Vec::new()
+        };
+        // Name -> identity migration is deferred until every
+        // rejection point below has passed (see is_op): the
+        // access checks already see name + identity keys, so a
+        // refused login must not mutate persisted access lists.
         // Translated session: the Login packet must carry the
         // same protocol the peek dispatched on; a mismatch means
         // the session's adapter would encode for the wrong
@@ -22443,12 +23424,22 @@ impl Game {
                 "This server only accepts connections through its proxy");
             return;
         }
-        if !valid_login_username(&info.username) {
+        // A name in the identity-key namespace would match
+        // migrated ops/whitelist/ban entries by name alone.
+        if !valid_login_username(&info.username)
+            || crate::auth::is_reserved_identity_name(&info.username)
+        {
             self.disconnect(addr, "Invalid username");
             return;
         }
         let uname = info.username.to_lowercase();
-        if let Some(reason) = self.bans.get(&uname).cloned() {
+        let mut access_keys = vec![uname.clone()];
+        for key in &verified_keys {
+            if !access_keys.iter().any(|k| k == key) {
+                access_keys.push(key.clone());
+            }
+        }
+        if let Some(reason) = self.banned_reason_for(&access_keys) {
             self.disconnect(addr, &format!("You are banned from this server: {}", reason));
             return;
         }
@@ -22468,30 +23459,31 @@ impl Game {
             );
             return;
         }
-        if self.whitelist_enabled
-            && !self.whitelist.contains(&uname)
-            && !self.ops.contains(&uname)
-        {
+        if !self.is_whitelisted_for(&access_keys) {
             self.disconnect(addr, "You are not white-listed on this server");
             return;
         }
-        // A reconnect with the same name replaces the old
-        // session immediately. Otherwise the ghost counts for
-        // max-players, night-skip and teleport selectors until
-        // its socket timeout.
-        // Identity is assigned at the end of Login
-        // (phase Packs on), so a same-name session
-        // still joining counts too: two concurrent
-        // sessions must never both load/save the
-        // same player record.
+        // A reconnect with the same name -- or, for verified logins,
+        // the same stable XUID/UUID under a changed name -- replaces
+        // the old session immediately. Otherwise the ghost counts for
+        // max-players, night-skip and teleport selectors until its
+        // socket timeout. Identity is assigned at the end of Login
+        // (phase Packs on), so a same-name session still joining
+        // counts too: two concurrent sessions must never both
+        // load/save the same player record. Unverified offline
+        // sessions never match by identity keys (their list is empty).
         let duplicates: Vec<SocketAddr> = self.players.iter()
             .filter(|(a, p)| **a != addr
-                && matches!(
-                    p.phase,
-                    PlayerStateKind::Packs
-                        | PlayerStateKind::Spawn
-                        | PlayerStateKind::Play)
-                && p.username().eq_ignore_ascii_case(&info.username))
+                && (p.initialized || p.spawned
+                    || matches!(
+                        p.phase,
+                        PlayerStateKind::Packs
+                            | PlayerStateKind::Spawn
+                            | PlayerStateKind::Play))
+                && (p.username().eq_ignore_ascii_case(&info.username)
+                    || (!verified_keys.is_empty()
+                        && p.auth_identity_keys.iter()
+                            .any(|k| verified_keys.contains(k)))))
             .map(|(a, _)| *a)
             .collect();
         for dup in duplicates {
@@ -22516,7 +23508,7 @@ impl Game {
             })
             .count() as u32;
         if online >= self.config().max_players
-            && !self.ops.contains(&uname) {
+            && !access_keys.iter().any(|k| self.ops.contains(k)) {
             self.disconnect(addr, "Server is full");
             return;
         }
@@ -22571,10 +23563,16 @@ impl Game {
         // op-all-players=true (private server). Assign, do
         // not just grant: the old code only set op=true, so
         // the constructor's op-all default stuck to everyone.
-        let is_op = self.ops.contains(&uname)
-            || self.config().op_all_players;
+        let is_op = self.is_operator_for(&access_keys);
         let default_gamemode = self.default_gamemode;
         let force_gamemode = self.config().force_gamemode;
+        // Every rejection point has passed: now move legacy
+        // name entries onto the verified identity (ops,
+        // whitelist, bans, plugin grants; .bak-backed).
+        if let Some(identity) = &verified {
+            self.migrate_verified_identity_access(
+                &identity.username, identity);
+        }
         let Some(player) = self.players.get_mut(&addr) else {
             return;
         };
@@ -22585,6 +23583,11 @@ impl Game {
         player.state.skin = info.skin;
         player.state.build_platform = info.build_platform;
         player.state.op = is_op;
+        player.auth_identity_keys = verified_keys;
+        player.authenticated = verified
+            .as_ref()
+            .map(|v| v.authenticated)
+            .unwrap_or(false);
         if !player.gamemode_set || force_gamemode {
             player.state.gamemode = default_gamemode;
             player.inv.gamemode = default_gamemode;
@@ -22623,6 +23626,12 @@ impl Game {
             && matches!(self.players.get(&addr)
                 .map(|p| p.state.gamemode), Some(1 | 3))
             && !matches!(default_gamemode, 1 | 3)
+            // Hardcore Spectate World is a death state, not a
+            // privilege: resetting it to the default gamemode
+            // would resurrect a dead hardcore player.
+            && !(self.hardcore
+                && self.players.get(&addr)
+                    .map(|p| p.state.gamemode) == Some(3))
         {
             if let Some(player) = self.players.get_mut(&addr) {
                 player.state.gamemode = default_gamemode;
@@ -22633,7 +23642,28 @@ impl Game {
         let Some(player) = self.players.get_mut(&addr) else {
             return;
         };
-        log_line(format!("[+] {} logging in (offline mode{}) skin: {}", player.username(),
+        let mut encryption_failed = false;
+        if let Some((handshake_jwt, cipher)) = handshake {
+            // Unencrypted ServerToClientHandshake first, then switch
+            // the session transport to the derived AES-256-CTR stream.
+            player.send_packet(
+                server_to_client_handshake_packet(&handshake_jwt));
+            encryption_failed = player.outbound.try_send(
+                Outbound::EnableEncryption(cipher)).is_err();
+        }
+        if encryption_failed {
+            // Never continue a verified login in plaintext.
+            drop(player);
+            self.disconnect(
+                addr, "Authentication failed (handshake)");
+            return;
+        }
+        log_line(format!("[+] {} logging in ({}{}) skin: {}", player.username(),
+            if verified.is_some() {
+                "authenticated"
+            } else {
+                "offline mode"
+            },
             match (&forwarded_ip, &info.waterdog_xuid) {
                 (Some(ip), Some(xuid)) => format!(", via WaterdogPE ip={ip} xuid={xuid}"),
                 (Some(ip), None) => format!(", via WaterdogPE ip={ip}"),
@@ -22649,11 +23679,14 @@ impl Game {
             .as_ref()
             .map(|a| a.protocol())
             .unwrap_or(PROTOCOL_VERSION);
-        if let Some(pack) = self.resource_pack.as_ref()
-            .filter(|_| protocol == PROTOCOL_VERSION)
-        {
-            self.pack_transfers.insert(addr, Transfer::Offered);
-            player.send_packet(pack.info());
+        // Track the pack phase even with no packs served, so a
+        // client that never answers (or answers in a shape we
+        // cannot parse) times out instead of hanging in Packs
+        // forever, and a duplicate COMPLETED cannot resend
+        // StartGame.
+        self.pack_transfers.insert(addr, Transfer::offered());
+        if let Some(pack) = self.resource_pack.as_ref() {
+            player.send_packet(pack.info_packet(protocol));
         } else {
             player.send_packet(
                 multiprotocol::resource_packs_info_packet_for(protocol));
@@ -22831,6 +23864,10 @@ impl Game {
                 player.state.position
             ));
             self.update_online();
+            // Joining during rain/thunder: the transition
+            // broadcast already happened, so sync the current
+            // weather to the newcomer explicitly.
+            self.send_weather_sync(addr);
         }
     }
 
@@ -23528,7 +24565,10 @@ mod chunk_stream_tests {
         assert_eq!(
             parse_only_keys_changed(
                 &changed(&["motd", "hardcore", "online-mode"])),
-            vec!["hardcore", "online-mode"]);
+            vec!["online-mode"]);
+        // hardcore is enforced now, so it left the census.
+        assert!(parse_only_keys_changed(&changed(&["hardcore"]))
+                .is_empty());
         // Unconsumed BDS keys are named too.
         assert_eq!(
             parse_only_keys_changed(
@@ -35464,7 +36504,10 @@ impl Game {
             let mut counts: Vec<u32> = entity.slots.iter()
                 .map(|slot| slot.as_ref()
                     .filter(|stack| !stack.is_empty()
-                        && resolve_item_name(&stack.name).is_some())
+                        && (resolve_item_name(&stack.name)
+                                .is_some()
+                            || multiprotocol::is_original(
+                                &stack.name)))
                     .map_or(0, |stack| stack.count.max(0) as u32))
                 .collect();
             let want = match removal {
@@ -35495,6 +36538,20 @@ impl Game {
                 piece_stack.count = piece.count as i32;
                 let (item, side_tree) =
                     Self::cstack_to_item_fresh(&piece_stack);
+                // Newer-than-native originals drop as the
+                // real-named substitute stack, exactly as
+                // the player-break spill does.
+                let item = if multiprotocol::is_original(
+                    &item.name)
+                {
+                    let mut converted =
+                        multiprotocol::drop_stack(
+                            &item.name, item.count, item.meta);
+                    converted.stack_id = item.stack_id;
+                    converted
+                } else {
+                    item
+                };
                 self.register_dropped_side(&item, &side_tree);
                 self.spawn_item_entity(
                     item, piece.pos, piece.motion, 10, dim);
@@ -35601,8 +36658,12 @@ impl Game {
                     mob.displayed_item.clone()));
             }
         }
+        let drop_items = self.gamerule_bool("doentitydrops", true);
         for (id, short, position, displayed) in popped {
             self.remove_mob(dim, id);
+            if !drop_items {
+                continue;
+            }
             let item = match short.as_str() {
                 "painting" => "minecraft:painting",
                 "glow_item_frame" => "minecraft:glow_item_frame",
@@ -36842,6 +37903,13 @@ impl Game {
         else {
             return;
         };
+        // Vehicle contents are non-mob entity drops
+        // (doEntityDrops). The container record is removed
+        // either way so a destroyed cart can never leave a
+        // stale inventory behind.
+        if !self.gamerule_bool("doentitydrops", true) {
+            return;
+        }
         for stack in e.slots.iter().flatten()
             .filter(|s| !s.is_empty())
         {
@@ -37233,8 +38301,10 @@ impl Game {
                 }
                 let pos = mob.position;
                 self.remove_mob(dim, vehicle_id);
-                let griefing =
-                    self.gamerule_bool("tntexplodes", true);
+                // Once primed, the blast breaks blocks like
+                // primed TNT (mobGriefing does not gate TNT,
+                // and tntexplodes only gates ignition).
+                let griefing = true;
                 // Velors minecarts::tnt_explosion_power
                 // (single owner): the blast gains with the
                 // cart's speed; the flat local 4.0 is deleted.
@@ -37243,7 +38313,7 @@ impl Game {
                 let power = velors_gameplay::minecarts::
                     tnt_explosion_power(speed_sqr, self.rng.f64());
                 self.explode_kind(pos, power, dim, griefing,
-                    None, Some("entity.explode"),
+                    true, None, Some("entity.explode"),
                     Some(vehicle_id));
                 return;
             }
@@ -37424,11 +38494,21 @@ impl Game {
                                 input_fwd = 0.0;
                             }
                             carts::ActivatorAction::PrimeTnt => {
-                                if let Some(m) = self.dims[idx]
-                                    .find_mob_mut(vehicle_id)
-                                {
-                                    if m.fuse <= 0 {
-                                        m.fuse = i64::from(carts::TNT_PRIME_FUSE);
+                                // tntexplodes=false: TNT minecarts
+                                // cannot be ignited (activator rail
+                                // included).
+                                if tnt_cart_ignition_allowed(
+                                    self.gamerule_bool(
+                                        "tntexplodes", true),
+                                    true,
+                                ) {
+                                    if let Some(m) = self.dims[idx]
+                                        .find_mob_mut(vehicle_id)
+                                    {
+                                        if m.fuse <= 0 {
+                                            m.fuse = i64::from(
+                                                carts::TNT_PRIME_FUSE);
+                                        }
                                     }
                                 }
                             }
@@ -37739,20 +38819,24 @@ impl Game {
             && mob.fuse <= 0
         {
             let speed_sqr = vel[0] * vel[0] + vel[2] * vel[2];
-            if velors_gameplay::minecarts::
-                tnt_ignites_by_collision(
-                    mv.hit_x || mv.hit_z, speed_sqr)
-            {
+            let would_ignite =
+                velors_gameplay::minecarts::
+                    tnt_ignites_by_collision(
+                        mv.hit_x || mv.hit_z, speed_sqr);
+            if tnt_cart_ignition_allowed(
+                self.gamerule_bool("tntexplodes", true),
+                would_ignite,
+            ) {
                 for rider in riders.clone() {
                     self.dismount_vehicle(rider, false);
                 }
                 self.remove_mob(dim, vehicle_id);
-                let griefing =
-                    self.gamerule_bool("tntexplodes", true);
+                // Ignited blast: blocks break like primed TNT.
+                let griefing = true;
                 let power = velors_gameplay::minecarts::
                     tnt_explosion_power(speed_sqr, self.rng.f64());
                 self.explode_kind(pos, power, dim, griefing,
-                    None, Some("entity.explode"),
+                    true, None, Some("entity.explode"),
                     Some(vehicle_id));
                 return;
             }
@@ -38292,17 +39376,14 @@ impl Game {
                 return false;
             }
         }
-        // Command blocks: operators only, and only while
-        // the LIVE `commandblocksenabled` gamerule allows
-        // it (config only seeds the gamerule; a runtime
-        // /gamerule change must take effect at once).
+        // Command blocks: operators only, and only when enabled
+        // (config veto AND live commandblocksenabled gamerule).
         let block = world.block_name(
             pos.0, pos.1, pos.2, player.dimension);
+        let blocks_enabled = cfg.command_blocks_enabled
+            && self.gamerule_bool("commandblocksenabled", true);
         if block.contains("command_block")
-            && (!self.gamerule_bool(
-                    "commandblocksenabled",
-                    cfg.command_blocks_enabled)
-                || !player.state.op) {
+            && (!blocks_enabled || !player.state.op) {
             return false;
         }
         let reach = inventory::gameplay::block_reach_tolerance(player.state.gamemode) as f32;
@@ -39097,6 +40178,15 @@ impl Game {
                 (entity.xp_stored, drops, shulker, entity.kind,
                  banner)
             });
+        if container_drops.is_some() {
+            // Slot side identity belongs to the broken
+            // container's stacks (already carried onto the
+            // drops); leaving it keyed by position would
+            // stamp the old name/enchants onto whatever a
+            // later container at this cell receives.
+            self.container_side
+                .retain(|(_, p, _), _| *p != cpos);
+        }
         // Capture the broken block's states before it
         // becomes air: growth/state-gated drops read the
         // block that was broken, not the air replacing it
@@ -41211,7 +42301,7 @@ impl Game {
                             self.explode_kind(
                                 [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5,
                                  pos.2 as f64 + 0.5],
-                                5.0, dim, true, None,
+                                5.0, dim, true, false, None,
                                 Some("block.explode"), None);
                             }
                         } else {
@@ -41823,7 +42913,7 @@ impl Game {
                             [pos.0 as f64 + 0.5,
                              pos.1 as f64 + 0.5,
                              pos.2 as f64 + 0.5],
-                            5.0, dim, true, None,
+                            5.0, dim, true, false, None,
                             Some("block.explode"), None);
                     }
                 }
@@ -44717,8 +45807,13 @@ impl Game {
         }));
         // Placing a container block creates its block entity right
         // away (chests pair into double chests; a hopper's output
-        // faces the block it was placed against).
-        if let Some(kind) = ContainerKind::from_block(&block_name) {
+        // faces the block it was placed against). Containers are
+        // a main-world store: in an extra world this must not
+        // create, evict or spill the main world's entity at the
+        // same coordinates.
+        if let Some(kind) = ContainerKind::from_block(&block_name)
+            .filter(|_| self.is_main_world(&world_name))
+        {
             let cpos = containers::BlockPos::new(
                 dim, target.0, target.1, target.2);
             let held_item = self.players.get(&addr)
@@ -44775,6 +45870,20 @@ impl Game {
                         ];
                         let (item, side_tree) =
                             Self::cstack_to_item_fresh(&stack);
+                        let item =
+                            if multiprotocol::is_original(
+                                &item.name)
+                            {
+                                let mut converted =
+                                    multiprotocol::drop_stack(
+                                        &item.name, item.count,
+                                        item.meta);
+                                converted.stack_id =
+                                    item.stack_id;
+                                converted
+                            } else {
+                                item
+                            };
                         self.register_dropped_side(
                             &item, &side_tree);
                         self.spawn_item_entity(
@@ -45182,16 +46291,20 @@ impl Game {
             && matches!(short, "barrel" | "hopper")
         {
             // Bedrock facing_direction 0 down..5 east equals
-            // FACE_OFFSETS order. Barrel: a side click puts
-            // the front on the clicked face; top/bottom clicks
-            // turn it horizontally toward the placer. Hopper:
-            // nozzle points opposite the clicked face and
-            // never up (the up result clamps to down).
+            // FACE_OFFSETS order. Barrel: the opening faces
+            // the placer -- opposite the look direction,
+            // including up/down on a steep look (placed on
+            // the ground looking down, the lid faces up),
+            // whatever face was clicked. Hopper: nozzle
+            // points opposite the clicked face and never up
+            // (the up result clamps to down).
             let dir = if short == "barrel" {
-                if face <= 1 {
-                    opposite_face(look)
+                if pitch > 60.0 {
+                    1
+                } else if pitch < -60.0 {
+                    0
                 } else {
-                    face
+                    opposite_face(look)
                 }
             } else {
                 let d = opposite_face(face);
@@ -48403,7 +49516,39 @@ impl Game {
         });
         self.fire_plugin_after("player.death", death_data.clone());
         self.fire_plugin_after("entity.death", death_data);
-        self.broadcast(text_packet(&death_message, None), None, None);
+        // showdeathmessages gates the chat broadcast (config
+        // is a veto, as documented). `message` is None for
+        // /kill and when the rule is off; the rule is checked
+        // here so /kill defaults obey it too.
+        if self.config().show_death_messages
+            && self.gamerule_bool("showdeathmessages", true)
+        {
+            self.broadcast(text_packet(&death_message, None), None, None);
+        }
+        // doimmediaterespawn: skip the death screen and complete the
+        // respawn now (worst-case fallback: hardcore -> spectator).
+        if self.gamerule_bool("doimmediaterespawn", false) {
+            self.auto_respawn(addr);
+        }
+    }
+
+    /// doimmediaterespawn completion: same readiness packet the
+    /// Respawn button receives, then the normal state-2 completion.
+    fn auto_respawn(&mut self, addr: SocketAddr) {
+        let Some((spawn, _)) = self.respawn_target(addr) else {
+            return;
+        };
+        let Some(runtime) = self.players.get(&addr)
+            .map(|p| p.runtime_id())
+        else {
+            return;
+        };
+        if let Some(player) = self.players.get(&addr) {
+            player.send_packet(respawn_raw(spawn, 1, runtime));
+        }
+        let mut payload = [0u8; 13];
+        payload[12] = crate::packets::RESPAWN_STATE_CLIENT_READY;
+        self.handle_respawn(addr, &payload);
     }
 
     /// Live `spawnradius` gamerule (seeded from config, updated
@@ -48473,7 +49618,13 @@ impl Game {
                 world_spawn, world_dim, radius, rng),
              world_dim)
         };
-        let target = match spawnpoint {
+        let target = if self.hardcore {
+            // Hardcore Spectate World: no bed/anchor respawn;
+            // always the world spawn (still scattered by the
+            // live spawnradius rule).
+            world(&mut self.rng)
+        } else {
+            match spawnpoint {
             Some(pos) => {
                 let dim = spawnpoint_dimension;
                 // Vanilla validation: a bed/anchor spawnpoint
@@ -48507,6 +49658,7 @@ impl Game {
                 }
             }
             None => world(&mut self.rng),
+            }
         };
         if let Some(player) = self.players.get_mut(&addr) {
             player.pending_respawn = Some(target);
@@ -48607,7 +49759,10 @@ impl Game {
             addr, 20.0, 5.0, "respawn")
             .unwrap_or(respawn_old_food);
         // Respawn anchor spends one charge per respawn.
-        {
+        // Hardcore respawns ignore the anchor spawnpoint
+        // (respawn_target goes to world spawn), so they must
+        // not spend its charge either.
+        if !self.hardcore {
             let anchor = self.players.get(&addr).and_then(|p| {
                 (p.spawnpoint_kind == 2).then_some((
                     p.spawnpoint, p.spawnpoint_dimension))
@@ -48772,6 +49927,15 @@ impl Game {
             "dimension": spawn_dim,
             "position": {"x": spawn.0, "y": spawn.1, "z": spawn.2},
         }));
+        // Hardcore: death respawns the player as a spectator at the
+        // world spawn (Spectate World flow). doimmediaterespawn
+        // reaches the same transition through auto_respawn.
+        if self.hardcore
+            && self.players.get(&addr)
+                .map(|p| p.state.gamemode) != Some(3)
+        {
+            self.set_gamemode(addr, 3);
+        }
     }
 
     // -- gamemode / teleport / dimensions -------------------------------------
@@ -49243,6 +50407,13 @@ impl Game {
                                 self.time_of_day,
                                 player.last_auth_tick);
                         player.send_batch(packets);
+                    }
+                    // Arrival in the overworld re-syncs the
+                    // current weather (the client may have
+                    // reset it on the dimension change, and
+                    // transitions while away were not sent).
+                    if dimension == 0 {
+                        self.send_weather_sync(addr);
                     }
                 }
                 DimensionChangeStep::OwnPlayerList => {
@@ -51293,6 +52464,8 @@ impl Game {
                 for stack in drops {
                     if resolve_item_name(&stack.name)
                         .is_none()
+                        && !multiprotocol::is_original(
+                            &stack.name)
                     {
                         continue;
                     }
@@ -51303,6 +52476,20 @@ impl Game {
                     ];
                     let (item, side_tree) =
                         Self::cstack_to_item_fresh(&stack);
+                    let item =
+                        if multiprotocol::is_original(
+                            &item.name)
+                        {
+                            let mut converted =
+                                multiprotocol::drop_stack(
+                                    &item.name, item.count,
+                                    item.meta);
+                            converted.stack_id =
+                                item.stack_id;
+                            converted
+                        } else {
+                            item
+                        };
                     self.register_dropped_side(
                         &item, &side_tree);
                     self.spawn_item_entity(
@@ -52408,7 +53595,12 @@ impl BlockWorld for EngineWorld<'_> {
         }
     }
     fn sky_visible(&self, dim: i32, pos: (i32, i32, i32)) -> bool {
-        pos.1 >= self.world.surface_height(pos.0, pos.2, dim)
+        // Cached-only: an unloaded column reads as open sky
+        // (the air-margin light model); generating it here put
+        // worldgen on the tick thread. Sections are invalidated
+        // when the chunk actually arrives.
+        self.world.surface_height_if_cached(pos.0, pos.2, dim)
+            .is_none_or(|h| pos.1 >= h)
     }
     fn biome_name(&self, dim: i32, pos: (i32, i32, i32))
         -> Option<&'static str>
@@ -52432,14 +53624,9 @@ impl BlockWorld for EngineWorld<'_> {
     fn light_class(&self, dim: i32, pos: (i32, i32, i32))
         -> (i32, i32)
     {
-        let runtime =
-            self.world.block_runtime(pos.0, pos.1, pos.2, dim);
-        if let Some(class) = light_class_table().get(runtime) {
-            return class;
-        }
-        let view = self.block(dim, pos);
-        (crate::block_tick::light_opacity(&view),
-         crate::block_tick::light_emission(&view))
+        // Cached-only cells (see `World::light_class_if_cached`):
+        // the 46^3 light-box margin must not generate chunks.
+        self.world.light_class_if_cached(dim, pos)
     }
     /// Calibrated sculk back signal: the redstone
     /// strength stored on the back neighbour cell
@@ -52846,8 +54033,14 @@ impl<'a> WorldLight<'a> {
 
 impl BlockWorld for WorldLight<'_> {
     fn block(&self, dim: i32, pos: (i32, i32, i32)) -> BlockView {
-        let (name, runtime) =
-            self.world.block(pos.0, pos.1, pos.2, dim);
+        // Cached-only, like every read on this adapter: entity
+        // light queries run on the tick thread and must never
+        // generate the chunk they ask about.
+        let name =
+            self.world.block_name_if_cached(pos.0, pos.1, pos.2, dim);
+        let runtime = self.world
+            .block_runtime_if_cached(pos.0, pos.1, pos.2, dim)
+            .unwrap_or_else(air_hash);
         block_view_of(&name, runtime)
     }
     fn set_block(&mut self, _dim: i32, _pos: (i32, i32, i32),
@@ -52856,22 +54049,16 @@ impl BlockWorld for WorldLight<'_> {
     }
     fn is_solid(&self, dim: i32, pos: (i32, i32, i32)) -> bool {
         entities::is_solid_block_name(
-            &self.world.block_name(pos.0, pos.1, pos.2, dim))
+            &self.world.block_name_if_cached(pos.0, pos.1, pos.2, dim))
     }
     fn sky_visible(&self, dim: i32, pos: (i32, i32, i32)) -> bool {
-        pos.1 >= self.world.surface_height(pos.0, pos.2, dim)
+        self.world.surface_height_if_cached(pos.0, pos.2, dim)
+            .is_none_or(|h| pos.1 >= h)
     }
     fn light_class(&self, dim: i32, pos: (i32, i32, i32))
         -> (i32, i32)
     {
-        let runtime =
-            self.world.block_runtime(pos.0, pos.1, pos.2, dim);
-        if let Some(class) = light_class_table().get(runtime) {
-            return class;
-        }
-        let view = self.block(dim, pos);
-        (crate::block_tick::light_opacity(&view),
-         crate::block_tick::light_emission(&view))
+        self.world.light_class_if_cached(dim, pos)
     }
     fn has_light_engine(&self) -> bool { true }
 }
@@ -54667,9 +55854,9 @@ impl Game {
             });
         }
         self.block_tick.config = TickConfig {
-            random_tick_speed: self
-                .gamerule_int("randomtickspeed", 1)
-                .clamp(0, 1000) as i32,
+            random_tick_speed: crate::block_tick::
+                effective_random_tick_speed(
+                    self.gamerule_int("randomtickspeed", 1)),
             do_fire_tick: self.gamerule_bool("dofiretick", true),
             ..TickConfig::default()
         };
@@ -58185,9 +59372,58 @@ impl Game {
         }
     }
 
+    /// Expire resource-pack transfers that stopped making
+    /// progress (client closed / stalled) and drop states left
+    /// behind after the phase moved on. Never fires on healthy
+    /// downloads: valid responses and chunks refresh activity.
+    fn tick_resource_pack_transfers(&mut self) {
+        if self.pack_transfers.is_empty() {
+            return;
+        }
+        let now = Instant::now();
+        let mut stale = Vec::new();
+        let mut expired = Vec::new();
+        for (&addr, state) in &self.pack_transfers {
+            let in_packs = self.players.get(&addr).map(|p| {
+                p.phase == PlayerStateKind::Packs
+            }).unwrap_or(false);
+            if !in_packs {
+                stale.push(addr);
+            } else if state.is_expired(now, PACK_TRANSFER_TIMEOUT) {
+                expired.push(addr);
+            }
+        }
+        for addr in stale {
+            self.pack_transfers.remove(&addr);
+        }
+        for addr in expired {
+            self.pack_transfers.remove(&addr);
+            self.disconnect(addr, "Resource pack download timed out");
+        }
+    }
+
     fn tick_sessions(&mut self) {
         self.tick_join_packets();
         self.tick_dimension_packets();
+        self.tick_resource_pack_transfers();
+        // Expire pending verified logins (scan is bounded by
+        // MAX_PENDING_AUTH) + prune the replay cache (internally
+        // gated to once a minute; bounded memory, never blocks).
+        let auth_now = crate::auth::current_unix_time();
+        self.auth_replay.prune(auth_now);
+        let expired_auth: Vec<SocketAddr> = self.pending_auth.iter()
+            .filter(|(_, p)| p.expires_at <= auth_now)
+            .map(|(a, _)| *a)
+            .collect();
+        for addr in expired_auth {
+            self.pending_auth.remove(&addr);
+            if self.players.get(&addr)
+                .map(|p| login_allowed(p.phase))
+                .unwrap_or(false)
+            {
+                self.disconnect(addr, "Authentication timed out");
+            }
+        }
         // Idle physics + 15s timeout + idle-timeout kick.
         let now_ms = (monotonic_now() * 1000.0) as u64;
         let addrs: Vec<SocketAddr> = self.players.keys().copied().collect();
@@ -58680,61 +59916,185 @@ impl Game {
         }
     }
 
-    /// Set weather and tell online overworld players, so
-    /// rain/thunder is visible without rejoining. Bedrock
-    /// LevelEvent: 3001 start rain, 3002 stop rain,
-    /// 3003 start thunder, 3004 stop thunder.
-    fn set_weather_broadcast(&mut self, next: &str) {
-        if self.weather == next {
+    /// Set the two weather flags, derive the effective name, and
+    /// tell online overworld players through Bedrock LevelEvent:
+    /// 3001 START_RAINING, 3002 START_THUNDERSTORM,
+    /// 3003 STOP_RAINING, 3004 STOP_THUNDERSTORM. Existing wire
+    /// convention kept: data 10000 on start, 0 on stop.
+    /// Returns true when the effective weather changed.
+    fn set_weather_flags(&mut self, raining: bool, thundering: bool)
+        -> bool
+    {
+        let previous = self.weather.clone();
+        let next = weather_name_for(raining, thundering);
+        self.raining = raining;
+        self.thundering = thundering;
+        if self.weather != next {
+            self.weather = next.into();
+        }
+        if previous == next {
+            return false;
+        }
+        let pos = self.world_spawn;
+        for (event, data) in weather_level_events(&previous, next) {
+            self.broadcast_level_event(
+                event, pos, data, None, 0);
+        }
+        true
+    }
+
+    /// Full weather state sync for one player (join and
+    /// dimension arrival): a fresh client starts clear and a
+    /// dimension change may reset its weather, so send the
+    /// complete start/stop set for the current effective
+    /// weather instead of relying on the next transition
+    /// broadcast. Main-world overworld only; other worlds and
+    /// dimensions have no precipitation to sync.
+    fn send_weather_sync(&self, addr: SocketAddr) {
+        let Some(player) = self.players.get(&addr) else {
+            return;
+        };
+        if player.dimension != 0
+            || !self.is_main_world(&player.world)
+        {
             return;
         }
-        let was_rain = matches!(self.weather.as_str(), "rain" | "thunder");
-        let was_thunder = self.weather == "thunder";
-        let is_rain = matches!(next, "rain" | "thunder");
-        let is_thunder = next == "thunder";
-        self.weather = next.into();
-        let pos = self.world_spawn;
-        if is_rain && !was_rain {
-            self.broadcast_level_event(3001, pos, 10000, None, 0);
-        } else if !is_rain && was_rain {
-            self.broadcast_level_event(3002, pos, 0, None, 0);
-        }
-        if is_thunder && !was_thunder {
-            self.broadcast_level_event(3003, pos, 10000, None, 0);
-        } else if !is_thunder && was_thunder {
-            self.broadcast_level_event(3004, pos, 0, None, 0);
+        let (previous, next) = match self.weather.as_str() {
+            "rain" => ("clear", "rain"),
+            "thunder" => ("clear", "thunder"),
+            // Stops are no-ops on an already-clear client and
+            // clear any stale precipitation it carried over.
+            _ => ("thunder", "clear"),
+        };
+        for (event, data) in weather_level_events(previous, next) {
+            player.send_packet(level_event_packet(
+                event, self.world_spawn, data));
         }
     }
 
-    /// Automatic weather changes (weather-enabled + doweathercycle).
+    /// Low-level effective weather setter used by direct callers;
+    /// maps clear/rain/thunder onto the vanilla flags.
+    fn set_weather_broadcast(&mut self, next: &str) {
+        let (raining, thundering) = match normalize_weather_name(next) {
+            "rain" => (true, false),
+            "thunder" => (true, true),
+            _ => (false, false),
+        };
+        self.set_weather_flags(raining, thundering);
+    }
+
+    /// Vanilla `MinecraftServer.setWeatherParameters(clear, time,
+    /// raining, thundering)` timer/flag assignment (no gate: the
+    /// caller has already gated command/plugin changes).
+    fn apply_weather_parameters(
+        &mut self,
+        clear: i32,
+        time: i32,
+        raining: bool,
+        thundering: bool,
+    ) {
+        self.clear_weather_time = clear.max(0);
+        self.rain_time = time.max(0);
+        self.thunder_time = time.max(0);
+        self.set_weather_flags(raining, thundering);
+    }
+
+    /// Apply the vanilla parameter tuple for a clear/rain/thunder
+    /// kind and an explicit/sampled duration.
+    fn apply_weather_parameters_for_kind(
+        &mut self, kind: &str, duration: i32,
+    ) {
+        let (clear, time, raining, thundering) =
+            weather_parameters_for_kind(kind, duration);
+        self.apply_weather_parameters(
+            clear, time, raining, thundering);
+    }
+
+    /// Bedrock `/weather` omitted-duration default range
+    /// (6000..=18000 ticks; samples only when the command
+    /// omitted the duration).
+    fn sample_weather_duration(&mut self, kind: &str) -> i32 {
+        sample_weather_duration(&mut self.rng, kind)
+    }
+
+    /// `weather-enabled=false`: lock to clear without firing plugin
+    /// weather gates (documented forced-clear path).
+    fn force_clear_weather(&mut self) {
+        self.raining = false;
+        self.thundering = false;
+        self.clear_weather_time = 0;
+        self.rain_time = 0;
+        self.thunder_time = 0;
+        self.set_weather_flags(false, false);
+    }
+
+    /// Automatic vanilla weather cycle: rain/thunder timers with
+    /// clearWeatherTime forcing clear; gated per effective change.
     fn tick_weather_cycle(&mut self) {
         let cfg = self.config();
         if !cfg.weather_enabled {
-            self.set_weather_broadcast("clear");
+            self.force_clear_weather();
             return;
         }
         if !self.gamerule_bool("doweathercycle", true) {
             return;
         }
-        if self.total_ticks - self.last_weather_change
-            < cfg.weather_cycle_interval_ticks {
-            return;
+        let old_raining = self.raining;
+        let old_thundering = self.thundering;
+        let old_effective = self.weather.clone();
+        let clear_before = self.clear_weather_time;
+        let next = advance_weather_timers(
+            &mut self.raining,
+            &mut self.thundering,
+            &mut self.clear_weather_time,
+            &mut self.rain_time,
+            &mut self.thunder_time,
+            &mut self.rng,
+        );
+        if next != old_effective.as_str() {
+            let outcome =
+                self.apply_natural_weather(next, "natural");
+            match outcome {
+                NaturalWeatherOutcome::Applied { changed: true, .. } => {
+                    log_line(format!(
+                        "[weather] changed to {}", self.weather));
+                }
+                _ => {
+                    // Cancelled/rewritten back: timers advanced,
+                    // effective flags stay on the old weather.
+                    self.raining = old_raining;
+                    self.thundering = old_thundering;
+                    self.weather = old_effective;
+                }
+            }
+            if clear_before > 0 && self.weather != "clear" {
+                // The clearWeatherTime branch forces clear on
+                // every tick while it counts down. When a
+                // plugin gate cancels that transition or
+                // rewrites it back to precipitation, keeping
+                // the timer would re-fire the before gate
+                // every tick for its whole remaining duration
+                // (and the 0/1 rain/thunder timers the branch
+                // stamps would flip a flag next tick). The
+                // gate outcome wins: discard the clear timer
+                // and resample both cycle timers for the
+                // weather that actually stayed/committed.
+                self.clear_weather_time = 0;
+                self.rain_time = if self.raining {
+                    self.rng.randint(12_000, 24_000)
+                } else {
+                    self.rng.randint(12_000, 180_000)
+                };
+                self.thunder_time = if self.thundering {
+                    self.rng.randint(3_600, 15_600)
+                } else {
+                    self.rng.randint(12_000, 180_000)
+                };
+            }
         }
-        self.last_weather_change = self.total_ticks;
-        let roll = self.rng.f64();
-        let next = if roll < 0.65 {
-            "clear"
-        } else if roll < 0.9 {
-            "rain"
-        } else {
-            "thunder"
-        };
-        if next != self.weather
-            && self.apply_natural_weather(next, "natural")
-        {
-            log_line(format!(
-                "[weather] changed to {}", self.weather));
-        }
+        // When next == old_effective (e.g. hidden thundering
+        // flag while clear) the advanced flags/timers were
+        // already written above and no event/broadcast fires.
     }
 
     /// Lane 12 (world.chunk_unload): in-use chunks inline
@@ -60049,8 +61409,7 @@ impl Game {
             .filter(|a| self.players.get(a)
                 .map(|p| p.sleeping).unwrap_or(false))
             .count();
-        let pct = self.gamerule_int("playerssleepingpercentage", 100)
-            as i32;
+        let pct = self.gamerule_int("playerssleepingpercentage", 100);
         if sleeping == 0
             || sleeping < crate::player::required_sleepers(
                 eligible.len(), pct)
@@ -60099,8 +61458,22 @@ impl Game {
         };
         self.time_of_day = target;
         self.broadcast(set_time_packet(target), None, None);
-        if self.weather == "thunder" {
-            self.apply_natural_weather("clear", "sleep");
+        // Vanilla sleep: when doweathercycle is true and it is
+        // raining, resetWeatherCycle clears precipitation and
+        // both weather timers (clearWeatherTime is untouched).
+        if self.raining
+            && self.gamerule_bool("doweathercycle", true)
+        {
+            if let NaturalWeatherOutcome::Applied {
+                weather,
+                changed: true,
+            } = self.apply_natural_weather("clear", "sleep")
+            {
+                if weather == "clear" {
+                    self.rain_time = 0;
+                    self.thunder_time = 0;
+                }
+            }
         }
         self.fire_plugin_after("world.time_skip", json!({
             "skip_amount": (target - previous).rem_euclid(24000),
@@ -60163,8 +61536,13 @@ impl Game {
             },
             mob_griefing: self.gamerule_bool("mobgriefing", true),
             do_mob_loot: self.gamerule_bool("domobloot", true),
+            do_entity_drops: self.gamerule_bool("doentitydrops", true),
             do_mob_spawning: self.gamerule_bool("domobspawning", true),
             do_tile_drops: self.gamerule_bool("dotiledrops", true),
+            tnt_explosion_drop_decay:
+                self.gamerule_bool("tntexplosiondropdecay", false),
+            projectiles_can_break_blocks:
+                self.gamerule_bool("projectilescanbreakblocks", true),
             lighting: self.config().lighting_enabled,
             pvp: self.config().pvp && self.gamerule_bool("pvp", true),
             simulation_distance: self.config().simulation_distance,
@@ -61550,8 +62928,7 @@ impl Game {
         for (list, events) in per_dim_events.iter().enumerate() {
             for (idx, ev) in events.iter().enumerate() {
                 if let EntityEvent::SpawnItem {
-                    name, count, position, dimension, ..
-                } = ev {
+                    name, count, position, dimension, .. } = ev {
                     spawns.push((list, idx, name.clone(),
                                  *count, *position, *dimension));
                 }
@@ -61835,9 +63212,14 @@ impl Game {
                 }
                 Some((final_item, final_count)) => {
                     if let EntityEvent::SpawnItem {
-                        name, count, ..
+                        name, count, nbt, ..
                     } = &mut per_dim_events[sp.0][sp.1]
                     {
+                        // A plugin item rewrite spawns plain
+                        // (the gear NBT belonged to the old item).
+                        if *name != final_item {
+                            *nbt = None;
+                        }
                         *name = final_item.clone();
                         *count = final_count;
                     }
@@ -62953,8 +64335,7 @@ impl Game {
             let drops: Vec<(String, i32)> = drop_idx.iter()
                 .filter_map(|&i| match &events[i] {
                     Some(EntityEvent::SpawnItem {
-                        name, count, ..
-                    }) => Some((name.clone(), *count)),
+                        name, count, .. }) => Some((name.clone(), *count)),
                     _ => None,
                 }).collect();
             let xp_drop: i32 = xp_idx.iter()
@@ -63092,8 +64473,7 @@ impl Game {
                                    position[2]],
                         velocity: [0.0, 0.2, 0.0],
                         pickup_delay: 10,
-                        dimension,
-                    }));
+                        dimension, nbt: None }));
                 }
             }
             if final_xp != xp_drop {
@@ -63314,7 +64694,7 @@ impl Game {
                         == intent.entity_id && !p.dead)
                 {
                     Some(proj) => entities::apply_projectile_hit(
-                        proj, intent.hit_entity,
+                        proj, intent.hit_entity, intent.hit_block,
                         intent.position, &*world, &views,
                         mobs, &ctx),
                     None => Vec::new(),
@@ -63836,6 +65216,35 @@ impl Game {
                 }
             }
             EntityEvent::MobDied { id, kind, position, dimension, cause } => {
+                // Tamed pet death: owner-only chat notice,
+                // gated by the same config + showdeathmessages
+                // rule as player death broadcasts.
+                if cause != "despawn" {
+                    let pet = self.dims[dim_idx(dimension)]
+                        .find_mob(id)
+                        .filter(|m| m.is_tamed())
+                        .and_then(|m| m.owner.map(|owner| (
+                            owner, m.pet_death_name())));
+                    if let Some((owner, name)) = pet {
+                        if self.config().show_death_messages
+                            && self.gamerule_bool(
+                                "showdeathmessages", true)
+                        {
+                            if let Some(addr) =
+                                self.addr_by_runtime(owner)
+                            {
+                                // Vanilla pet notice is a
+                                // plain death message; the
+                                // internal cause string
+                                // ("melee", ...) is not
+                                // player-facing text.
+                                let text =
+                                    format!("{} died", name);
+                                self.send_text(addr, &text);
+                            }
+                        }
+                    }
+                }
                 self.broadcast_mob_attributes(id);
                 if kind == "ender_dragon" {
                     // BH managed lane (EndDragonFight): apply
@@ -64479,6 +65888,7 @@ impl Game {
                 velocity,
                 pickup_delay,
                 dimension,
+                nbt,
             } => {
                 if count > 0 {
                     // Purge markers from earlier ticks before
@@ -64511,8 +65921,11 @@ impl Game {
                         self.pending_captured_block_drops
                             .remove(index);
                     } else {
+                        let mut stack =
+                            ItemStack::new(name, count, 0);
+                        stack.nbt = nbt;
                         self.spawn_item_entity(
-                            ItemStack::new(name, count, 0),
+                            stack,
                             position,
                             velocity,
                             pickup_delay,
@@ -64699,6 +66112,7 @@ impl Game {
                 power,
                 dimension,
                 griefing,
+                tnt,
                 source,
             } => {
                 let entity_id = match source {
@@ -64706,7 +66120,7 @@ impl Game {
                     _ => None,
                 };
                 self.explode_kind(position, power, dimension,
-                    griefing, source, Some("entity.explode"),
+                    griefing, tnt, source, Some("entity.explode"),
                     entity_id);
             }
             EntityEvent::SetBlock {
@@ -66225,8 +67639,8 @@ impl Game {
         griefing: bool,
         source: Option<TargetRef>,
     ) {
-        self.explode_kind(pos, power, dim, griefing, source,
-                          None, None);
+        self.explode_kind(pos, power, dim, griefing, false,
+                          source, None, None);
     }
 
     /// Remaining-events lane: explode() with a source kind
@@ -66242,6 +67656,7 @@ impl Game {
         power: f64,
         dim: i32,
         griefing: bool,
+        tnt: bool,
         source: Option<TargetRef>,
         kind: Option<&str>,
         entity_id: Option<i64>,
@@ -66316,6 +67731,7 @@ impl Game {
                 &*world,
                 pos,
                 power,
+                tnt,
                 dim,
                 griefing,
                 source,
@@ -67428,9 +68844,11 @@ impl Game {
                     mob.displayed_item = None;
                 }
                 let (name, meta, _) = displayed.unwrap();
-                self.spawn_item_entity(
-                    ItemStack::new(name, 1, meta), position,
-                    [0.0, 0.1, 0.0], 10, dim);
+                if self.gamerule_bool("doentitydrops", true) {
+                    self.spawn_item_entity(
+                        ItemStack::new(name, 1, meta), position,
+                        [0.0, 0.1, 0.0], 10, dim);
+                }
                 let packets = self.dims[dim_idx(dim)].find_mob(mob_id)
                     .map(|m| m.equipment_packets())
                     .unwrap_or_default();
@@ -67484,7 +68902,7 @@ impl Game {
             // Container cart contents spill with the pop-off.
             self.spill_cart_contents(dim, mob_id, position);
             self.remove_mob(dim, mob_id);
-            if !creative {
+            if !creative && self.gamerule_bool("doentitydrops", true) {
                 // Minecart variants keep their item name; boat
                 // wood variant was collapsed at placement.
                 let item = match short.as_str() {
@@ -68339,8 +69757,7 @@ impl Game {
                     let spawn = match &event {
                         EntityEvent::SpawnItem {
                             name, count, position,
-                            dimension, ..
-                        } => Some((name.clone(), *count,
+                            dimension, .. } => Some((name.clone(), *count,
                                    *position, *dimension)),
                         _ => None,
                     };
@@ -68373,9 +69790,12 @@ impl Game {
                                       final_count)) => {
                                     let mut event = event;
                                     if let EntityEvent::SpawnItem {
-                                        name, count, ..
+                                        name, count, nbt, ..
                                     } = &mut event
                                     {
+                                        if *name != final_item {
+                                            *nbt = None;
+                                        }
                                         *name = final_item.clone();
                                         *count = final_count;
                                     }
@@ -69445,6 +70865,7 @@ impl CommandContext for CmdCtx<'_> {
             total_ticks: game.total_ticks as i64,
             weather: game.weather.clone(),
             difficulty: game.difficulty,
+            hardcore: game.hardcore,
             gamerules: game.gamerules.clone(),
             world_spawn: game.world_spawn,
             default_gamemode: game.default_gamemode,
@@ -69646,10 +71067,18 @@ impl Game {
                 .map(|p| p.state.op).unwrap_or(false);
             let player_name = self.players.get(&addr)
                 .map(|p| p.username().to_string()).unwrap_or_default();
+            let mut permission_keys = vec![player_name.clone()];
+            if let Some(player) = self.players.get(&addr) {
+                for key in &player.auth_identity_keys {
+                    if !permission_keys.iter().any(|k| k == key) {
+                        permission_keys.push(key.clone());
+                    }
+                }
+            }
             if head == "plugins" || head == "pl" {
                 if !is_op
-                    && !self.plugins.has_permission(
-                        &player_name, "velors.plugins", false)
+                    && !self.plugins.has_permission_keys(
+                        &permission_keys, "velors.plugins", false)
                     && !self.rank_has_permission(
                         &player_name, "velors.plugins", false)
                 {
@@ -69681,8 +71110,8 @@ impl Game {
                 self.plugins.find_command(&head)
             {
                 if let Some(node) = &cmd.permission {
-                    if !self.plugins.has_permission(
-                        &player_name, node, is_op)
+                    if !self.plugins.has_permission_keys(
+                        &permission_keys, node, is_op)
                         && !self.rank_has_permission(
                             &player_name, node, is_op)
                     {
@@ -71358,36 +72787,70 @@ impl Game {
                         }));
                 }
             }
-            Effect::SetWeather { weather, .. } => {
+            Effect::SetWeather { weather, duration } => {
                 if self.config().weather_enabled {
-                    // Lane52: /weather gated like the
-                    // natural cycle (weather_change +
-                    // thunder edge), cause=command.
-                    if self.apply_natural_weather(
+                    // Lane52: /weather gated like the natural
+                    // cycle (weather_change + thunder edge),
+                    // cause=command. Timers apply only when the
+                    // gate did not cancel; an unchanged effective
+                    // weather still retimes the cycle (vanilla
+                    // /weather clear 100 while clear). An omitted
+                    // duration samples the default range of the
+                    // final (possibly plugin-rewritten) weather.
+                    match self.apply_natural_weather(
                         &weather, "command")
                     {
-                        self.last_weather_change =
-                            self.total_ticks;
+                        NaturalWeatherOutcome::Cancelled => {}
+                        NaturalWeatherOutcome::Applied {
+                            weather: final_weather, ..
+                        } => {
+                            let duration = duration
+                                .map(|d| {
+                                    d.clamp(
+                                        0,
+                                        i64::from(i32::MAX),
+                                    ) as i32
+                                })
+                                .unwrap_or_else(|| {
+                                    self.sample_weather_duration(
+                                        &final_weather)
+                                });
+                            self.apply_weather_parameters_for_kind(
+                                &final_weather, duration);
+                        }
                     }
                 } else {
-                    log_line("[weather] /weather refused:                               weather-enabled=false");
+                    log_line("[weather] /weather refused: weather-enabled=false");
                 }
             }
             Effect::SetDifficulty { difficulty } => {
-                self.difficulty = difficulty;
-                self.broadcast(
-                    set_difficulty_packet(difficulty as u64),
-                    None,
-                    None,
-                );
+                if self.hardcore {
+                    // Hardcore worlds are locked to Hard (3);
+                    // broadcast it so clients never keep a
+                    // stale difficulty from before the lock.
+                    self.difficulty = 3;
+                    self.broadcast(
+                        set_difficulty_packet(3), None, None);
+                } else {
+                    self.difficulty = difficulty;
+                    self.broadcast(
+                        set_difficulty_packet(difficulty as u64),
+                        None,
+                        None,
+                    );
+                }
             }
             Effect::SetGameRule { rule, value } => {
+                let value = normalize_known_gamerule(
+                    &rule, value.clone(),
+                )
+                .unwrap_or(value);
                 if let Some(entry) = self.gamerules.iter_mut().find(|(n, _)| *n == rule) {
                     entry.1 = value;
                 } else {
                     self.gamerules.push((rule, value));
                 }
-                let pkt = game_rules_changed_packet(&self.gamerules);
+                let pkt = game_rules_changed_packet(&self.wire_gamerules());
                 self.broadcast(pkt, None, None);
             }
             Effect::SetDefaultGamemode { mode } => {
@@ -78852,5 +80315,125 @@ mod audit_inventory_p0_tests {
             &ItemStack::new("minecraft:stone", 0, 0)).is_empty());
         assert!(split_stack_chunks(
             &ItemStack::new("minecraft:stone", -5, 0)).is_empty());
+    }
+}
+
+mod gamerule_enforcement_tests {
+    use super::{
+        gamerules_from_config, known_gamerule_name,
+        normalize_known_gamerule, tnt_cart_ignition_allowed,
+    };
+    use crate::config::Config;
+    use crate::packets::GameRuleValue::{self, Bool, Int};
+
+    #[test]
+    fn normalize_known_gamerule_validates_clamps_and_keeps_unknown() {
+        assert_eq!(
+            normalize_known_gamerule("pvp", Bool(false)),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            normalize_known_gamerule("pvp", Int(0)),
+            Some(Bool(false))
+        );
+        assert_eq!(
+            normalize_known_gamerule("pvp", Int(7)),
+            Some(Bool(true))
+        );
+        assert_eq!(
+            normalize_known_gamerule("randomtickspeed", Int(99_999)),
+            Some(Int(4096))
+        );
+        assert_eq!(
+            normalize_known_gamerule("randomtickspeed", Int(-99)),
+            Some(Int(-99))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "randomtickspeed", Int(i64::from(i32::MIN) - 5)),
+            Some(Int(i64::from(i32::MIN)))
+        );
+        assert_eq!(
+            normalize_known_gamerule("spawnradius", Int(-5)),
+            Some(Int(0))
+        );
+        assert_eq!(
+            normalize_known_gamerule("spawnradius", Int(200)),
+            Some(Int(128))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "playerssleepingpercentage", Int(101)),
+            Some(Int(101))
+        );
+        assert_eq!(
+            normalize_known_gamerule("maxcommandchainlength", Int(-1)),
+            Some(Int(0))
+        );
+        assert_eq!(
+            normalize_known_gamerule(
+                "functioncommandlimit", Int(i64::MAX)),
+            Some(Int(i64::MAX))
+        );
+        assert_eq!(
+            normalize_known_gamerule("not_a_real_rule", Bool(true)),
+            None
+        );
+        assert!(known_gamerule_name("tntexplosiondropdecay"));
+        assert!(known_gamerule_name("projectilescanbreakblocks"));
+        assert!(known_gamerule_name("doimmediaterespawn"));
+        assert!(known_gamerule_name("showdeathmessages"));
+        assert!(!known_gamerule_name("not_a_real_rule"));
+        // tntexplodes gates TNT-minecart ignition sources
+        // (activator rail and collision detonation).
+        assert!(!tnt_cart_ignition_allowed(false, true));
+        assert!(!tnt_cart_ignition_allowed(false, false));
+        assert!(tnt_cart_ignition_allowed(true, true));
+        assert!(!tnt_cart_ignition_allowed(true, false));
+    }
+
+    #[test]
+    fn gamerules_from_config_seeds_all_rules_and_live_toggles() {
+        let cfg = Config::default();
+        let rules = gamerules_from_config(&cfg);
+        assert_eq!(rules.len(), 37);
+        let get = |name: &str| -> Option<GameRuleValue> {
+            rules.iter().find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(true)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(false)));
+        assert_eq!(get("commandblockoutput"), Some(Bool(true)));
+        assert_eq!(get("sendcommandfeedback"), Some(Bool(true)));
+        assert_eq!(get("commandblocksenabled"), Some(Bool(true)));
+        assert_eq!(get("showdeathmessages"), Some(Bool(true)));
+        assert_eq!(get("doimmediaterespawn"), Some(Bool(false)));
+        assert_eq!(get("maxcommandchainlength"), Some(Int(65_536)));
+        assert_eq!(get("functioncommandlimit"), Some(Int(10_000)));
+
+        let mut flipped = Config::default();
+        flipped.projectiles_can_break_blocks = false;
+        flipped.tnt_explosion_drop_decay = true;
+        flipped.command_block_output = false;
+        flipped.send_command_feedback = false;
+        flipped.command_blocks_enabled = false;
+        flipped.show_death_messages = false;
+        flipped.immediate_respawn = true;
+        flipped.max_command_chain_length = 1234;
+        flipped.function_command_limit = 56;
+        let rules = gamerules_from_config(&flipped);
+        let get = |name: &str| -> Option<GameRuleValue> {
+            rules.iter().find(|(n, _)| n == name)
+                .map(|(_, v)| v.clone())
+        };
+        assert_eq!(get("projectilescanbreakblocks"), Some(Bool(false)));
+        assert_eq!(get("tntexplosiondropdecay"), Some(Bool(true)));
+        assert_eq!(get("commandblockoutput"), Some(Bool(false)));
+        assert_eq!(get("sendcommandfeedback"), Some(Bool(false)));
+        assert_eq!(get("commandblocksenabled"), Some(Bool(false)));
+        assert_eq!(get("showdeathmessages"), Some(Bool(false)));
+        assert_eq!(get("doimmediaterespawn"), Some(Bool(true)));
+        assert_eq!(get("maxcommandchainlength"), Some(Int(1234)));
+        assert_eq!(get("functioncommandlimit"), Some(Int(56)));
     }
 }
