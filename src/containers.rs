@@ -297,9 +297,9 @@
 //! `valid_partner` and `try_pair_chest`; unstamped
 //! facing (fresh-entity down default) is unknown and
 //! imposes no constraint, so legacy/worldgen chests pair
-//! as before -- production effect starts when server
-//! stamps chest facing from block state on place (it
-//! stamps hopper/shulker only today), named honestly.
+//! as before -- server now stamps chest/trapped-chest/
+//! barrel facing from the placed block state on place
+//! (and clamps hopper entity/state to a valid nozzle).
 //! Locked-container creation from Lock NBT on
 //! setblock/data-merge/structure placement remains a
 //! server gap. No cargo run; not phone-verified.
@@ -355,9 +355,10 @@
 //! same-identity stack below cap, else leftover), so a
 //! hopper stream spreads across the grid; chest/hopper
 //! merge-first and bookshelf cap-1 are unchanged.
-//! INTEGRATOR: server dropper/crafter insert should pass
-//! the real face to `dropper_insert_slots_face3` (bool
-//! wrapper cannot express Bottom). No cargo run; not
+//! Server `push_stack_front` (dropper and crafter) now
+//! passes the real face to `dropper_insert_slots_face3`
+//! and inserts through `add_item_to_slots`, so Bottom
+//! sidedness is expressed. No cargo run; not
 //! phone-verified.
 //!
 //! BH containers station-shape pass (this file only):
@@ -557,12 +558,11 @@
 //! serialize writes the canonical nozzle, and the TSV
 //! loader heals on load, so a wrong nozzle cannot persist
 //! or push upward. Shulker/chest facing is untouched (a
-//! shulker lid legitimately faces up). INTEGRATOR: the
-//! block-state stamp in server/block placement needs the
-//! same clamp (`facing_direction` 1 = up is not a valid
-//! hopper state) or the client still renders the nozzle
-//! up while items flow down. No cargo run; not
-//! phone-verified.
+//! shulker lid legitimately faces up). Server placement
+//! now clamps both the hopper entity facing and its
+//! block-state `facing_direction` (up clamps to down),
+//! so the client renders the same nozzle the tick uses.
+//! No cargo run; not phone-verified.
 //!
 //! BH containers vault-eject drain pass (this file
 //! only): `vault_tick_eject` / `vault_tick_eject_all`
@@ -571,8 +571,11 @@
 //! vault per eject interval, adapted through the same
 //! `rolled_loot_to_stack` as chest loot, so enchant
 //! intent lands as A6 side data instead of dying in
-//! the legacy `tick_eject` tuple the server still
-//! drains. `rolled_loot_to_stack` now also stamps
+//! the legacy `tick_eject` tuple. Server
+//! `tick_trial_spawners` drains through
+//! `vault_tick_eject_all` (world seed), spawns each
+//! stack through the identity boundary, and logs any
+//! `unmaterialised`. `rolled_loot_to_stack` now also stamps
 //! typed `set_damage` intent (`RolledLoot::damage_
 //! points` over `inventory::max_durability`) into
 //! side-data damage, merging with any enchant side
@@ -583,19 +586,13 @@
 //! `unmaterialised: Option<&'static str>` from
 //! `RolledLoot::check_materialised` -- `Some(..)` is
 //! a named limit the caller must log, never a silent
-//! plain stack. INTEGRATOR (server.rs, not wired by
-//! this file): replace the `tick_eject(now)` tuple
-//! loop in `tick_trial_spawners` with
-//! `containers::vault_tick_eject_all(&mut self.vaults,
-//! now, seed)` (seed = world seed or tick; it only
-//! seeds the enchant roll), spawn each
-//! `eject.stack` via `cstack_to_item_fresh` +
-//! `register_dropped_side` at `eject.pos` + (0.5, 1.2,
-//! 0.5) with the existing eject sound, and log any
-//! `eject.unmaterialised`; spawning
-//! `ItemStack::new(name, count, meta)` from the tuple
-//! re-creates the intent drop. Then structures can
-//! delete legacy `tick_eject`. No cargo run; not
+//! plain stack. Server `tick_trial_spawners` now wires
+//! `containers::vault_tick_eject_all` (world seed),
+//! spawns each `eject.stack` via `cstack_to_item_fresh`
+//! + `register_dropped_side` at `eject.pos` + (0.5, 1.2,
+//! 0.5), keeps the existing eject sound, and logs any
+//! `eject.unmaterialised`. Legacy structures `tick_eject`
+//! is no longer called by the server. No cargo run; not
 //! phone-verified.
 //!
 //! BH containers signed-field range pass (this file
@@ -822,13 +819,13 @@
 //! swap already done before a legacy save, or legacy
 //! progress with an empty slot, has no identity left
 //! to recover and keeps the old adoption (named
-//! limit). INTEGRATOR: the NBT record path already
-//! carries `cook_input` but has no `campfire_inputs`
-//! field (`persistence::ContainerRecord` + the server
-//! record conversions both ways) -- campfire timers
-//! still lose their owner on that path; server brew
-//! drain and crafter face wiring remain owed as
-//! before. No cargo run; not phone-verified.
+//! limit). The NBT record path now carries both
+//! `cook_input` and `campfire_inputs`
+//! (`persistence::ContainerRecord` + server record
+//! conversions both ways), matching TSV field 37;
+//! server brew drain and face-aware dropper/crafter
+//! insertion are wired as well. No cargo run; not
+//! phone-verified.
 //!
 //! BH containers bundle-token representability pass
 //! (this file only): the serialize-canonical pass

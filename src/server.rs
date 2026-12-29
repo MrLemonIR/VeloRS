@@ -10713,6 +10713,13 @@ struct Game {
     /// from. Carrying contents on the item itself (NBT)
     /// is the real fix; not invented here.
     shulker_contents: HashMap<i64, String>,
+    /// Captured shulker-box block drops whose generic block
+    /// item (explosion SpawnItem event) must be suppressed:
+    /// (tick, dim, pos, block item name). Entries are only
+    /// honoured in the same tick and otherwise purged, so a
+    /// build without a paired SpawnItem cannot swallow a
+    /// later legitimate drop at the same cell.
+    pending_captured_block_drops: Vec<(u64, i32, [i32; 3], String)>,
     /// Villager runtime id each player is trading with (UpdateTrade
     /// window open), for trade execution + auto-close.
     trade_sessions: HashMap<SocketAddr, i64>,
@@ -12698,6 +12705,7 @@ impl Game {
             trial_spawners: Vec::new(),
             vaults: Vec::new(),
             shulker_contents: HashMap::new(),
+            pending_captured_block_drops: Vec::new(),
             trade_sessions: HashMap::new(),
             player_save_extra: HashMap::new(),
             ranks: crate::ranksystem::RankStore::load(&cfg.data_dir),
@@ -20243,6 +20251,7 @@ impl Game {
                 patterns: e.patterns.clone(),
                 is_movable: e.is_movable,
                 campfire_timers: e.campfire_timers,
+                campfire_inputs: e.campfire_inputs.clone(),
                 last_interacted_slot: e.last_interacted_slot,
                 crafting_ticks: e.crafting_ticks,
                 crafter_triggered: e.crafter_triggered,
@@ -20400,6 +20409,7 @@ impl Game {
             e.patterns = rec.patterns;
             e.is_movable = rec.is_movable;
             e.campfire_timers = rec.campfire_timers;
+            e.campfire_inputs = rec.campfire_inputs;
             e.last_interacted_slot = rec.last_interacted_slot;
             e.crafting_ticks = rec.crafting_ticks;
             e.crafter_triggered = rec.crafter_triggered;
@@ -35401,8 +35411,9 @@ impl Game {
             self.world.block_name(pos.0, pos.1, pos.2, dim);
         let removal = velors_world::level::removal::
             bedrock_pre_remove(&old_name);
-        let Some((entity, _drops)) =
-            self.containers.break_block(&cpos)
+        let Some((entity, _drops, shulker)) =
+            self.containers.break_block_capture_with_identity(
+                &cpos, Some(old_name.as_str()), None, None)
         else {
             return false;
         };
@@ -35416,6 +35427,25 @@ impl Game {
             self.jukebox_playback_signal(cpos, None);
         }
         self.container_side.retain(|(_, p, _), _| *p != cpos);
+        // Captured shulker box: spawn the box with its full
+        // identity plus contents and remember the generic
+        // block drop emitted for the same cell this tick
+        // (explosion SpawnItem) so it is suppressed once.
+        if let Some((stack, encoded)) = shulker {
+            let (item, side_tree) =
+                Self::cstack_to_item_fresh(&stack);
+            self.register_dropped_side(&item, &side_tree);
+            self.shulker_contents
+                .insert(item.stack_id, encoded);
+            self.spawn_item_entity(
+                item,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 0.5,
+                 pos.2 as f64 + 0.5],
+                [0.0, 0.15, 0.0], 10, dim);
+            self.pending_captured_block_drops.push((
+                self.total_ticks, dim, [pos.0, pos.1, pos.2],
+                old_name.clone()));
+        }
         // Shulker/ender contents stay stored (break_block);
         // everything else spills slot by slot through Velors
         // `Containers.dropContents` (level::removal): empty
@@ -39031,27 +39061,19 @@ impl Game {
             }
         }
         let container_drops = (if in_main {
-            self.containers.break_block(&cpos)
+            self.containers.break_block_capture_with_identity(
+                &cpos, Some(name.as_str()), None, None)
         } else {
             None
         })
-            .map(|(entity, drops)| {
+            .map(|(entity, drops, shulker)| {
                 // Shulker contents + the box's OWN identity
                 // travel with the dropped item: capture
                 // before the entity is discarded. A renamed
-                // EMPTY box captures too (its name would
-                // otherwise die with the entity); an empty
-                // unnamed box keeps the generic block-drop
-                // path below.
-                let shulker = if entity.kind
-                    == ContainerKind::ShulkerBox
-                    && (!entity.is_empty()
-                        || entity.custom_name.is_some())
-                {
-                    Some(entity.shulker_drop(&name))
-                } else {
-                    None
-                };
+                // or locked EMPTY box captures too (its
+                // name/lock would otherwise die with the
+                // entity); an empty unnamed unlocked box
+                // keeps the generic block-drop path below.
                 // A placed banner drops the banner that was
                 // placed (base colour + pattern layers, the
                 // velors-items banner_layer owner): capture
@@ -39757,6 +39779,24 @@ impl Game {
             dim, front.0, front.1, front.2);
         let disc = (kind == ContainerKind::Jukebox)
             .then(|| stack.name.clone());
+        // Face the push enters the front container: pointing
+        // down pushes into the top face, pointing up into the
+        // bottom face, otherwise a side face.
+        let face = if dir.1 < 0 {
+            containers::PushFace::Top
+        } else if dir.1 > 0 {
+            containers::PushFace::Bottom
+        } else {
+            containers::PushFace::Side
+        };
+        let Some(slots) = containers::dropper_insert_slots_face3(
+            Some(kind), &stack.name, face)
+        else {
+            return Some(stack);
+        };
+        if slots.is_empty() {
+            return Some(stack);
+        }
         let before = stack.count;
         let (leftover, inserted) = {
             let e = self.containers.get_or_create(kind, cpos);
@@ -39764,8 +39804,8 @@ impl Game {
                 return Some(stack);
             }
             let was_empty = e.is_empty();
-            let leftover = e.add_item(
-                stack, &|n| max_stack_size(n));
+            let leftover = e.add_item_to_slots(
+                stack, &slots, &|n| max_stack_size(n));
             let inserted = leftover.as_ref()
                 .map_or(true, |l| l.count < before);
             if inserted {
@@ -39822,9 +39862,11 @@ impl Game {
         &mut self, stack: containers::Stack,
         front: [f64; 3], dir: (i32, i32, i32), dim: i32,
     ) {
+        let (item, side_tree) =
+            Self::cstack_to_item_fresh(&stack);
+        self.register_dropped_side(&item, &side_tree);
         self.spawn_item_entity(
-            ItemStack::new(stack.name, stack.count,
-                stack.meta),
+            item,
             front, dispenser_velocity(dir, 0.2, 0.1),
             10, dim);
     }
@@ -40316,9 +40358,12 @@ impl Game {
                     // Not waxable: eject the honeycomb
                     // instead of eating it (wax_dispense_plan).
                     WaxDispense::Eject => {
+                        let (item, side_tree) =
+                            Self::cstack_to_item_fresh(&stack);
+                        self.register_dropped_side(
+                            &item, &side_tree);
                         self.spawn_item_entity(
-                            ItemStack::new(stack.name.clone(),
-                                           stack.count, stack.meta),
+                            item,
                             front,
                             dispenser_velocity(dir, 0.2, 0.1),
                             10, dim);
@@ -40930,9 +40975,12 @@ impl Game {
                         }));
                 }
                 if let Some(left) = leftover {
+                    let (item, side_tree) =
+                        Self::cstack_to_item_fresh(&left);
+                    self.register_dropped_side(
+                        &item, &side_tree);
                     self.spawn_item_entity(
-                        ItemStack::new(left.name, left.count,
-                            left.meta),
+                        item,
                         front,
                         dispenser_velocity(dir, 0.2, 0.1),
                         10, dim);
@@ -44676,15 +44724,121 @@ impl Game {
                 .cloned();
             let held_stack_id = held_item.as_ref()
                 .map(|s| s.stack_id).unwrap_or(0);
+            // A stale block entity on the cell (e.g. a broken
+            // container that failed to remove) must not leak
+            // its slots/name into the fresh block: evict it
+            // through the canonical break path and spill its
+            // contents with identity before creating the new
+            // entity.
+            if self.containers.get(&cpos).is_some() {
+                let viewers: Vec<SocketAddr> = self
+                    .open_containers.iter()
+                    .filter(|(_, o)| o.pos == cpos)
+                    .map(|(a, _)| *a)
+                    .collect();
+                for viewer in viewers {
+                    self.close_current_window(viewer);
+                }
+                if let Some((entity, drops, shulker)) = self
+                    .containers
+                    .break_block_capture_with_identity(
+                        &cpos, None, None, None)
+                {
+                    if trapped_break_clears(Some(entity.kind)) {
+                        self.trapped_chest_signal(cpos, 0);
+                    }
+                    if jukebox_break_clears(Some(entity.kind)) {
+                        self.jukebox_playback_signal(cpos, None);
+                    }
+                    self.container_side
+                        .retain(|(_, p, _), _| *p != cpos);
+                    let centre = [
+                        target.0 as f64 + 0.5,
+                        target.1 as f64 + 0.5,
+                        target.2 as f64 + 0.5,
+                    ];
+                    for stack in drops {
+                        if resolve_item_name(&stack.name).is_none()
+                            && !multiprotocol::is_original(
+                                &stack.name)
+                        {
+                            continue;
+                        }
+                        let velocity = [
+                            self.rng.uniform(-0.05, 0.05),
+                            0.15,
+                            self.rng.uniform(-0.05, 0.05),
+                        ];
+                        let (item, side_tree) =
+                            Self::cstack_to_item_fresh(&stack);
+                        self.register_dropped_side(
+                            &item, &side_tree);
+                        self.spawn_item_entity(
+                            item, centre, velocity, 10, dim);
+                    }
+                    if let Some((stack, encoded)) = shulker {
+                        let (item, side_tree) =
+                            Self::cstack_to_item_fresh(&stack);
+                        self.register_dropped_side(
+                            &item, &side_tree);
+                        self.shulker_contents
+                            .insert(item.stack_id, encoded);
+                        self.spawn_item_entity(
+                            item, centre, [0.0, 0.15, 0.0],
+                            10, dim);
+                    }
+                    if entity.xp_stored >= 1.0 {
+                        self.spawn_xp_orbs(
+                            centre, entity.xp_stored as i32, dim);
+                    }
+                }
+            }
+            // Stamp the entity facing from the placed block
+            // state (chests/trapped chests: cardinal_direction;
+            // barrels: facing_direction) before chest pairing
+            // reads it.
+            let placed_container_facing = match kind {
+                ContainerKind::Chest | ContainerKind::TrappedChest =>
+                    states.iter()
+                        .find(|(k, _)| k == "minecraft:cardinal_direction")
+                        .and_then(|(_, v)| match v {
+                            StateValue::Str(s) => match s.as_str() {
+                                "down" => Some(0usize),
+                                "up" => Some(1),
+                                "north" => Some(2),
+                                "south" => Some(3),
+                                "west" => Some(4),
+                                "east" => Some(5),
+                                _ => None,
+                            },
+                            _ => None,
+                        })
+                        .map(|i| FACE_OFFSETS[i]),
+                ContainerKind::Barrel => states.iter()
+                    .find(|(k, _)| k == "facing_direction")
+                    .and_then(|(_, v)| match v {
+                        StateValue::Int(i)
+                            if (0..=5).contains(i) =>
+                        {
+                            Some(FACE_OFFSETS[*i as usize])
+                        }
+                        _ => None,
+                    }),
+                _ => None,
+            };
             let e = self.containers.get_or_create(kind, cpos);
             if kind == ContainerKind::Hopper {
-                e.facing = FACE_OFFSETS[opposite_face(face) as usize];
+                e.facing = containers::hopper_nozzle(
+                    FACE_OFFSETS[opposite_face(face) as usize]);
             }
             if kind == ContainerKind::ShulkerBox {
                 // Lid faces out of the clicked face (wall /
                 // ceiling placement); the BE facing byte and
                 // the shulker_can_open check both read this.
                 e.facing = FACE_OFFSETS[face as usize];
+            }
+            if let Some(facing) = placed_container_facing {
+                e.facing = facing;
             }
             if matches!(kind, ContainerKind::Chest
                         | ContainerKind::TrappedChest) {
@@ -44730,37 +44884,46 @@ impl Game {
             // renamed box stays renamed across break/place
             // even when the name only lived in item_names.
             if kind == ContainerKind::ShulkerBox {
+                let box_stack = held_item.as_ref().map(|held| {
+                    let tree = self.side_tree_for(addr, held);
+                    Self::item_to_cstack_with_side(
+                        held, Some(&tree))
+                });
                 if let Some(encoded) =
                     self.shulker_contents.remove(&held_stack_id)
                 {
-                    let box_stack = held_item.as_ref().map(|held| {
-                        let tree = self.side_tree_for(addr, held);
-                        Self::item_to_cstack_with_side(
-                            held, Some(&tree))
-                    });
-                    if let Some(e) = self.containers.get_mut(&cpos) {
-                        match &box_stack {
-                            Some(stack) => e.apply_shulker_drop(
-                                &encoded, stack),
-                            None => e.apply_shulker_contents(
-                                &encoded),
-                        };
+                    let applied = match &box_stack {
+                        Some(stack) => self.containers
+                            .get_mut(&cpos)
+                            .map(|e| e.apply_shulker_drop(
+                                &encoded, stack))
+                            .unwrap_or(false),
+                        None => self.containers
+                            .get_mut(&cpos)
+                            .map(|e| e.apply_shulker_contents(
+                                &encoded))
+                            .unwrap_or(false),
+                    };
+                    if !applied {
+                        // Refusal must not silently consume the
+                        // captured contents: restore the map
+                        // entry and report.
+                        self.shulker_contents
+                            .insert(held_stack_id, encoded);
+                        log_line(format!(
+                            "shulker place refused at {:?}",
+                            target));
                     }
-                } else if let Some(held) = &held_item {
-                    // Renamed box with no captured contents
-                    // (empty-box path): name still applies.
-                    let tree = self.side_tree_for(addr, held);
-                    if let Some(name) = tree.side.as_ref()
-                        .and_then(|side| side.name.clone())
-                    {
-                        // Name only: never apply an empty
-                        // contents encoding over slots a
-                        // stale entity might still hold.
-                        if let Some(e) =
-                            self.containers.get_mut(&cpos)
-                        {
-                            e.custom_name = Some(name);
-                            e.dirty = true;
+                } else if let Some(stack) = &box_stack {
+                    // Empty-box path: route through
+                    // apply_shulker_drop with an empty
+                    // encoding so name and lock restore onto
+                    // the fresh entity (never stale slots).
+                    if let Some(e) = self.containers.get_mut(&cpos) {
+                        if !e.apply_shulker_drop("", stack) {
+                            log_line(format!(
+                                "shulker place refused at {:?}",
+                                target));
                         }
                     }
                 }
@@ -45007,6 +45170,28 @@ impl Game {
                 0
             } else {
                 look
+            };
+            set_state(&mut states, "facing_direction",
+                      StateValue::Int(dir));
+        }
+        if has_state(block_name, "facing_direction")
+            && matches!(short, "barrel" | "hopper")
+        {
+            // Bedrock facing_direction 0 down..5 east equals
+            // FACE_OFFSETS order. Barrel: a side click puts
+            // the front on the clicked face; top/bottom clicks
+            // turn it horizontally toward the placer. Hopper:
+            // nozzle points opposite the clicked face and
+            // never up (the up result clamps to down).
+            let dir = if short == "barrel" {
+                if face <= 1 {
+                    opposite_face(look)
+                } else {
+                    face
+                }
+            } else {
+                let d = opposite_face(face);
+                if d == 1 { 0 } else { d }
             };
             set_state(&mut states, "facing_direction",
                       StateValue::Int(dir));
@@ -50953,17 +51138,9 @@ impl Game {
                 self.close_current_window(viewer);
             }
             let container = self.containers
-                .break_block(&cpos)
-                .map(|(entity, drops)| {
-                    let shulker = if entity.kind
-                        == ContainerKind::ShulkerBox
-                        && (!entity.is_empty()
-                            || entity.custom_name.is_some())
-                    {
-                        Some(entity.shulker_drop(name))
-                    } else {
-                        None
-                    };
+                .break_block_capture_with_identity(
+                    &cpos, Some(name.as_str()), None, None)
+                .map(|(entity, drops, shulker)| {
                     (entity.xp_stored, drops, shulker,
                      entity.kind)
                 });
@@ -51080,17 +51257,18 @@ impl Game {
                 }
                 if let Some((stack, encoded)) = shulker {
                     shulker_captured = true;
-                    if tile_drops {
-                        let (item, side_tree) =
-                            Self::cstack_to_item_fresh(&stack);
-                        self.register_dropped_side(
-                            &item, &side_tree);
-                        self.shulker_contents
-                            .insert(item.stack_id, encoded);
-                        self.spawn_item_entity(
-                            item, centre, [0.0, 0.15, 0.0],
-                            10, dimensions::DIM_END);
-                    }
+                    // Captured box spawns unconditionally
+                    // (like break_block): only the generic
+                    // block loot below is gated on doTileDrops.
+                    let (item, side_tree) =
+                        Self::cstack_to_item_fresh(&stack);
+                    self.register_dropped_side(
+                        &item, &side_tree);
+                    self.shulker_contents
+                        .insert(item.stack_id, encoded);
+                    self.spawn_item_entity(
+                        item, centre, [0.0, 0.15, 0.0],
+                        10, dimensions::DIM_END);
                 }
                 for stack in drops {
                     if resolve_item_name(&stack.name)
@@ -54103,9 +54281,11 @@ impl Game {
                 self.push_stack_front(pos, dim, stack)
             {
                 let dir = self.dispenser_dir(pos, dim);
+                let (item, side_tree) =
+                    Self::cstack_to_item_fresh(&left);
+                self.register_dropped_side(&item, &side_tree);
                 self.spawn_item_entity(
-                    ItemStack::new(left.name, left.count,
-                        left.meta),
+                    item,
                     [pos.0 as f64 + 0.5 + dir.0 as f64,
                      pos.1 as f64 + 0.5 + dir.1 as f64,
                      pos.2 as f64 + 0.5 + dir.2 as f64],
@@ -56924,22 +57104,32 @@ impl Game {
             dedupe_vault_entries(&mut self.vaults);
         }
         let now = self.total_ticks as i64;
-        // Vault ejection: one stack/sec upward.
-        for vi in 0..self.vaults.len() {
-            if let Some((name, count, meta)) =
-                self.vaults[vi].tick_eject(now)
-            {
-                let pos = self.vaults[vi].pos;
-                self.spawn_item_entity(
-                    ItemStack::new(name, count, meta as u32),
-                    [pos.0 as f64 + 0.5, pos.1 as f64 + 1.2,
-                     pos.2 as f64 + 0.5],
-                    [0.0, 0.25, 0.0], 10, 0);
-                self.broadcast(play_sound_packet(
-                    "block.vault.eject_item",
-                    (pos.0 as f32 + 0.5, pos.1 as f32 + 0.5,
-                     pos.2 as f32 + 0.5), 1.0, 1.0), None, Some(0));
+        // Vault ejection: one stack/sec upward, through the
+        // rolled-loot drain so enchant/damage intent lands
+        // as item identity (never a plain tuple stack).
+        let seed = self.world.seed;
+        let ejections = containers::vault_tick_eject_all(
+            &mut self.vaults, now, seed);
+        for eject in ejections {
+            if let Some(limit) = eject.unmaterialised {
+                log_line(format!(
+                    "vault eject at {:?}: unmaterialised \
+                     loot intent: {}",
+                    eject.pos, limit));
             }
+            let pos = eject.pos;
+            let (item, side_tree) =
+                Self::cstack_to_item_fresh(&eject.stack);
+            self.register_dropped_side(&item, &side_tree);
+            self.spawn_item_entity(
+                item,
+                [pos.0 as f64 + 0.5, pos.1 as f64 + 1.2,
+                 pos.2 as f64 + 0.5],
+                [0.0, 0.25, 0.0], 10, 0);
+            self.broadcast(play_sound_packet(
+                "block.vault.eject_item",
+                (pos.0 as f32 + 0.5, pos.1 as f32 + 0.5,
+                 pos.2 as f32 + 0.5), 1.0, 1.0), None, Some(0));
         }
         if self.trial_spawners.is_empty() {
             return;
@@ -64271,13 +64461,44 @@ impl Game {
                 dimension,
             } => {
                 if count > 0 {
-                    self.spawn_item_entity(
-                        ItemStack::new(name, count, 0),
-                        position,
-                        velocity,
-                        pickup_delay,
-                        dimension,
-                    );
+                    // Purge markers from earlier ticks before
+                    // matching: a captured shulker break that
+                    // never saw its paired generic drop must
+                    // not swallow a later legitimate drop at
+                    // the same cell.
+                    if !self.pending_captured_block_drops
+                        .is_empty()
+                    {
+                        let tick = self.total_ticks;
+                        self.pending_captured_block_drops
+                            .retain(|m| m.0 == tick);
+                    }
+                    let cell = [
+                        position[0].floor() as i32,
+                        position[1].floor() as i32,
+                        position[2].floor() as i32,
+                    ];
+                    let captured = self
+                        .pending_captured_block_drops
+                        .iter()
+                        .position(|m| {
+                            m.0 == self.total_ticks
+                                && m.1 == dimension
+                                && m.2 == cell
+                                && m.3 == *name
+                        });
+                    if let Some(index) = captured {
+                        self.pending_captured_block_drops
+                            .remove(index);
+                    } else {
+                        self.spawn_item_entity(
+                            ItemStack::new(name, count, 0),
+                            position,
+                            velocity,
+                            pickup_delay,
+                            dimension,
+                        );
+                    }
                 }
             }
             EntityEvent::MobDropItem {

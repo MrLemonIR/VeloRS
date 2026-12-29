@@ -254,10 +254,10 @@
 //! shims -- they already consult the owner first. Vault
 //! eject queue now holds `RolledLoot` from
 //! `roll_vault_loot_rolled`; intent survives until drain,
-//! `tick_eject_rolled` is the drain to use, legacy tuple
-//! `tick_eject` kept only so the current server caller
-//! compiles unchanged (its one-line migration is the
-//! remaining intent-drop point). (3) `loot_table_for_
+//! `tick_eject_rolled` is the drain to use; server
+//! `tick_trial_spawners` now drains through containers'
+//! `vault_tick_eject_all`, and legacy tuple `tick_eject`
+//! is kept only for existing tests/API compatibility. (3) `loot_table_for_
 //! structure` accepts fine-grained subtype names
 //! (bastion treasure/bridge/hoglin, shipwreck treasure/
 //! map, underwater-ruin big, stronghold library/crossing,
@@ -4638,8 +4638,9 @@ const fn lt(name: &'static str,
 
 /// Typed roll outcome shared by chest fill, /loot and
 /// (since 2026-12-16) the vault eject queue; only the
-/// legacy tuple drains (`roll_vault_loot`,
-/// `VaultState::tick_eject`) still drop intent.
+/// legacy tuple drains (`roll_vault_loot` and the retained
+/// `VaultState::tick_eject` compatibility wrapper) still
+/// drop intent -- the server uses the rolled drain.
 /// Meta + enchant intent survive,
 /// and (Telegram 2060 fix) exploration-map / set-damage
 /// intent survives typed in `map` / `damage` instead of
@@ -5353,10 +5354,10 @@ fn roll_weighted<'a>(
 /// damage intent for any caller that still uses it.
 /// `VaultState` no longer does (2026-12-16): unlock fills
 /// the eject queue from [`roll_vault_loot_rolled`] and
-/// intent survives until drain; only the legacy
-/// `VaultState::tick_eject` tuple drain still drops it,
-/// pending the server caller migrating to
-/// `tick_eject_rolled` + `check_materialised`.
+/// intent survives until drain; the server drains through
+/// containers' `vault_tick_eject_all` (`tick_eject_rolled`
+/// + materialisation). The retained legacy
+/// `VaultState::tick_eject` tuple wrapper still drops it.
 pub fn roll_vault_loot(rng: &mut PyRandom, ominous: bool)
     -> Vec<LootStack>
 {
@@ -5369,9 +5370,10 @@ pub fn roll_vault_loot(rng: &mut PyRandom, ominous: bool)
 /// each stack keeps its `RolledLoot` materialisation
 /// checklist. `VaultState::try_unlock` consumes this
 /// (2026-12-16) and the queue preserves intent until
-/// drain; the remaining gap is the server drain still
-/// using legacy tuple `tick_eject` -- flagged, not
-/// vanilla, until it migrates to `tick_eject_rolled`.
+/// drain; the server drains through containers'
+/// `vault_tick_eject_all` (`tick_eject_rolled` +
+/// materialisation), so the legacy tuple path is no
+/// longer used in production.
 pub fn roll_vault_loot_rolled(
     rng: &mut PyRandom, ominous: bool,
 ) -> Vec<RolledLoot> {
@@ -5879,11 +5881,11 @@ pub struct VaultState {
     /// 2026-12-16; supervisor C2 structures fix list item
     /// 5): enchant/map/damage intent survives in the queue
     /// until drain instead of being tuple-ified away at
-    /// unlock. Server drain migrates one line to
-    /// `tick_eject_rolled` + `check_materialised`; the
-    /// legacy `tick_eject` tuple drain below is kept so
-    /// the current server caller compiles unchanged, and
-    /// it is the only remaining intent-drop point.
+    /// unlock. Server drain uses containers'
+    /// `vault_tick_eject_all` (`tick_eject_rolled` +
+    /// materialisation); the legacy `tick_eject` tuple
+    /// wrapper below is retained only for existing tests
+    /// and API compatibility.
     pub eject_queue: Vec<RolledLoot>,
     pub next_eject_tick: i64,
 }
@@ -5932,8 +5934,9 @@ impl VaultState {
     }
     /// Use a key on the vault. On `Unlocked` the caller
     /// consumes one key (not in creative), sets the block
-    /// state to unlocking, then drains `tick_eject` once per
-    /// second. Vaults are unmineable and drop nothing.
+    /// state to unlocking, then drains once per second via
+    /// `tick_eject_rolled` (containers `vault_tick_eject_all`).
+    /// Vaults are unmineable and drop nothing.
     pub fn try_unlock(&mut self, player: i64, held_key: &str,
                       has_trial_omen: bool, distance: f64,
                       now: i64, rng: &mut PyRandom) -> VaultUnlock
@@ -6006,10 +6009,10 @@ impl VaultState {
             now.saturating_add(VAULT_EJECT_INTERVAL_TICKS);
         Some(self.eject_queue.remove(0))
     }
-    /// Legacy tuple drain for the current server caller:
-    /// same timing/queue as `tick_eject_rolled`, but
-    /// tuple-ifies at drain, dropping intent there.
-    /// Migrate the caller, then delete this.
+    /// Legacy tuple drain compatibility wrapper (server no
+    /// longer calls it): same timing/queue as
+    /// `tick_eject_rolled`, but tuple-ifies at drain,
+    /// dropping intent there.
     pub fn tick_eject(&mut self, now: i64) -> Option<LootStack> {
         self.tick_eject_rolled(now).map(|r| r.stack())
     }

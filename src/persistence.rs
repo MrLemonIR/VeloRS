@@ -7895,10 +7895,11 @@ pub fn load_block_edits_nbt(
 // Deliberate deviations from the KV/TSV forms, all documented
 // at the field: unknown container kinds and `Some("")` optional
 // strings survive verbatim (TSV `parse_kind` collapses unknown
-// kinds to Chest and empty fields to None); `cook_input`, which
-// the TSV form drops, is kept; u32 fields ride as Long (full
-// range, like u64-as-Long above); dimension clamps 0..=2 like
-// every other NBT record here. Slot items reuse `ItemRecord`
+// kinds to Chest and empty fields to None); tracked cook and
+// campfire inputs ride NBT as `CookInput`/`CampfireInputs`
+// (TSV field 37 carries the same tracked inputs); u32 fields
+// ride as Long (full range, like u64-as-Long above); dimension
+// clamps 0..=2 like every other NBT record here. Slot items reuse `ItemRecord`
 // (a superset of `containers::Stack`: damage/enchants/custom
 // name ride along; the server conversion drops what `Stack`
 // cannot carry, exactly as it does for player side tables).
@@ -7961,9 +7962,14 @@ pub struct ContainerRecord {
     pub burn_ticks_total: u32,
     pub cook_progress: u32,
     pub cook_total: u32,
-    /// Furnace input currently cooking. The TSV form drops
-    /// this (a restart forgets a mid-cook swap); NBT keeps it.
+    /// Furnace input currently cooking (tracked owner of
+    /// `cook_progress`); NBT keeps it and TSV field 37
+    /// carries it too.
     pub cook_input: Option<String>,
+    /// Campfire cooking-input owner per slot (tracked owner of
+    /// `campfire_timers`); NBT keeps it and TSV field 37
+    /// carries it too.
+    pub campfire_inputs: [Option<String>; 4],
     pub xp_stored: f32,
     pub brew_ticks_left: u32,
     pub brew_fuel: u8,
@@ -8031,6 +8037,7 @@ impl Default for ContainerRecord {
             cook_progress: 0,
             cook_total: 200,
             cook_input: None,
+            campfire_inputs: [None, None, None, None],
             xp_stored: 0.0,
             brew_ticks_left: 0,
             brew_fuel: 0,
@@ -8247,7 +8254,8 @@ fn container_slots_from_nbt(
 const CONTAINER_NBT_KEYS: &[&str] = &[
     "DataVersion", "Kind", "Dimension", "Pos", "SlotCount",
     "Items", "CustomName", "Lock", "LootTable", "LootSource",
-    "LootProvenance", "CookInput", "BrewIngredient",
+    "LootProvenance", "CookInput", "CampfireInputs",
+    "BrewIngredient",
     "LootSeed", "LootFilled", "BurnTicksLeft",
     "BurnTicksTotal", "CookProgress", "CookTotal",
     "BrewTicksLeft", "TransferCooldown", "Page", "BookPages",
@@ -8289,6 +8297,17 @@ impl ContainerRecord {
             if let Some(v) = v {
                 put(k, nbt::Tag::string(&v));
             }
+        }
+        if self.campfire_inputs.iter().any(Option::is_some) {
+            put("CampfireInputs", nbt::Tag::List(
+                self.campfire_inputs.iter().enumerate()
+                    .filter_map(|(i, v)| v.as_ref().map(|s| {
+                        nbt::Tag::compound([
+                            ("Slot", nbt::Tag::Int(i as i32)),
+                            ("Input", nbt::Tag::string(s)),
+                        ])
+                    }))
+                    .collect()));
         }
         put("LootSeed", nbt::Tag::Long(self.loot_seed));
         put("LootFilled", nbt::Tag::Byte(i8::from(self.loot_filled)));
@@ -8414,6 +8433,27 @@ impl ContainerRecord {
                     (*v).clamp(0, i64::from(u32::MAX)) as u32;
             }
         }
+        let mut campfire_inputs: [Option<String>; 4] =
+            [None, None, None, None];
+        if let Some(list) = map.get_str("CampfireInputs")
+            .and_then(nbt::Tag::as_list)
+        {
+            for entry in list {
+                let Some(slot) = entry.get("Slot")
+                    .and_then(nbt::Tag::as_i64)
+                    .filter(|i| (0..4).contains(i))
+                else {
+                    continue;
+                };
+                let Some(input) = entry.get("Input")
+                    .and_then(nbt::Tag::as_string)
+                else {
+                    continue;
+                };
+                campfire_inputs[slot as usize] =
+                    Some(input.to_string());
+            }
+        }
         let mut extra = extra_from_nbt(map.get_str("velors:extra"));
         nbt_unknown_to_extra(map, CONTAINER_NBT_KEYS, &mut extra);
         Ok(ContainerRecord {
@@ -8489,6 +8529,7 @@ impl ContainerRecord {
                 .unwrap_or_default(),
             is_movable: bool_of("IsMovable", true),
             campfire_timers,
+            campfire_inputs,
             last_interacted_slot: i64_of("LastInteractedSlot")
                 .filter(|v| *v >= 0)
                 .map(|v| v as usize),
@@ -12740,6 +12781,10 @@ mod tests {
             disabled_slots: 0b101,
             is_movable: false,
             campfire_timers: [600, 0, u32::MAX, 1],
+            campfire_inputs: [
+                Some("minecraft:beef".into()), None, None,
+                Some("minecraft:cod".into()),
+            ],
             last_interacted_slot: Some(5),
             crafting_ticks: -1,
             crafter_triggered: true,
@@ -12780,6 +12825,12 @@ mod tests {
         assert!(errors.is_empty(), "{errors:?}");
         assert_eq!(back, expected);
         assert_eq!(back_ender, vec![ender]);
+        // CampfireInputs rides only when some slot is Some;
+        // an all-None record omits the key and defaults back.
+        assert!(expected[1].to_nbt().get("CampfireInputs").is_some());
+        assert!(expected[0].to_nbt().get("CampfireInputs").is_none());
+        assert_eq!(expected[0].campfire_inputs,
+            [None, None, None, None]);
 
         // Bad + duplicate entries: skipped/reported, last wins;
         // newer DataVersion is fatal.
