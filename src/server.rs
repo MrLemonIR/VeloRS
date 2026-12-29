@@ -5468,6 +5468,605 @@ struct Shared {
     _instance_lock: Option<persistence::InstanceLock>,
 }
 
+/// Who dealt a lethal (or recent) hit, resolved to the
+/// display name the vanilla death message carries.
+#[derive(Clone, Debug)]
+struct DeathAttacker {
+    name: String,
+    is_player: bool,
+    /// Custom name of the item in the attacker's main hand,
+    /// when it has one (the `.item` death-message variant).
+    item: Option<String>,
+}
+
+/// A vanilla death message: the Bedrock translation key the
+/// client renders from its own language file (chat Text
+/// type 2 + the death-screen DeathInfo packet), its
+/// parameters, and the plain English rendering for the
+/// plugin API / logs. `custom` is a plugin-supplied plain
+/// message that replaces the vanilla one verbatim.
+#[derive(Clone, Debug)]
+struct DeathMessage {
+    key: &'static str,
+    params: Vec<String>,
+    plain: String,
+    custom: bool,
+}
+
+impl DeathMessage {
+    fn vanilla(key: &'static str, params: Vec<String>) -> Self {
+        let plain = render_death_plain(key, &params);
+        Self { key, params, plain, custom: false }
+    }
+
+    fn custom(text: String) -> Self {
+        Self {
+            key: "death.attack.generic",
+            params: Vec::new(),
+            plain: text,
+            custom: true,
+        }
+    }
+}
+
+/// English template for a death translation key, matching
+/// the vanilla language file. Used only for the plain
+/// rendering (plugin API); clients render the key itself.
+fn death_template(key: &str) -> &'static str {
+    match key {
+        "death.attack.anvil" =>
+            "%1$s was squashed by a falling anvil",
+        "death.attack.arrow" => "%1$s was shot by %2$s",
+        "death.attack.arrow.item" =>
+            "%1$s was shot by %2$s using %3$s",
+        "death.attack.bullet" => "%1$s was sniped by %2$s",
+        "death.attack.cactus" => "%1$s was pricked to death",
+        "death.attack.cactus.player" =>
+            "%1$s walked into a cactus whilst trying to \
+             escape %2$s",
+        "death.attack.dehydration" =>
+            "%1$s died from dehydration",
+        "death.attack.drown" => "%1$s drowned",
+        "death.attack.drown.player" =>
+            "%1$s drowned whilst trying to escape %2$s",
+        "death.attack.explosion" => "%1$s blew up",
+        "death.attack.explosion.by.bed" =>
+            "%1$s was killed by [Intentional Game Design]",
+        "death.attack.explosion.player" =>
+            "%1$s was blown up by %2$s",
+        "death.attack.fall" => "%1$s hit the ground too hard",
+        "death.attack.fallingBlock" =>
+            "%1$s was squashed by a falling block",
+        "death.attack.fireball" =>
+            "%1$s was fireballed by %2$s",
+        "death.attack.fireball.item" =>
+            "%1$s was fireballed by %2$s using %3$s",
+        "death.attack.fireworks" =>
+            "%1$s went off with a bang",
+        "death.attack.flyIntoWall" =>
+            "%1$s experienced kinetic energy",
+        "death.attack.freeze" => "%1$s froze to death",
+        "death.attack.indirectMagic" =>
+            "%1$s was killed by %2$s using magic",
+        "death.attack.indirectMagic.item" =>
+            "%1$s was killed by %2$s using %3$s",
+        "death.attack.inFire" => "%1$s went up in flames",
+        "death.attack.inFire.player" =>
+            "%1$s walked into fire whilst fighting %2$s",
+        "death.attack.inWall" =>
+            "%1$s suffocated in a wall",
+        "death.attack.lava" => "%1$s tried to swim in lava",
+        "death.attack.lava.player" =>
+            "%1$s tried to swim in lava to escape %2$s",
+        "death.attack.lightningBolt" =>
+            "%1$s was struck by lightning",
+        "death.attack.maceSmash.player" =>
+            "%1$s was smashed by %2$s",
+        "death.attack.maceSmash.player.item" =>
+            "%1$s was smashed by %2$s with %3$s",
+        "death.attack.magic" => "%1$s was killed by magic",
+        "death.attack.magma" =>
+            "%1$s discovered the floor was lava",
+        "death.attack.magma.player" =>
+            "%1$s walked on danger zone due to %2$s",
+        "death.attack.mob" => "%1$s was slain by %2$s",
+        "death.attack.mob.item" =>
+            "%1$s was slain by %2$s using %3$s",
+        "death.attack.onFire" => "%1$s burned to death",
+        "death.attack.onFire.player" =>
+            "%1$s was burnt to a crisp whilst fighting %2$s",
+        "death.attack.outOfWorld" =>
+            "%1$s fell out of the world",
+        "death.attack.player" => "%1$s was slain by %2$s",
+        "death.attack.player.item" =>
+            "%1$s was slain by %2$s using %3$s",
+        "death.attack.sonicBoom" =>
+            "%1$s was obliterated by a sonically-charged \
+             shriek",
+        "death.attack.sonicBoom.player" =>
+            "%1$s was obliterated by a sonically-charged \
+             shriek whilst trying to escape %2$s",
+        "death.attack.spit" => "%1$s was spitballed by %2$s",
+        "death.attack.stalactite" =>
+            "%1$s was skewered by a falling stalactite",
+        "death.attack.stalagmite" =>
+            "%1$s was impaled on a stalagmite",
+        "death.attack.starve" => "%1$s starved to death",
+        "death.attack.sweetBerry" =>
+            "%1$s was poked to death by a sweet berry bush",
+        "death.attack.thorns" =>
+            "%1$s was killed trying to hurt %2$s",
+        "death.attack.thrown" => "%1$s was pummeled by %2$s",
+        "death.attack.thrown.item" =>
+            "%1$s was pummeled by %2$s using %3$s",
+        "death.attack.trident" =>
+            "%1$s was impaled to death by %2$s",
+        "death.attack.wither" => "%1$s withered away",
+        "death.fell.accident.generic" =>
+            "%1$s fell from a high place",
+        "death.fell.assist" =>
+            "%1$s was doomed to fall by %2$s",
+        "death.fell.assist.item" =>
+            "%1$s was doomed to fall by %2$s using %3$s",
+        "death.fell.killer" => "%1$s was doomed to fall",
+        _ => "%1$s died",
+    }
+}
+
+fn render_death_plain(key: &str, params: &[String]) -> String {
+    let mut out = death_template(key).to_string();
+    for (i, param) in params.iter().enumerate() {
+        out = out.replace(&format!("%{}$s", i + 1), param);
+    }
+    out
+}
+
+/// Build the vanilla death message for a lethal hit.
+/// `cause` is the internal damage cause, `amount` the
+/// pre-armor lethal amount (fall height class), `attacker`
+/// who dealt this hit, and `recent` the last entity that
+/// hurt the victim shortly before an environmental death
+/// (the `.player` / `death.fell.assist` variants). Cause
+/// names mirror the Bedrock damage taxonomy; unknown
+/// causes are mob short names (direct entity attacks).
+fn vanilla_death_message(
+    victim: &str,
+    cause: &str,
+    amount: f64,
+    attacker: Option<&DeathAttacker>,
+    recent: Option<&DeathAttacker>,
+) -> DeathMessage {
+    let v = || victim.to_string();
+    let with_attacker = |key: &'static str,
+                         item_key: &'static str,
+                         a: &DeathAttacker|
+     -> DeathMessage {
+        match &a.item {
+            Some(item) => DeathMessage::vanilla(
+                item_key,
+                vec![v(), a.name.clone(), item.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                key,
+                vec![v(), a.name.clone()],
+            ),
+        }
+    };
+    // Environmental death with a `.player` variant when a
+    // recent attacker drove the victim into it.
+    let environmental = |key: &'static str,
+                         player_key: Option<&'static str>|
+     -> DeathMessage {
+        match (player_key, recent) {
+            (Some(player_key), Some(a)) => DeathMessage::vanilla(
+                player_key,
+                vec![v(), a.name.clone()],
+            ),
+            _ => DeathMessage::vanilla(key, vec![v()]),
+        }
+    };
+    let cause = cause.strip_prefix("minecraft:").unwrap_or(cause);
+    match cause {
+        "fall" | "ender_pearl" => match recent {
+            Some(a) => with_attacker(
+                "death.fell.assist",
+                "death.fell.assist.item",
+                a,
+            ),
+            // A fall dealing more than 2 damage is a fall
+            // from a high place; a shorter lethal fall (or
+            // ender-pearl landing) hit the ground too hard.
+            None if amount > 2.0 && cause == "fall" => {
+                DeathMessage::vanilla(
+                    "death.fell.accident.generic",
+                    vec![v()],
+                )
+            }
+            None => DeathMessage::vanilla(
+                "death.attack.fall",
+                vec![v()],
+            ),
+        },
+        "drown" | "drowning" => environmental(
+            "death.attack.drown",
+            Some("death.attack.drown.player"),
+        ),
+        "fire" | "in_fire" | "campfire" | "soul_campfire" => {
+            environmental(
+                "death.attack.inFire",
+                Some("death.attack.inFire.player"),
+            )
+        }
+        "on_fire" | "fire_tick" | "temperature" => {
+            environmental(
+                "death.attack.onFire",
+                Some("death.attack.onFire.player"),
+            )
+        }
+        "lava" => environmental(
+            "death.attack.lava",
+            Some("death.attack.lava.player"),
+        ),
+        "magma" | "hot_floor" => environmental(
+            "death.attack.magma",
+            Some("death.attack.magma.player"),
+        ),
+        "suffocation" | "in_wall" => environmental(
+            "death.attack.inWall",
+            None,
+        ),
+        "void" | "out_of_world" => environmental(
+            "death.attack.outOfWorld",
+            None,
+        ),
+        "starve" | "starvation" => environmental(
+            "death.attack.starve",
+            None,
+        ),
+        // The Wither effect withers away; a wither skull's
+        // direct hit (attacker present) is a slaying.
+        "wither" | "wither_rose" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None => environmental("death.attack.wither", None),
+        },
+        "freeze" | "freezing" => {
+            environmental("death.attack.freeze", None)
+        }
+        "cactus" | "contact" => environmental(
+            "death.attack.cactus",
+            Some("death.attack.cactus.player"),
+        ),
+        "sweet_berry_bush" => environmental(
+            "death.attack.sweetBerry",
+            None,
+        ),
+        "explosion" | "blast" | "entity_explosion"
+        | "block_explosion" | "self_destruct" => match attacker
+        {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.explosion.player",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.explosion",
+                vec![v()],
+            ),
+        },
+        "bad_respawn_point" | "bed_explosion" => {
+            DeathMessage::vanilla(
+                "death.attack.explosion.by.bed",
+                vec![v()],
+            )
+        }
+        "fireworks" => environmental(
+            "death.attack.fireworks",
+            None,
+        ),
+        "lightning" | "lightning_bolt" => environmental(
+            "death.attack.lightningBolt",
+            None,
+        ),
+        "anvil" | "falling_anvil" => {
+            environmental("death.attack.anvil", None)
+        }
+        "falling_block" => {
+            environmental("death.attack.fallingBlock", None)
+        }
+        "stalactite" | "falling_stalactite" => {
+            environmental("death.attack.stalactite", None)
+        }
+        "stalagmite" => {
+            environmental("death.attack.stalagmite", None)
+        }
+        "fly_into_wall" | "kinetic" => {
+            environmental("death.attack.flyIntoWall", None)
+        }
+        "sonic_boom" | "warden_sonic" => environmental(
+            "death.attack.sonicBoom",
+            Some("death.attack.sonicBoom.player"),
+        ),
+        "magic" | "poison" | "fatal_poison"
+        | "indirect_magic" | "evocation_illager"
+        | "evoker_fangs" | "dragon_breath" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.indirectMagic",
+                "death.attack.indirectMagic.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.magic",
+                vec![v()],
+            ),
+        },
+        "thorns" => match attacker {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.thorns",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "arrow" | "projectile" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.arrow",
+                "death.attack.arrow.item",
+                a,
+            ),
+            // Dispenser / summoned arrow: slain by Arrow.
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![v(), "Arrow".to_string()],
+            ),
+        },
+        "trident" => match attacker {
+            Some(a) => DeathMessage::vanilla(
+                "death.attack.trident",
+                vec![v(), a.name.clone()],
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![v(), "Trident".to_string()],
+            ),
+        },
+        "fireball" | "small_fireball" | "wither_skull" => {
+            match attacker {
+                Some(a) => with_attacker(
+                    "death.attack.fireball",
+                    "death.attack.fireball.item",
+                    a,
+                ),
+                None => DeathMessage::vanilla(
+                    "death.attack.mob",
+                    vec![v(), "Small Fireball".to_string()],
+                ),
+            }
+        }
+        "shulker" | "llama" | "llama_spit" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![
+                    v(),
+                    if cause == "shulker" {
+                        "Shulker Bullet".to_string()
+                    } else {
+                        "Llama Spit".to_string()
+                    },
+                ],
+            ),
+        },
+        "snowball" | "egg" | "wind_charge" | "thrown" => {
+            match attacker {
+                Some(a) => with_attacker(
+                    "death.attack.thrown",
+                    "death.attack.thrown.item",
+                    a,
+                ),
+                None => DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                ),
+            }
+        }
+        "mace_smash" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.maceSmash.player",
+                "death.attack.maceSmash.player.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "player" | "player_attack" => match attacker {
+            Some(a) => with_attacker(
+                "death.attack.player",
+                "death.attack.player.item",
+                a,
+            ),
+            None => DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![v()],
+            ),
+        },
+        "none" | "plugin" | "generic" | "kill" | "suicide"
+        | "generic_kill" | "override" | "piston"
+        | "worldborder" | "outside_border" | "cramming"
+        | "dehydration" | "dry_out" => {
+            if cause == "dehydration" || cause == "dry_out" {
+                DeathMessage::vanilla(
+                    "death.attack.dehydration",
+                    vec![v()],
+                )
+            } else {
+                DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                )
+            }
+        }
+        // Direct entity attack: the cause is the mob's
+        // short name (or melee/entity_attack/ram_attack).
+        _ => match attacker {
+            Some(a) if a.is_player => with_attacker(
+                "death.attack.player",
+                "death.attack.player.item",
+                a,
+            ),
+            Some(a) => with_attacker(
+                "death.attack.mob",
+                "death.attack.mob.item",
+                a,
+            ),
+            None if matches!(
+                cause,
+                "melee" | "entity_attack" | "charging"
+                    | "ram_attack" | "mob_attack" | "plugin_ai"
+            ) =>
+            {
+                DeathMessage::vanilla(
+                    "death.attack.generic",
+                    vec![v()],
+                )
+            }
+            None => DeathMessage::vanilla(
+                "death.attack.mob",
+                vec![
+                    v(),
+                    entities::entity_display_name(cause),
+                ],
+            ),
+        },
+    }
+}
+
+/// Custom name (`display.Name`) of an item stack's LE-NBT,
+/// when present. Bounded walk of the root compound; any
+/// malformed shape reads as no custom name.
+fn stack_custom_name(stack: &ItemStack) -> Option<String> {
+    let nbt = stack.nbt.as_deref()?;
+    fn read_name(data: &[u8], pos: &mut usize) -> Option<String> {
+        let len = u16::from_le_bytes([
+            *data.get(*pos)?,
+            *data.get(*pos + 1)?,
+        ]) as usize;
+        *pos += 2;
+        let end = pos.checked_add(len)?;
+        let name =
+            std::str::from_utf8(data.get(*pos..end)?).ok()?;
+        *pos = end;
+        Some(name.to_string())
+    }
+    fn skip(
+        data: &[u8],
+        pos: &mut usize,
+        tag: u8,
+        depth: usize,
+    ) -> Option<()> {
+        if depth > 16 {
+            return None;
+        }
+        let take = |pos: &mut usize, n: usize| -> Option<()> {
+            *pos = pos.checked_add(n)?;
+            (data.len() >= *pos).then_some(())
+        };
+        match tag {
+            1 => take(pos, 1),
+            2 => take(pos, 2),
+            3 | 5 => take(pos, 4),
+            4 | 6 => take(pos, 8),
+            7 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()?)
+            }
+            8 => {
+                read_name(data, pos)?;
+                Some(())
+            }
+            9 => {
+                let elem = *data.get(*pos)?;
+                *pos += 1;
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                for _ in 0..usize::try_from(len).ok()? {
+                    skip(data, pos, elem, depth + 1)?;
+                }
+                Some(())
+            }
+            10 => loop {
+                let inner = *data.get(*pos)?;
+                *pos += 1;
+                if inner == 0 {
+                    return Some(());
+                }
+                read_name(data, pos)?;
+                skip(data, pos, inner, depth + 1)?;
+            },
+            11 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()? * 4)
+            }
+            12 => {
+                let len = i32::from_le_bytes(
+                    data.get(*pos..*pos + 4)?.try_into().ok()?,
+                );
+                take(pos, 4)?;
+                take(pos, usize::try_from(len).ok()? * 8)
+            }
+            _ => None,
+        }
+    }
+    let mut pos = 0usize;
+    if *nbt.get(pos)? != 10 {
+        return None;
+    }
+    pos += 1;
+    read_name(nbt, &mut pos)?;
+    loop {
+        let tag = *nbt.get(pos)?;
+        pos += 1;
+        if tag == 0 {
+            return None;
+        }
+        let name = read_name(nbt, &mut pos)?;
+        if name == "display" && tag == 10 {
+            loop {
+                let inner = *nbt.get(pos)?;
+                pos += 1;
+                if inner == 0 {
+                    return None;
+                }
+                let inner_name = read_name(nbt, &mut pos)?;
+                if inner_name == "Name" && inner == 8 {
+                    let custom = read_name(nbt, &mut pos)?;
+                    return (!custom.is_empty()).then_some(custom);
+                }
+                skip(nbt, &mut pos, inner, 0)?;
+            }
+        }
+        skip(nbt, &mut pos, tag, 0)?;
+    }
+}
+
 pub struct ServerHandle {
     pub local_addr: SocketAddr,
     /// Bound IPv6 socket (BDS `server-portv6`), when the
@@ -5668,6 +6267,24 @@ const PK_MODAL_FORM_REQUEST: u64 = 0x64;
 /// PlayerAction action id: respawn button on the death screen
 /// (gophertunnel protocol.PlayerActionRespawn). 072-respawn.
 const ACTION_RESPAWN: i64 = 7;
+/// Death-screen handshake watchdog: re-send the current
+/// Respawn leg (state 0, then state 1 after the button) this
+/// often while the player stays dead, at most
+/// `RESPAWN_RESYNC_MAX` times. The first copy can be
+/// discarded by a client still on a join/dimension loading
+/// screen (or dropped with a full outbound queue), which
+/// left no respawn button / a ghost player needing
+/// leave/join. Bounded so a player who deliberately stays
+/// on the death screen is not spammed forever.
+const RESPAWN_RESYNC_INTERVAL: Duration =
+    Duration::from_millis(2500);
+const RESPAWN_RESYNC_MAX: u8 = 6;
+/// Delayed post-respawn model refresh delay: long enough
+/// for the respawn loading screen to clear (the immediate
+/// PlayerList/PlayerSkin can be discarded on it), short
+/// enough that a modelless player recovers quickly.
+const MODEL_REFRESH_DELAY: Duration =
+    Duration::from_millis(2000);
 const PK_MODAL_FORM_RESPONSE: u64 = 0x65;
 
 fn modal_form_request_packet(form_id: u64, form_json: &str) -> Vec<u8> {
@@ -11112,6 +11729,16 @@ struct Game {
     /// `tick_attached_fireworks`, dropped with the session.
     attached_fireworks: HashMap<SocketAddr, Vec<(
         i64, velors_gameplay::fireworks::BedrockRocket)>>,
+    /// Last entity that hurt each player (name, tick), for
+    /// the vanilla `.player` / fell-assist death-message
+    /// variants when the lethal hit itself is
+    /// environmental. Dropped with the session.
+    recent_attacker: HashMap<SocketAddr, (DeathAttacker, u64)>,
+    /// Display names of just-removed mobs by runtime id, so
+    /// a creeper/TNT that removed itself before its blast
+    /// still names the explosion death message. Bounded;
+    /// entries are only read for same-tick attribution.
+    removed_mob_names: HashMap<i64, String>,
     /// Same-tick dedupe for the emit intercepts in
     /// `apply_entity_event` (ravager roar can fire from
     /// both the damage branch and the hostile decision
@@ -13356,6 +13983,8 @@ impl Game {
             use_start_tick: HashMap::new(),
             timed_hand: HashMap::new(),
             attached_fireworks: HashMap::new(),
+            recent_attacker: HashMap::new(),
+            removed_mob_names: HashMap::new(),
             emit_edge_gate: EmitEdgeGate::default(),
             player_session_gen: HashMap::new(),
             world_state_extra,
@@ -14766,20 +15395,11 @@ impl Game {
                             .or_else(|| action.get("amount"))
                             .and_then(|v| v.as_f64()).unwrap_or(20.0)
                             as f32;
-                        if let Some(player) = self.players.get_mut(&addr) {
-                            player.state.health =
-                                health.clamp(0.0, player.max_health());
-                            if player.state.health > 0.0 {
-                                player.dead = false;
-                            }
-                            player.sync_state();
-                            let packets = vec![
-                                set_health_packet(
-                                    player.state.health.ceil()),
-                                update_attributes_packet(&player.state),
-                            ];
-                            player.send_batch(packets);
-                        }
+                        // Raw health writes go through the
+                        // death/respawn funnel: 0 kills,
+                        // >0 on a corpse revives via the
+                        // handshake, never a ghost state.
+                        self.apply_set_health(addr, health);
                     }
                 }
                 "player.set_food" => {
@@ -15847,16 +16467,8 @@ impl Game {
                                         .or_else(|| action.get("value"))
                                         .and_then(|v| v.as_f64())
                                         .unwrap_or(20.0) as f32;
-                                    if let Some(p) =
-                                        self.players.get_mut(&addr)
-                                    {
-                                        p.state.health = health
-                                            .clamp(0.0, p.max_health());
-                                        p.sync_state();
-                                        let pkt = set_health_packet(
-                                            p.state.health.ceil());
-                                        p.send_packet(pkt);
-                                    }
+                                    self.apply_set_health(
+                                        addr, health);
                                 }
                                 "entity.set_name" => {
                                     log_line("[plugins] \
@@ -22316,18 +22928,26 @@ impl Game {
         );
     }
 
-    /// LevelSoundEvent to everyone spawned in the dimension,
-    /// acting player included (PocketMine addSound sends to
-    /// chunk viewers, breaker/placer among them). Extra data
-    /// carries the block runtime id for HIT/PLACE.
-    fn broadcast_level_sound(
+    /// LevelSoundEvent to everyone spawned in the same
+    /// world + dimension, acting player included
+    /// (PocketMine addSound sends to chunk viewers,
+    /// breaker/placer among them). Extra data carries the
+    /// block runtime id for HIT/PLACE; the per-session
+    /// translation maps it to a block the client knows.
+    /// World-scoped like `broadcast_level_event_in`: the
+    /// main-world `broadcast` sent extra-world digging /
+    /// placing sounds to main-world players instead of
+    /// the acting player.
+    fn broadcast_level_sound_in(
         &self,
+        world_name: &str,
         sound_type: u32,
         pos: (f32, f32, f32),
         extra_data: i32,
         dimension: i32,
     ) {
-        self.broadcast(
+        self.broadcast_in(
+            world_name,
             crate::animations::level_sound_event_packet(
                 sound_type, pos, extra_data, "", false),
             None,
@@ -32551,22 +33171,21 @@ impl Game {
             player.pending_open_inventory = true;
             return;
         }
-        if player.current_window_id.is_some()
-            && player.current_window_type == WINDOW_TYPE_INVENTORY
-        {
-            // Client asked to open while we think the inventory
-            // is already open: its close was lost/desynced.
-            // Resend ContainerOpen immediately instead of a
-            // close+ack round-trip that can stick and make
-            // this press do nothing.
-            let window_id = player.current_window_id.unwrap();
-            let pkt = container_open_packet(
-                window_id, WINDOW_TYPE_INVENTORY, player.runtime_id());
-            player.send_packet(pkt);
-            return;
-        }
         if player.current_window_id.is_some() {
-            // Close first; reopen after the close handshake acks.
+            // A window is already open server-side -- including
+            // the main inventory itself, whose client close may
+            // have been lost or never sent (screen closed
+            // locally). PocketMine's onClientOpenMainInventory
+            // always removes the current window first and
+            // defers the open until the client acks that close.
+            // Resending ContainerOpen with the SAME window id
+            // (the previous behaviour for the inventory case)
+            // is silently ignored by a client that already
+            // filed that id as open/closed, so every later
+            // press did nothing until relog. Close first, then
+            // reopen with a fresh id after the ack; the 1s
+            // close-ack timeout in tick_world force-opens if
+            // the ack never arrives.
             let window_id = player.current_window_id.take().unwrap();
             player.pending_close_window_id = Some(window_id);
             player.pending_close_since = self.total_ticks;
@@ -32617,13 +33236,23 @@ impl Game {
             let Some(player) = self.players.get_mut(&addr) else {
                 return;
             };
-            let window_id = if window_id == 0xFF {
-                player
-                    .pending_close_window_id
-                    .or(player.current_window_id)
-                    .unwrap_or(0)
-            } else {
-                window_id
+            // Ack the window actually being closed, not an
+            // arbitrary client-echoed id: 0xFF means the client
+            // rejected an open (PocketMine ContainerIds::NONE),
+            // and a mismatched id (e.g. 0, the permanent
+            // inventory-content window) echoed back in the ack
+            // tells the client to delete that window's
+            // container manager, after which the inventory
+            // screen will not reopen until relog. When no
+            // window is open/pending, echo the client's id
+            // (PocketMine always acks).
+            let window_id = match player
+                .pending_close_window_id
+                .or(player.current_window_id)
+            {
+                Some(open_id) => open_id,
+                None if window_id == 0xFF => 0,
+                None => window_id,
             };
             player.current_window_id = None;
             // Always ack (PocketMine), evacuate cursor/crafting, resync.
@@ -39638,7 +40267,10 @@ impl Game {
                         player.eating.is_some(),
                     UseKind::BowDraw
                     | UseKind::CrossbowCharge =>
-                        player.bow_draw_tick.is_some(),
+                        player.bow_draw_tick.is_some()
+                            || player.crossbow_loaded.is_some(),
+                    UseKind::TridentCharge =>
+                        player.trident_draw_tick.is_some(),
                     UseKind::ShieldBlock => player.blocking,
                     UseKind::Spyglass | UseKind::Brush
                     | UseKind::GoatHorn => true,
@@ -39711,7 +40343,9 @@ impl Game {
         // same-kind repeats returned above) starts now.
         self.use_start_tick.insert(addr, self.total_ticks);
         if let Some(p) = self.players.get(&addr) {
-            if p.bow_draw_tick.is_some() || p.eating.is_some() {
+            if p.bow_draw_tick.is_some() || p.eating.is_some()
+                || p.trident_draw_tick.is_some()
+            {
                 if let Some(hand) = Self::hand_identity(p) {
                     self.timed_hand.insert(addr, hand);
                 }
@@ -39777,8 +40411,12 @@ impl Game {
                     let Some(player) = self.players.get(&addr) else {
                         return;
                     };
-                    action == ACTION_CONTINUE_DESTROY_BLOCK
-                        && player.break_target == Some(pos)
+                    // PocketMine ignores START_BREAK and
+                    // CONTINUE_DESTROY_BLOCK alike for the
+                    // block already being destroyed; a
+                    // repeated START must not restart the
+                    // break (progress + fx/sound cadence).
+                    player.break_target == Some(pos)
                         && player.last_attacked_block == Some(pos)
                 };
                 if duplicate {
@@ -39945,8 +40583,11 @@ impl Game {
             player.break_face = face;
             player.break_block_name = Some(name.clone());
             player.break_block_runtime = Some(runtime);
-            player.break_progress = f64::from(initial_progress);
-            player.break_fx_ticks = 0;
+            if previous != Some(pos) {
+                player.break_progress =
+                    f64::from(initial_progress);
+                player.break_fx_ticks = 0;
+            }
             player.break_speed = speed;
         }
         if previous != Some(pos) {
@@ -40024,10 +40665,18 @@ impl Game {
             let changed = (speed - player.break_speed).abs() > 0.0001;
             player.break_speed = speed;
             player.break_progress += speed;
+            // PocketMine SurvivalBlockBreakHandler:
+            // `fxTicker++ % 5 == 0` -- punch particles +
+            // digging sound on the FIRST tick, then every
+            // 5. Incrementing first delayed the first hit
+            // sound to tick 5, so fast blocks (dirt/sand/
+            // leaves with a tool) broke with no digging
+            // sound at all.
+            let fx = player.break_fx_ticks;
             player.break_fx_ticks += 1;
             (
                 player.break_progress,
-                player.break_fx_ticks,
+                fx,
                 player.break_face,
                 changed,
             )
@@ -40049,7 +40698,8 @@ impl Game {
             // (LevelSoundEvent HIT, extra = block runtime)
             // alongside the punch particles every 5 ticks;
             // 2014 alone is silent on the client.
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::HIT,
                 centre,
                 runtime as i32,
@@ -40500,17 +41150,16 @@ impl Game {
 
     fn handle_use_item_data(&mut self, addr: SocketAddr, data: &UseItemData) {
         self.check_timed_use(addr);
-        // A queued held-button repeat after release must not
-        // re-arm a bow or switch the hotbar back to the old slot.
-        if data.action == 1 && data.trigger == TRIGGER_TYPE_SIMULATION_TICK {
-            if let Some(p) = self.players.get(&addr) {
-                if data.hotbar_slot != p.inv.selected_slot as i64
-                    || p.inv.held_item().is_some_and(|s| matches!(
-                        s.name.as_str(), "minecraft:bow" | "minecraft:crossbow"))
-                {
-                    return;
-                }
-            }
+        // Held-button repeats arrive as ClickAir +
+        // SimulationTick every tick. The first press
+        // (PlayerInput) already started the draw/eat/throw;
+        // repeats must not re-throw snowballs, cast+reel a
+        // fishing rod, re-arm a bow, or switch the hotbar
+        // back to the old slot after release.
+        if data.action == 1
+            && data.trigger == TRIGGER_TYPE_SIMULATION_TICK
+        {
+            return;
         }
         if (0..=8).contains(&data.hotbar_slot) {
             let current = self
@@ -44586,11 +45235,13 @@ impl Game {
     /// (`velors_world::entity_obstruction`, single owner),
     /// harmonized to Bedrock placement: the exact collision
     /// boxes of each placed cell/state are tested against a
-    /// snapshot of this dimension's players and mobs. The
-    /// placer and entities sharing its root vehicle are
-    /// excluded by the Velors core; spectators, removed or
-    /// dead entities, and non-building entities (items,
-    /// projectiles, paintings, ...) do not block. Living
+    /// snapshot of this world+dimension's players and mobs.
+    /// Nobody is excluded — not the placer, not a fellow
+    /// passenger, not the vehicle itself (vanilla placement
+    /// context): a block overlapping the placer's own hitbox
+    /// is refused instead of suffocating them. Spectators,
+    /// removed or dead entities, and non-building entities
+    /// (items, projectiles, paintings, ...) do not block. Living
     /// mobs, players, armor stands, boats, minecarts, primed
     /// TNT, falling blocks and end crystals block building
     /// (Velors `blocksBuilding`, classified by the module).
@@ -44602,10 +45253,6 @@ impl Game {
         dim: i32,
         cells: &[(BlockPos, &str, &[(String, StateValue)])],
     ) -> bool {
-        // Multiworld: route block access by the player's world.
-        let _world = self.world_for(addr);
-        let _world_name = self.players.get(&addr)
-            .map(|p| p.world.clone()).unwrap_or_default();
         use velors_core::geometry::{
             Aabb, Vec3 as HVec3,
         };
@@ -44621,7 +45268,6 @@ impl Game {
 
             fn obstruction_candidates(
                 &mut self,
-                _excluded: Option<EntityIdentity>,
                 _bounds: Aabb,
             ) -> Result<
                 Vec<ObstructionEntity>,
@@ -44650,21 +45296,20 @@ impl Game {
             )
         }
         let player_entity = |player: &Player| {
-            let identity =
-                EntityIdentity(player.runtime_id() as u64);
             ObstructionEntity {
-                identity,
-                root_vehicle: player
-                    .riding
-                    .map(|id| EntityIdentity(id as u64))
-                    .unwrap_or(identity),
+                identity:
+                    EntityIdentity(player.runtime_id() as u64),
                 bounds: bounds(
                     [
                         player.state.position.0 as f64,
                         player.state.position.1 as f64,
                         player.state.position.2 as f64,
                     ],
-                    entities::PLAYER_WIDTH,
+                    // The player's real hitbox width (pose/scale
+                    // dimensions), not the standing constant: a
+                    // scaled-up player must not place into the
+                    // part of their hitbox beyond 0.6 wide.
+                    player.collision_width(),
                     player.collision_height(),
                 ),
                 removed: !player.spawned,
@@ -44672,20 +45317,39 @@ impl Game {
                 blocks_building: !player.dead,
             }
         };
-        let Some(placer) = self.players.get(&addr)
-            .map(player_entity)
+        // Multiworld: only entities in the placer's own world
+        // obstruct. An empty world name is the main world (the
+        // `world_for` rule); mobs live in the main world only,
+        // so an extra-world placer is obstructed by that
+        // world's players alone, never by main-world mobs at
+        // the same coordinates.
+        let Some(placer_world) = self.players.get(&addr)
+            .map(|p| p.world.clone())
         else {
             return false;
+        };
+        let same_world = |name: &str| {
+            name == placer_world
+                || (name.is_empty()
+                    && self.is_main_world(&placer_world))
+                || (placer_world.is_empty()
+                    && self.is_main_world(name))
         };
         let mut candidates: Vec<ObstructionEntity> = self
             .players
             .values()
-            .filter(|player| player.dimension == dim)
+            .filter(|player| {
+                player.dimension == dim
+                    && same_world(&player.world)
+            })
             .map(player_entity)
             .collect();
         candidates.sort_by_key(|entity| entity.identity.0);
-        candidates.extend(
-            self.dims[dim_idx(dim)].mobs.iter().map(|mob| {
+        if placer_world.is_empty()
+            || self.is_main_world(&placer_world)
+        {
+            candidates.extend(
+                self.dims[dim_idx(dim)].mobs.iter().map(|mob| {
                 let (generic_width, generic_height) =
                     entities::generic_entity_size(&mob.short);
                 let (width, height) = match mob.def() {
@@ -44698,11 +45362,9 @@ impl Game {
                         generic_height * mob.scale,
                     ),
                 };
-                let identity =
-                    EntityIdentity(mob.runtime_id as u64);
                 ObstructionEntity {
-                    identity,
-                    root_vehicle: identity,
+                    identity:
+                        EntityIdentity(mob.runtime_id as u64),
                     bounds: bounds(
                         mob.position, width, height),
                     removed: mob.is_removable(),
@@ -44714,8 +45376,9 @@ impl Game {
                             entities::is_vehicle(&mob.short),
                         ),
                 }
-            }),
-        );
+                }),
+            );
+        }
         let mut world = Candidates(candidates);
         cells.iter().all(|(cell, name, states)| {
             let props = BlockStateProps::known(
@@ -44736,8 +45399,7 @@ impl Game {
                     cell.1 as f64,
                     cell.2 as f64,
                 ));
-            is_unobstructed(
-                &mut world, Some(&placer), &shape)
+            is_unobstructed(&mut world, &shape)
                 .unwrap_or(false)
         })
     }
@@ -45066,6 +45728,19 @@ impl Game {
                 self.resync_blocks(addr, pos);
                 return false;
             };
+            // Same entity-obstruction gate as generic placement:
+            // a substitute stack must not place its original block
+            // inside the placer (or any other entity) either. The
+            // representative state carries no placement states, so
+            // the shape query takes the block's default form.
+            if !self.placement_unobstructed(
+                addr,
+                dim,
+                &[(target, original.as_str(), &[])],
+            ) {
+                self.resync_blocks(addr, pos);
+                return false;
+            }
             let place_ev = self.fire_plugin_before(
                 "block.place", json!({
                     "player": self.plugin_player_json(addr),
@@ -45084,7 +45759,8 @@ impl Game {
                 return false;
             }
             self.set_block_broadcast_in(&world_name, &world, target, dim, &original, runtime);
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (target.0 as f32 + 0.5, target.1 as f32 + 0.5,
                  target.2 as f32 + 0.5),
@@ -45222,7 +45898,8 @@ impl Game {
             }
             self.set_block_broadcast_in(&world_name, &world, 
                 cell.pos, dim, cell.name, runtime);
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (cell.pos.0 as f32 + 0.5, cell.pos.1 as f32 + 0.5,
                  cell.pos.2 as f32 + 0.5),
@@ -45723,7 +46400,8 @@ impl Game {
             // PocketMine BlockPlaceSound (LevelSoundEvent
             // PLACE, extra = placed block runtime); an
             // UpdateBlock alone makes no sound.
-            self.broadcast_level_sound(
+            self.broadcast_level_sound_in(
+                &world_name,
                 crate::animations::sound_event::PLACE,
                 (target.0 as f32 + 0.5, target.1 as f32 + 0.5,
                  target.2 as f32 + 0.5),
@@ -46546,6 +47224,7 @@ impl Game {
                     d.amplifier,
                     inventory::items::potion_duration_ticks(&d, form))));
             self.consume_one_held(addr);
+            self.play_throw_sound(addr);
             let id = self.throw_projectile(addr, &name, 0.7, 0.0);
             let dim = self.players.get(&addr)
                 .map(|p| p.dimension).unwrap_or(0);
@@ -46558,11 +47237,18 @@ impl Game {
         }
         match name.as_str() {
             "minecraft:bow" | "minecraft:crossbow" => {
-                let has_arrow = self
-                    .players
-                    .get(&addr)
-                    .map(|p| p.inv.count_item("minecraft:arrow") > 0)
-                    .unwrap_or(false);
+                // Loaded crossbow: this press fires it
+                // (vanilla load-then-shoot, not shoot-on-release).
+                if name == "minecraft:crossbow"
+                    && self.players.get(&addr)
+                        .map(|p| p.crossbow_loaded.is_some())
+                        .unwrap_or(false)
+                {
+                    self.fire_loaded_crossbow(addr);
+                    return (true, true);
+                }
+                let has_arrow = self.pick_ammo(
+                    addr, name == "minecraft:crossbow").is_some();
                 if mode == 1 || has_arrow {
                     let already = self.players.get(&addr)
                         .map(|p| p.bow_draw_tick.is_some())
@@ -46590,160 +47276,26 @@ impl Game {
                     (false, false)
                 }
             }
-            // Velors item_abilities gate: trident_throw
-            // (local "minecraft:trident" arm deleted).
+            // Trident: press starts the charge; release
+            // (>=10t, release_item) throws / riptides.
             _ if inventory::items::item_can_perform(
                 &name, "trident_throw") => {
-                // Riptide needs water/rain (items::riptide_allowed);
-                // otherwise throw (loyalty approximated by drop).
-                let ench = self.players.get(&addr)
-                    .map(|p| p.inv.held_enchantments())
-                    .unwrap_or_default();
-                let riptide = inventory::gameplay::enchant_level(
-                    &ench, "riptide");
-                if riptide > 0 {
-                    let in_water = {
-                        let p = self.players.get(&addr).unwrap();
-                        let pos = p.state.position;
-                        world.block_name(
-                            pos.0.floor() as i32,
-                            pos.1.floor() as i32,
-                            pos.2.floor() as i32,
-                            p.dimension).contains("water")
-                            || self.weather != "clear"
-                    };
-                    if !inventory::items::riptide_allowed(
-                        riptide, in_water)
-                    {
-                        return (false, false);
+                let already = self.players.get(&addr)
+                    .map(|p| p.trident_draw_tick.is_some())
+                    .unwrap_or(false);
+                if !already {
+                    if let Some(p) = self.players.get_mut(&addr) {
+                        p.trident_draw_tick = Some(self.total_ticks);
                     }
-                    // Launch along look (riptide dash): Velors
-                    // `riptide_push` strength, added to current
-                    // velocity as `Entity.push` does. Corrupt
-                    // rotation launches nothing.
-                    let (pitch, yaw, cur_vel) = {
-                        let player =
-                            self.players.get(&addr).unwrap();
-                        (player.state.pitch, player.state.yaw,
-                         player.state.velocity)
-                    };
-                    let Some(push) =
-                        velors_world::view_direction::bedrock_riptide_push(
-                            pitch, yaw, riptide)
-                    else {
-                        return (false, false);
-                    };
-                    // Remaining-events lane: player.riptide
-                    // before (cancelled = no launch, trident
-                    // kept; velocity rewrite honoured).
-                    let mut velocity = (
-                        cur_vel.0 as f64 + push.x,
-                        cur_vel.1 as f64 + push.y,
-                        cur_vel.2 as f64 + push.z);
-                    if self.plugins.has_listeners(
-                        "player.riptide", "before")
-                    {
-                        let Some(ev) = self
-                            .fire_next_wave_before(
-                                "player.riptide", json!({
-                                    "player": self
-                                        .plugin_player_json(addr),
-                                    "item": name.clone(),
-                                    "velocity": {"x": velocity.0,
-                                        "y": velocity.1,
-                                        "z": velocity.2},
-                                }))
-                        else {
-                            return (true, false);
-                        };
-                        velocity = crate::plugins::
-                            event_outcome("player.riptide", &ev)
-                            .velocity_or("velocity", velocity);
-                    }
-                    let player = self.players.get_mut(&addr).unwrap();
-                    player.state.velocity = (
-                        velocity.0 as f32,
-                        velocity.1 as f32,
-                        velocity.2 as f32);
-                    let pkt = set_actor_motion_packet(
-                        player.runtime_id(), player.state.velocity);
-                    player.send_packet(pkt);
-                    // Riptide spin cue + SPIN_ATTACK pose
-                    // timer (cleared + re-broadcast after
-                    // duration::RIPTIDE_SPIN in the tick loop).
-                    if let Some(player) = self.players.get_mut(&addr) {
-                        player.riptide_spin_until = Some(
-                            self.total_ticks
-                                + crate::animations::duration::
-                                    RIPTIDE_SPIN);
-                    }
-                    if let Some(player) = self.players.get(&addr) {
-                        let (runtime, pos, dim) = (
-                            player.runtime_id(),
-                            player.state.position,
-                            player.dimension);
-                        self.send_cues(
-                            crate::animations::CueTrigger::
-                                RiptideSpin { level: riptide },
-                            runtime, pos, dim, Some(addr));
-                    }
-                    // BUGFIX #1: broadcast the SPIN_ATTACK pose
-                    // (bit 56) to seers now that it is set.
-                    self.broadcast_pose(addr);
-                    self.damage_held(addr, 1);
-                    self.fire_next_wave_after(
-                        "player.riptide", json!({
-                            "player": self
-                                .plugin_player_json(addr),
-                            "item": name.clone(),
-                            "velocity": {"x": velocity.0,
-                                "y": velocity.1,
-                                "z": velocity.2},
-                        }));
-                    return (true, true);
+                    self.begin_use(addr,
+                        crate::animations::UseKind::TridentCharge,
+                        false);
                 }
-                if mode != 1 {
-                    self.consume_one_held(addr);
-                }
-                let thrown_id = self.throw_projectile(
-                    addr, "minecraft:thrown_trident", 2.5,
-                    velors_gameplay::trident::BedrockTrident::THROW_DAMAGE);
-                // Velors trident loyalty from the held stack: the
-                // carried BedrockTrident returns to this player
-                // instead of dropping at the hit point.
-                let loyalty = inventory::gameplay::enchant_level(
-                    &ench, "loyalty");
-                let impaling = inventory::gameplay::enchant_level(
-                    &ench, "impaling");
-                let channeling = inventory::gameplay::enchant_level(
-                    &ench, "channeling");
-                if loyalty > 0 || impaling > 0 || channeling > 0 {
-                    for dim_state in self.dims.iter_mut() {
-                        if let Some(p) = dim_state.projectiles.iter_mut()
-                            .find(|p| p.runtime_id == thrown_id)
-                        {
-                            if let Some(t) = &mut p.trident {
-                                t.set_loyalty(loyalty);
-                                t.set_impaling(impaling);
-                                t.set_channeling(channeling);
-                            }
-                        }
-                    }
-                }
-                // BH-hooks: release cue (no held charge state
-                // exists server-side for trident yet).
-                if let Some(player) = self.players.get(&addr) {
-                    let (runtime, pos, dim) = (
-                        player.runtime_id(),
-                        player.state.position, player.dimension);
-                    self.send_cues(
-                        crate::animations::CueTrigger::TridentThrow,
-                        runtime, pos, dim, Some(addr));
-                }
-                (true, true)
+                (true, !already)
             }
             "minecraft:wind_charge" => {
                 self.consume_one_held(addr);
+                self.play_throw_sound(addr);
                 self.throw_projectile(
                     addr, "minecraft:wind_charge", 1.5, 0.0);
                 self.start_item_cooldown(
@@ -46895,6 +47447,7 @@ impl Game {
             }
             "minecraft:ender_pearl" | "minecraft:snowball" | "minecraft:egg" => {
                 self.consume_one_held(addr);
+                self.play_throw_sound(addr);
                 let kind = name.clone();
                 self.throw_projectile(addr, &kind, 1.5, 0.0);
                 // Only the pearl has a use cooldown (1s);
@@ -46906,6 +47459,7 @@ impl Game {
             }
             "minecraft:experience_bottle" => {
                 self.consume_one_held(addr);
+                self.play_throw_sound(addr);
                 self.throw_projectile(addr, "minecraft:xp_bottle", 0.7, 0.0);
                 (true, true)
             }
@@ -47334,17 +47888,31 @@ impl Game {
         speed: f64,
         damage: f64,
     ) -> i64 {
-        let (pos, look, dim, runtime) = {
+        let look = self.players.get(&addr)
+            .map(|p| p.look_vector()).unwrap_or((0.0, 0.0, 1.0));
+        self.throw_projectile_vel(addr, kind,
+            [look.0 * speed, look.1 * speed, look.2 * speed],
+            damage)
+    }
+
+    fn throw_projectile_vel(
+        &mut self,
+        addr: SocketAddr,
+        kind: &str,
+        velocity_in: [f64; 3],
+        damage: f64,
+    ) -> i64 {
+        let (pos, dim, runtime) = {
             let player = self.players.get(&addr).unwrap();
-            let look = player.look_vector();
             let p = player.state.position;
+            let norm = (velocity_in[0].powi(2)
+                + velocity_in[2].powi(2)).sqrt().max(1e-9);
             (
                 [
-                    p.0 as f64 + look.0 * 0.3,
+                    p.0 as f64 + velocity_in[0] / norm * 0.3,
                     p.1 as f64 + EYE_HEIGHT as f64 - 0.1,
-                    p.2 as f64 + look.2 * 0.3,
+                    p.2 as f64 + velocity_in[2] / norm * 0.3,
                 ],
-                look,
                 player.dimension,
                 player.runtime_id(),
             )
@@ -47354,8 +47922,7 @@ impl Game {
         // fishing checks 0, effect-attach finds nothing).
         // velocity / projectile_type rewrites honoured.
         let mut kind = kind.to_string();
-        let mut velocity = [look.0 * speed, look.1 * speed,
-                            look.2 * speed];
+        let mut velocity = velocity_in;
         if self.plugins.has_listeners(
             "entity.projectile_launch", "before")
         {
@@ -47457,7 +48024,9 @@ impl Game {
             return;
         };
         if let Some(p) = self.players.get_mut(&addr) {
-            let method = if p.bow_draw_tick.take().is_some() {
+            let method = if p.bow_draw_tick.take().is_some()
+                || p.trident_draw_tick.take().is_some()
+            {
                 USE_METHOD_SHOOT
             } else {
                 1 // Eat
@@ -47473,13 +48042,382 @@ impl Game {
     fn check_timed_use(&mut self, addr: SocketAddr) {
         let Some(hand) = self.timed_hand.get(&addr) else { return };
         let valid = self.players.get(&addr).is_some_and(|p| {
-            (p.bow_draw_tick.is_some() || p.eating.is_some())
+            (p.bow_draw_tick.is_some() || p.eating.is_some()
+                || p.trident_draw_tick.is_some())
                 && !p.dead && !p.is_spectator()
                 && Self::hand_identity(p).as_ref() == Some(hand)
         });
         if !valid {
             self.cancel_timed_use(addr);
         }
+    }
+
+
+
+    /// Trident release after >=10t charge: throw, or riptide
+    /// dash when enchanted and in water/rain.
+    fn release_trident(&mut self, addr: SocketAddr) {
+        let world = self.world_for(addr);
+        let (name, mode) = {
+            let Some(p) = self.players.get(&addr) else { return };
+            (p.held_name().unwrap_or_default(), p.state.gamemode)
+        };
+        if name != "minecraft:trident" {
+            self.end_use(addr);
+            return;
+        }
+        self.finish_use(addr);
+
+        // Riptide needs water/rain (items::riptide_allowed);
+        // otherwise throw (loyalty approximated by drop).
+        let ench = self.players.get(&addr)
+            .map(|p| p.inv.held_enchantments())
+            .unwrap_or_default();
+        let riptide = inventory::gameplay::enchant_level(
+            &ench, "riptide");
+        if riptide > 0 {
+            let in_water = {
+                let p = self.players.get(&addr).unwrap();
+                let pos = p.state.position;
+                world.block_name(
+                    pos.0.floor() as i32,
+                    pos.1.floor() as i32,
+                    pos.2.floor() as i32,
+                    p.dimension).contains("water")
+                    || self.weather != "clear"
+            };
+            if !inventory::items::riptide_allowed(
+                riptide, in_water)
+            {
+                return;
+            }
+            // Launch along look (riptide dash): Velors
+            // `riptide_push` strength, added to current
+            // velocity as `Entity.push` does. Corrupt
+            // rotation launches nothing.
+            let (pitch, yaw, cur_vel) = {
+                let player =
+                    self.players.get(&addr).unwrap();
+                (player.state.pitch, player.state.yaw,
+                 player.state.velocity)
+            };
+            let Some(push) =
+                velors_world::view_direction::bedrock_riptide_push(
+                    pitch, yaw, riptide)
+            else {
+                return;
+            };
+            // Remaining-events lane: player.riptide
+            // before (cancelled = no launch, trident
+            // kept; velocity rewrite honoured).
+            let mut velocity = (
+                cur_vel.0 as f64 + push.x,
+                cur_vel.1 as f64 + push.y,
+                cur_vel.2 as f64 + push.z);
+            if self.plugins.has_listeners(
+                "player.riptide", "before")
+            {
+                let Some(ev) = self
+                    .fire_next_wave_before(
+                        "player.riptide", json!({
+                            "player": self
+                                .plugin_player_json(addr),
+                            "item": name.clone(),
+                            "velocity": {"x": velocity.0,
+                                "y": velocity.1,
+                                "z": velocity.2},
+                        }))
+                else {
+                    return;
+                };
+                velocity = crate::plugins::
+                    event_outcome("player.riptide", &ev)
+                    .velocity_or("velocity", velocity);
+            }
+            let player = self.players.get_mut(&addr).unwrap();
+            player.state.velocity = (
+                velocity.0 as f32,
+                velocity.1 as f32,
+                velocity.2 as f32);
+            let pkt = set_actor_motion_packet(
+                player.runtime_id(), player.state.velocity);
+            player.send_packet(pkt);
+            // Riptide spin cue + SPIN_ATTACK pose
+            // timer (cleared + re-broadcast after
+            // duration::RIPTIDE_SPIN in the tick loop).
+            if let Some(player) = self.players.get_mut(&addr) {
+                player.riptide_spin_until = Some(
+                    self.total_ticks
+                        + crate::animations::duration::
+                            RIPTIDE_SPIN);
+            }
+            if let Some(player) = self.players.get(&addr) {
+                let (runtime, pos, dim) = (
+                    player.runtime_id(),
+                    player.state.position,
+                    player.dimension);
+                self.send_cues(
+                    crate::animations::CueTrigger::
+                        RiptideSpin { level: riptide },
+                    runtime, pos, dim, Some(addr));
+            }
+            // BUGFIX #1: broadcast the SPIN_ATTACK pose
+            // (bit 56) to seers now that it is set.
+            self.broadcast_pose(addr);
+            self.damage_held(addr, 1);
+            self.fire_next_wave_after(
+                "player.riptide", json!({
+                    "player": self
+                        .plugin_player_json(addr),
+                    "item": name.clone(),
+                    "velocity": {"x": velocity.0,
+                        "y": velocity.1,
+                        "z": velocity.2},
+                }));
+            return;
+        }
+        if mode != 1 {
+            self.consume_one_held(addr);
+        }
+        let thrown_id = self.throw_projectile(
+            addr, "minecraft:thrown_trident", 2.5,
+            velors_gameplay::trident::BedrockTrident::THROW_DAMAGE);
+        // Velors trident loyalty from the held stack: the
+        // carried BedrockTrident returns to this player
+        // instead of dropping at the hit point.
+        let loyalty = inventory::gameplay::enchant_level(
+            &ench, "loyalty");
+        let impaling = inventory::gameplay::enchant_level(
+            &ench, "impaling");
+        let channeling = inventory::gameplay::enchant_level(
+            &ench, "channeling");
+        if loyalty > 0 || impaling > 0 || channeling > 0 {
+            for dim_state in self.dims.iter_mut() {
+                if let Some(p) = dim_state.projectiles.iter_mut()
+                    .find(|p| p.runtime_id == thrown_id)
+                {
+                    if let Some(t) = &mut p.trident {
+                        t.set_loyalty(loyalty);
+                        t.set_impaling(impaling);
+                        t.set_channeling(channeling);
+                    }
+                }
+            }
+        }
+        // BH-hooks: release cue (no held charge state
+        // exists server-side for trident yet).
+        if let Some(player) = self.players.get(&addr) {
+            let (runtime, pos, dim) = (
+                player.runtime_id(),
+                player.state.position, player.dimension);
+            self.send_cues(
+                crate::animations::CueTrigger::TridentThrow,
+                runtime, pos, dim, Some(addr));
+        }
+        
+    }
+
+    /// Ammo a bow/crossbow would consume: offhand first,
+    /// then inventory order (vanilla). Crossbow also takes
+    /// firework rockets. Returns (name, meta).
+    fn pick_ammo(&self, addr: SocketAddr, crossbow: bool)
+        -> Option<(String, u32)>
+    {
+        let player = self.players.get(&addr)?;
+        let is_ammo = |n: &str| matches!(n,
+            "minecraft:arrow" | "minecraft:tipped_arrow"
+            | "minecraft:spectral_arrow")
+            || (crossbow && n == "minecraft:firework_rocket");
+        if let Some(s) = player.inv.offhand.first()
+            .and_then(|s| s.as_ref())
+            .filter(|s| is_ammo(&s.name) && s.count > 0)
+        {
+            return Some((s.name.clone(), s.meta));
+        }
+        player.inv.inventory.iter().flatten()
+            .find(|s| is_ammo(&s.name) && s.count > 0)
+            .map(|s| (s.name.clone(), s.meta))
+    }
+
+    /// Consume one ammo stack matching name+meta, offhand
+    /// first (the pick_ammo order). False = none found.
+    fn consume_ammo(&mut self, addr: SocketAddr,
+                    name: &str, meta: u32) -> bool {
+        let Some(player) = self.players.get_mut(&addr) else {
+            return false;
+        };
+        let take = |cell: &mut Option<crate::packets::ItemStack>| {
+            if let Some(s) = cell.as_mut() {
+                if s.name == name && s.meta == meta && s.count > 0 {
+                    s.count -= 1;
+                    if s.count <= 0 { *cell = None; }
+                    return true;
+                }
+            }
+            false
+        };
+        if let Some(cell) = player.inv.offhand.first_mut() {
+            if take(cell) {
+                self.sync_inventory(addr);
+                return true;
+            }
+        }
+        for cell in player.inv.inventory.iter_mut() {
+            if take(cell) {
+                self.sync_inventory(addr);
+                return true;
+            }
+        }
+        false
+    }
+
+    fn play_throw_sound(&mut self, addr: SocketAddr) {
+        if let Some((pos, dim)) = self.players.get(&addr)
+            .map(|p| (p.state.position, p.dimension))
+        {
+            let pitch = 0.9 + self.rng.f64() as f32 * 0.2;
+            self.broadcast(play_sound_packet(
+                "random.throw", pos, 0.5, pitch), None, Some(dim));
+        }
+        self.swing_arm(addr);
+    }
+
+    /// Fire a loaded crossbow (press while loaded): arrow
+    /// (multishot x3, piercing) or firework rocket.
+    fn fire_loaded_crossbow(&mut self, addr: SocketAddr) {
+        let Some((ammo, meta)) = self.players.get_mut(&addr)
+            .and_then(|p| p.crossbow_loaded.take())
+        else { return };
+        let ench = self.players.get(&addr)
+            .map(|p| p.inv.held_enchantments())
+            .unwrap_or_default();
+        let mode = self.players.get(&addr)
+            .map(|p| p.state.gamemode).unwrap_or(0);
+        if let Some(p) = self.players.get(&addr) {
+            if let Some(stack) = p.inv.held_item() {
+                p.send_packet(completed_using_item_packet(
+                    stack.numeric_id(), USE_METHOD_SHOOT));
+            }
+        }
+        self.finish_use(addr);
+        let look = self.players.get(&addr)
+            .map(|p| p.look_vector()).unwrap_or((0.0, 0.0, 1.0));
+        if ammo == "minecraft:firework_rocket" {
+            let id = self.throw_projectile_vel(addr,
+                "minecraft:firework_rocket",
+                [look.0 * 1.6, look.1 * 1.6, look.2 * 1.6], 0.0);
+            if id != 0 {
+                for dim_state in self.dims.iter_mut() {
+                    if let Some(proj) = dim_state.projectiles
+                        .iter_mut().find(|p| p.runtime_id == id)
+                    {
+                        let (r6, r7) = (proj.rng.randint(0, 5),
+                                        proj.rng.randint(0, 6));
+                        proj.firework = Some(
+                            velors_gameplay::fireworks::BedrockRocket::launched(
+                                1, true, 1, r6, r7));
+                    }
+                }
+            }
+        } else {
+            let multishot = inventory::gameplay::enchant_level(
+                &ench, "multishot") > 0;
+            let piercing = inventory::gameplay::enchant_level(
+                &ench, "piercing");
+            let offsets: &[f64] = if multishot {
+                &[0.0, -10.0, 10.0]
+            } else { &[0.0] };
+            for (i, off) in offsets.iter().enumerate() {
+                let rad = off.to_radians();
+                let (sin, cos) = (rad.sin(), rad.cos());
+                let dir = [look.0 * cos - look.2 * sin, look.1,
+                           look.0 * sin + look.2 * cos];
+                let dmg = 6.0 + self.rng.f64() * 5.0;
+                let id = self.throw_projectile_vel(addr,
+                    "minecraft:arrow",
+                    [dir[0] * 3.15, dir[1] * 3.15, dir[2] * 3.15],
+                    dmg);
+                if id == 0 { continue; }
+                for dim_state in self.dims.iter_mut() {
+                    if let Some(proj) = dim_state.projectiles
+                        .iter_mut().find(|p| p.runtime_id == id)
+                    {
+                        proj.arrow_item = ammo.clone();
+                        proj.piercing = piercing;
+                        if i > 0 || mode == 1 {
+                            proj.pickup =
+                                entities::ArrowPickup::CreativeOnly;
+                        }
+                        if ammo == "minecraft:tipped_arrow" {
+                            proj.effect = inventory::items::tipped_arrow_effect(
+                                meta.max(0) as u32)
+                                .and_then(|(d, ticks)| d.effect.map(|e| (
+                                    e.to_string(), d.amplifier, ticks)));
+                        }
+                    }
+                }
+            }
+        }
+        self.damage_held(addr, 1);
+        if let Some(player) = self.players.get(&addr) {
+            let (runtime, pos, dim) = (
+                player.runtime_id(), player.state.position,
+                player.dimension);
+            self.send_cues(
+                crate::animations::CueTrigger::CrossbowShoot,
+                runtime, pos, dim, Some(addr));
+        }
+    }
+
+    /// Mace smash side effects after a landed falling hit:
+    /// fall damage negated, Wind Burst launch, AoE
+    /// knockback, smash sound. No-op unless falling >1.5
+    /// with a mace held.
+    fn mace_smash(&mut self, addr: SocketAddr, dim: i32) {
+        let (fall, wind, pos, runtime) = {
+            let Some(p) = self.players.get(&addr) else { return };
+            if p.held_name().as_deref() != Some("minecraft:mace")
+                || p.state.on_ground || p.fall_distance <= 1.5
+            {
+                return;
+            }
+            (p.fall_distance as f64,
+             inventory::gameplay::enchant_level(
+                 &p.inv.held_enchantments(), "wind_burst"),
+             p.state.position, p.runtime_id())
+        };
+        // AoE knockback around the attacker (vanilla smash).
+        let radius = 2.5 + (fall / 4.0).min(2.5);
+        let centre = [pos.0 as f64, pos.1 as f64, pos.2 as f64];
+        for mob in self.dims[dim_idx(dim)].mobs.iter_mut() {
+            if mob.dead { continue; }
+            let d = [mob.position[0] - centre[0],
+                     mob.position[2] - centre[2]];
+            let dist = (d[0] * d[0] + d[1] * d[1]).sqrt();
+            if dist > 0.01 && dist <= radius
+                && (mob.position[1] - centre[1]).abs() <= 2.0
+            {
+                let scale = 0.7 * (1.0 - dist / (radius + 1.0));
+                mob.velocity[0] += d[0] / dist * scale;
+                mob.velocity[1] += 0.35;
+                mob.velocity[2] += d[1] / dist * scale;
+            }
+        }
+        if let Some(p) = self.players.get_mut(&addr) {
+            p.fall_distance = 0.0;
+            if wind > 0 {
+                p.state.velocity.1 =
+                    0.65 + 0.25 * wind as f32;
+                let pkt = set_actor_motion_packet(
+                    p.runtime_id(), p.state.velocity);
+                p.send_packet(pkt);
+            }
+        }
+        self.broadcast(play_sound_packet(
+            if wind > 0 { "item.mace.smash_air" }
+            else { "item.mace.smash_ground" },
+            pos, 1.0, 1.0), None, Some(dim));
+        let _ = runtime;
     }
 
     fn release_item(&mut self, addr: SocketAddr) {
@@ -47519,6 +48457,18 @@ impl Game {
             };
             (player.eating.clone(), player.bow_draw_tick)
         };
+        // Trident charge release: >=10 ticks throws (or
+        // riptide-dashes), early release cancels.
+        if let Some(since) = self.players.get_mut(&addr)
+            .and_then(|p| p.trident_draw_tick.take())
+        {
+            if self.total_ticks.saturating_sub(since) >= 10 {
+                self.release_trident(addr);
+            } else {
+                self.end_use(addr);
+            }
+            return;
+        }
         if eating.is_none() && bow_draw.is_none() {
             // BH-hooks: shield/spyglass/brush/horn release.
             // end_use broadcasts the cleared pose + UseStop;
@@ -47549,15 +48499,15 @@ impl Game {
             // durability can break the held weapon.
             let p = self.players.get_mut(&addr).unwrap();
             p.bow_draw_tick = None;
-            if let Some(stack) = p.inv.held_item().filter(|s|
+            let held_id = match p.inv.held_item().filter(|s|
                 matches!(s.name.as_str(), "minecraft:bow" | "minecraft:crossbow"))
             {
-                p.send_packet(completed_using_item_packet(
-                    stack.numeric_id(), USE_METHOD_SHOOT));
-            } else {
-                self.end_use(addr);
-                return;
-            }
+                Some(stack) => stack.numeric_id(),
+                None => {
+                    self.end_use(addr);
+                    return;
+                }
+            };
             let drawn = self.total_ticks.saturating_sub(drawn_since);
             let held = self.players.get(&addr)
                 .and_then(|p| p.held_name()).unwrap_or_default();
@@ -47574,9 +48524,40 @@ impl Game {
                     self.end_use(addr);
                     return; // not fully charged yet
                 }
+                // Fully charged release LOADS the crossbow
+                // (ammo consumed now); next press fires.
+                let mode = self.players.get(&addr)
+                    .map(|p| p.state.gamemode).unwrap_or(0);
+                let ammo = self.pick_ammo(addr, true)
+                    .unwrap_or_else(|| ("minecraft:arrow".into(), 0));
+                if mode != 1
+                    && !self.consume_ammo(addr, &ammo.0, ammo.1)
+                {
+                    self.end_use(addr);
+                    return;
+                }
+                if let Some(p) = self.players.get_mut(&addr) {
+                    p.crossbow_loaded = Some(ammo);
+                }
+                if let Some(entry) = self.use_pose.get_mut(&addr) {
+                    entry.0.apply_use(
+                        crate::animations::UseKind::CrossbowCharge,
+                        true);
+                    entry.2 = true;
+                }
+                self.broadcast_pose(addr);
+                return;
             } else if drawn < 3 {
+                if let Some(p) = self.players.get(&addr) {
+                    p.send_packet(completed_using_item_packet(
+                        held_id, USE_METHOD_SHOOT));
+                }
                 self.end_use(addr);
                 return;
+            }
+            if let Some(p) = self.players.get(&addr) {
+                p.send_packet(completed_using_item_packet(
+                    held_id, USE_METHOD_SHOOT));
             }
             let mut power = (drawn as f64 / 20.0).min(1.0);
             power = (power * power + power * 2.0) / 3.0;
@@ -47615,42 +48596,22 @@ impl Game {
             let infinity = inventory::gameplay::enchant_level(
                 &ench, "infinity") > 0 && !is_crossbow;
             let mode = self.players.get(&addr).unwrap().state.gamemode;
-            if mode != 1 && !infinity {
-                // consume one arrow
-                let consumed = {
-                    let player = self.players.get_mut(&addr).unwrap();
-                    let mut done = false;
-                    for i in 0..36 {
-                        if let Some(stack) = &mut player.inv.inventory[i] {
-                            if stack.name == "minecraft:arrow" {
-                                stack.count -= 1;
-                                if stack.count <= 0 {
-                                    player.inv.inventory[i] = None;
-                                } else {
-                                    stack.stack_id = new_stack_id();
-                                }
-                                done = true;
-                                break;
-                            }
-                        }
-                    }
-                    done
-                };
-                if !consumed {
-                    self.end_use(addr);
-                    return;
-                }
-                self.sync_inventory(addr);
+            // Picked ammo (offhand first; tipped/spectral
+            // preserved). Infinity spares plain arrows only.
+            let ammo = self.pick_ammo(addr, false)
+                .unwrap_or_else(|| ("minecraft:arrow".into(), 0));
+            if mode != 1
+                && !(infinity && ammo.0 == "minecraft:arrow")
+                && !self.consume_ammo(addr, &ammo.0, ammo.1)
+            {
+                self.end_use(addr);
+                return;
             }
             let power_ench = inventory::gameplay::enchant_level(
                 &ench, "power");
-            let dmg = if is_crossbow {
-                9.0
-            } else {
-                inventory::items::arrow_damage(
-                    power, power_ench, power >= 1.0)
-            };
-            let speed = if is_crossbow { 3.15 } else { 3.0 * power };
+            let dmg = inventory::items::arrow_damage(
+                power, power_ench, power >= 1.0);
+            let speed = 3.0 * power;
             let id = self.throw_projectile(
                 addr, "minecraft:arrow", speed, dmg);
             // Lane 36 pickup status: survival/adventure
@@ -47670,6 +48631,15 @@ impl Game {
                         proj.pickup =
                             entities::ArrowPickup::CreativeOnly;
                     }
+                    proj.arrow_item = ammo.0.clone();
+                    proj.punch = inventory::gameplay::enchant_level(
+                        &ench, "punch");
+                    if ammo.0 == "minecraft:tipped_arrow" {
+                        proj.effect = inventory::items::tipped_arrow_effect(
+                            ammo.1.max(0) as u32)
+                            .and_then(|(d, ticks)| d.effect.map(|e| (
+                                e.to_string(), d.amplifier, ticks)));
+                    }
                 }
             }
             // Flame: arrow ignites (effect slot carries fire ticks
@@ -47683,8 +48653,7 @@ impl Game {
                     .projectiles.iter_mut()
                     .find(|p| p.runtime_id == id)
                 {
-                    proj.effect = Some((
-                        "fire".to_string(), 0, 100));
+                    proj.fire_ticks = 100;
                 }
             }
             self.damage_held(addr, 1);
@@ -47704,11 +48673,7 @@ impl Game {
                     player.runtime_id(),
                     player.state.position, player.dimension);
                 self.send_cues(
-                    if is_crossbow {
-                        crate::animations::CueTrigger::CrossbowShoot
-                    } else {
-                        crate::animations::CueTrigger::BowShoot
-                    },
+                    crate::animations::CueTrigger::BowShoot,
                     runtime, pos, dim, Some(addr));
             }
         }
@@ -48537,6 +49502,61 @@ impl Game {
                     dim, Some(addr));
             }
             self.broadcast(remove_actor_packet(hook_id), None, Some(dim));
+            // Hooked entity: reel pulls it toward the player
+            // and wears the rod 2 (vanilla), no catch roll.
+            if let Some(hooked) = hook.hooked {
+                if let Some(player) = self.players.get(&addr) {
+                    let pp = player.state.position;
+                    let pull = |from: [f64; 3]| {
+                        let d = [pp.0 as f64 - from[0],
+                                 pp.1 as f64 - from[1],
+                                 pp.2 as f64 - from[2]];
+                        let dist = (d[0]*d[0] + d[1]*d[1]
+                            + d[2]*d[2]).sqrt().max(1.0);
+                        [(d[0] / dist * 0.4) as f32,
+                         (d[1] / dist * 0.4 + 0.25) as f32,
+                         (d[2] / dist * 0.4) as f32]
+                    };
+                    match hooked {
+                        entities::TargetRef::Mob(mid) => {
+                            if let Some(mob) = self.dims[idx]
+                                .find_mob_mut(mid)
+                            {
+                                let v = pull(mob.position);
+                                mob.velocity = [v[0] as f64,
+                                    v[1] as f64, v[2] as f64];
+                                let pkt = set_actor_motion_packet(
+                                    mid, (v[0], v[1], v[2]));
+                                self.broadcast(pkt, None, Some(dim));
+                            }
+                        }
+                        entities::TargetRef::Player(pid) => {
+                            if let Some(target) =
+                                self.addr_by_runtime(pid)
+                            {
+                                if target != addr {
+                                    if let Some(tp) =
+                                        self.players.get(&target)
+                                    {
+                                        let from = [tp.state.position.0 as f64,
+                                            tp.state.position.1 as f64,
+                                            tp.state.position.2 as f64];
+                                        let v = pull(from);
+                                        self.knockback_player(
+                                            target,
+                                            [from[0] - v[0] as f64,
+                                             from[1],
+                                             from[2] - v[2] as f64],
+                                            0.4, false);
+                                    }
+                                }
+                            }
+                        }
+                    }
+                }
+                self.damage_held(addr, 2);
+                return;
+            }
             // Vanilla catch: fish/junk/treasure pools with
             // Luck of the Sea, open-water treasure gate,
             // jungle pool, 1..=6 XP, rod damage only on a
@@ -48931,13 +49951,83 @@ impl Game {
 
     fn damage_player(&mut self, addr: SocketAddr, amount: f64,
                      cause: &str) -> f64 {
-        self.damage_player_from(addr, amount, cause, None)
+        self.damage_player_from(addr, amount, cause, None, None)
     }
 
-    /// Damage with attacker position for the shield arc (0.7.0).
+    /// Resolve who dealt a hit to the display name (and
+    /// named held item) the vanilla death message carries.
+    /// A mob that already removed itself (creeper/TNT
+    /// blast) resolves through `removed_mob_names`.
+    fn resolve_death_attacker(
+        &mut self,
+        attacker: Option<TargetRef>,
+    ) -> Option<DeathAttacker> {
+        match attacker? {
+            TargetRef::Player(id) => {
+                let addr = self.addr_by_runtime(id)?;
+                let player = self.players.get(&addr)?;
+                let held = player.inv.selected_slot % 9;
+                let item = player.inv.inventory[held]
+                    .as_ref()
+                    .and_then(stack_custom_name);
+                Some(DeathAttacker {
+                    name: player.username().to_string(),
+                    is_player: true,
+                    item,
+                })
+            }
+            TargetRef::Mob(id) => {
+                for dim in 0..3 {
+                    if let Some(mob) =
+                        self.dims[dim_idx(dim)].find_mob(id)
+                    {
+                        return Some(DeathAttacker {
+                            name: mob.display_name(),
+                            is_player: false,
+                            item: None,
+                        });
+                    }
+                }
+                self.removed_mob_names.get(&id).map(|name| {
+                    DeathAttacker {
+                        name: name.clone(),
+                        is_player: false,
+                        item: None,
+                    }
+                })
+            }
+        }
+    }
+
+    /// Damage with attacker position for the shield arc
+    /// (0.7.0) and attacker identity for the vanilla death
+    /// message attribution.
     fn damage_player_from(&mut self, addr: SocketAddr, amount: f64,
                           cause: &str,
-                          attacker_pos: Option<[f64; 3]>) -> f64 {
+                          attacker_pos: Option<[f64; 3]>,
+                          attacker: Option<TargetRef>) -> f64 {
+        self.damage_player_from_breach(addr, amount, cause,
+                                       attacker_pos, attacker, 0)
+    }
+
+    fn damage_player_from_breach(&mut self, addr: SocketAddr,
+                                 amount: f64, cause: &str,
+                                 attacker_pos: Option<[f64; 3]>,
+                                 attacker: Option<TargetRef>,
+                                 breach: i32) -> f64 {
+        let lethal_amount = amount;
+        let death_attacker =
+            self.resolve_death_attacker(attacker);
+        // Recent attacker BEFORE this hit, for the
+        // environmental `.player` variants; a hit older
+        // than 5 s no longer counts (combat-tracker reset).
+        let recent_attacker = self
+            .recent_attacker
+            .get(&addr)
+            .filter(|(_, tick)| {
+                self.total_ticks.saturating_sub(*tick) <= 100
+            })
+            .map(|(a, _)| a.clone());
         // Gameplay damage toggles (config + matching gamerule).
         let cfg = self.config();
         let blocked = match cause {
@@ -49067,6 +50157,10 @@ impl Game {
                     inventory::gameplay::damage_after_armor(
                         amount, 0, 0.0, 0, resistance)
                 }
+                _ if breach > 0 => player.inv
+                    .damage_after_armor_breach(
+                        amount, resistance,
+                        inventory::items::breach_armor_factor(breach)),
                 _ => player.inv.damage_after_armor(
                     amount, cause, resistance),
             };
@@ -49255,35 +50349,95 @@ impl Game {
         } else {
             dead
         };
+        if dealt > 0.0 {
+            if let Some(a) = &death_attacker {
+                self.recent_attacker.insert(
+                    addr,
+                    (a.clone(), self.total_ticks),
+                );
+            }
+        }
         if dead {
             let username = self
                 .players
                 .get(&addr)
                 .map(|p| p.username().to_string())
                 .unwrap_or_default();
-            let message = if cause.is_empty() {
-                format!("{} died", username)
-            } else {
-                format!("{} died ({})", username, cause)
-            };
-            let message = if self.config().show_death_messages
-                && self.gamerule_bool("showdeathmessages", true) {
-                Some(message)
-            } else {
-                None
-            };
-            self.kill_player(addr, message);
+            let message = vanilla_death_message(
+                &username,
+                cause,
+                lethal_amount,
+                death_attacker.as_ref(),
+                recent_attacker.as_ref(),
+            );
+            let killer = death_attacker
+                .as_ref()
+                .map(|a| a.name.clone());
+            self.kill_player(
+                addr,
+                message,
+                cause,
+                killer.as_deref(),
+            );
         }
         dealt
     }
 
-    fn kill_player(&mut self, addr: SocketAddr, message: Option<String>) {
-        // 072-plugin player.death before (cancellable)
+    /// Death with no specific cause (raw health write to
+    /// 0, health<=0 ghost self-heal): vanilla generic
+    /// message through the same kill path.
+    fn kill_player_generic(&mut self, addr: SocketAddr) {
+        let username = self.players.get(&addr)
+            .map(|p| p.username().to_string())
+            .unwrap_or_default();
+        self.kill_player(
+            addr,
+            DeathMessage::vanilla(
+                "death.attack.generic",
+                vec![username],
+            ),
+            "generic",
+            None,
+        );
+    }
+
+    fn kill_player(
+        &mut self,
+        addr: SocketAddr,
+        mut message: DeathMessage,
+        cause: &str,
+        killer: Option<&str>,
+    ) {
+        // Already dead: a second kill (command, plugin,
+        // duplicate damage verdict) must not re-drop
+        // inventory/XP, re-fire death events or clear the
+        // cached respawn target. It is a death-screen
+        // resync instead: the client may have discarded the
+        // first Respawn state 0 on a loading screen.
+        if self.players.get(&addr).map(|p| p.dead)
+            .unwrap_or(false)
+        {
+            self.send_death_screen(addr);
+            return;
+        }
+        // 072-plugin player.death before (cancellable;
+        // death_message rewrite replaces the vanilla
+        // message with a plain custom one)
         if self.plugins.has_listeners("player.death", "before") {
             let ev = self.fire_plugin_before("player.death", json!({
                 "player": self.plugin_player_json(addr),
-                "message": message,
+                "message": message.plain,
+                "death_message": message.plain,
+                "cause": cause,
+                "killer": killer,
             }));
+            if let Some(custom) = ev
+                .get("death_message")
+                .and_then(|m| m.as_str())
+                .filter(|m| !m.is_empty() && *m != message.plain)
+            {
+                message = DeathMessage::custom(custom.to_string());
+            }
             if ev.get("cancelled").and_then(|c| c.as_bool())
                 .unwrap_or(false)
             {
@@ -49419,7 +50573,7 @@ impl Game {
             player.fire_ticks = 0;
         }
         self.close_current_window(addr);
-        let (mut drops, dim, pos, username, mut xp_drop) = {
+        let (mut drops, dim, pos, _username, mut xp_drop) = {
             let Some(player) = self.players.get_mut(&addr) else {
                 return;
             };
@@ -49441,6 +50595,14 @@ impl Game {
             player.state.health = 0.0;
             player.dead = true;
             player.pending_respawn = None;
+            // Arm the death-screen watchdog: if this batch
+            // lands on a loading screen and is discarded,
+            // state 0 is re-sent until the button click
+            // (bounded, see RESPAWN_RESYNC_MAX).
+            player.respawn_ready_sent = false;
+            player.respawn_resyncs_left = RESPAWN_RESYNC_MAX;
+            player.respawn_resync_at =
+                Some(Instant::now() + RESPAWN_RESYNC_INTERVAL);
             player.sync_state();
             let packets = vec![
                 set_health_packet(0.0),
@@ -49456,6 +50618,19 @@ impl Game {
                 xp_drop,
             )
         };
+        // Death screen: DeathInfo carries the vanilla
+        // translation key + parameters (or the plugin's
+        // plain custom message) to the victim. Always sent;
+        // showdeathmessages only gates the chat broadcast.
+        self.recent_attacker.remove(&addr);
+        if let Some(player) = self.players.get(&addr) {
+            let pkt = if message.custom {
+                death_info_packet(&message.plain, &[])
+            } else {
+                death_info_packet(message.key, &message.params)
+            };
+            player.send_packet(pkt);
+        }
         if let Some(rewritten) = death_drops_rewrite {
             drops = rewritten.into_iter()
                 .map(|(name, count)| {
@@ -49500,13 +50675,14 @@ impl Game {
                 dim,
             );
         }
-        let death_message =
-            message.unwrap_or_else(|| format!("{} died", username));
+        let death_message = message.plain.clone();
         // Plugin events: player.death + entity.death (after).
         let death_data = json!({
             "player": self.plugin_player_json(addr),
             "entity": self.plugin_player_json(addr),
             "is_player": true,
+            "cause": cause,
+            "killer": killer,
             "death_message": death_message,
             "drops": final_drops_json,
             "xp_drop": xp_drop,
@@ -49517,18 +50693,258 @@ impl Game {
         self.fire_plugin_after("player.death", death_data.clone());
         self.fire_plugin_after("entity.death", death_data);
         // showdeathmessages gates the chat broadcast (config
-        // is a veto, as documented). `message` is None for
-        // /kill and when the rule is off; the rule is checked
-        // here so /kill defaults obey it too.
+        // is a veto, as documented); the death screen above
+        // is not gated. Vanilla chat carries the translation
+        // key + parameters so every client renders it in
+        // its own language; a plugin custom message is
+        // plain text.
         if self.config().show_death_messages
             && self.gamerule_bool("showdeathmessages", true)
         {
-            self.broadcast(text_packet(&death_message, None), None, None);
+            let pkt = if message.custom {
+                text_packet(&message.plain, None)
+            } else {
+                translation_text_packet(
+                    message.key,
+                    &message.params,
+                )
+            };
+            self.broadcast(pkt, None, None);
         }
         // doimmediaterespawn: skip the death screen and complete the
         // respawn now (worst-case fallback: hardcore -> spectator).
         if self.gamerule_bool("doimmediaterespawn", false) {
             self.auto_respawn(addr);
+        }
+    }
+
+    /// (Re-)send the death screen leg: health 0 + attributes
+    /// + Respawn state 0 (searching). Used by the watchdog
+    /// and by a duplicate kill; re-arms the bounded resync
+    /// schedule so a discarded copy is retried, then stops.
+    fn send_death_screen(&mut self, addr: SocketAddr) {
+        if let Some(player) = self.players.get_mut(&addr) {
+            if !player.dead {
+                return;
+            }
+            player.respawn_ready_sent = false;
+            if player.respawn_resyncs_left == 0 {
+                player.respawn_resyncs_left =
+                    RESPAWN_RESYNC_MAX;
+            }
+            player.respawn_resync_at =
+                Some(Instant::now() + RESPAWN_RESYNC_INTERVAL);
+            player.sync_state();
+            let packets = vec![
+                set_health_packet(0.0),
+                update_attributes_packet(&player.state),
+                respawn_packet(&player.state, 0),
+            ];
+            player.send_batch(packets);
+        }
+    }
+
+    /// Death-screen handshake watchdog + delayed model
+    /// refresh, driven from `tick_sessions`. While dead and
+    /// spawned, re-send whichever Respawn leg the client is
+    /// waiting on (state 0 before the button, state 1 after
+    /// it) until the handshake advances, bounded by
+    /// `RESPAWN_RESYNC_MAX`. After a completed respawn,
+    /// re-send the model/skin refresh once the loading
+    /// screen has had time to clear.
+    fn tick_respawn_watchdog(&mut self) {
+        let now = Instant::now();
+        let due: Vec<SocketAddr> = self.players.values()
+            .filter(|p| {
+                (p.dead && p.spawned
+                    && p.respawn_resyncs_left > 0
+                    && p.respawn_resync_at
+                        .map(|t| t <= now).unwrap_or(false))
+                    || (!p.dead
+                        && p.model_refresh_at
+                            .map(|t| t <= now)
+                            .unwrap_or(false))
+            })
+            .map(|p| p.addr)
+            .collect();
+        for addr in due {
+            let (dead, ready_sent, refresh_due) =
+                match self.players.get(&addr) {
+                    Some(p) => (
+                        p.dead,
+                        p.respawn_ready_sent,
+                        !p.dead && p.model_refresh_at
+                            .map(|t| t <= now)
+                            .unwrap_or(false),
+                    ),
+                    None => continue,
+                };
+            if refresh_due {
+                if let Some(player) =
+                    self.players.get_mut(&addr)
+                {
+                    player.model_refresh_at = None;
+                }
+                self.send_model_refresh(addr);
+                continue;
+            }
+            if !dead {
+                continue;
+            }
+            if let Some(player) = self.players.get_mut(&addr) {
+                player.respawn_resyncs_left =
+                    player.respawn_resyncs_left
+                        .saturating_sub(1);
+                player.respawn_resync_at =
+                    (player.respawn_resyncs_left > 0).then(
+                        || now + RESPAWN_RESYNC_INTERVAL);
+            }
+            if ready_sent {
+                // Button was clicked but the client's
+                // state-2 answer never arrived (discarded
+                // state 1): offer readiness again at the
+                // same cached target.
+                if let Some((spawn, _)) =
+                    self.respawn_target(addr)
+                {
+                    if let Some(player) =
+                        self.players.get(&addr)
+                    {
+                        let runtime = player.runtime_id();
+                        player.send_packet(respawn_raw(
+                            spawn, 1, runtime));
+                    }
+                }
+            } else if let Some(player) =
+                self.players.get_mut(&addr)
+            {
+                player.sync_state();
+                let packets = vec![
+                    set_health_packet(0.0),
+                    update_attributes_packet(&player.state),
+                    respawn_packet(&player.state, 0),
+                ];
+                player.send_batch(packets);
+            }
+        }
+    }
+
+    /// Full model/skin refresh for self and every seer in
+    /// the player's dimension/world: PlayerList ADD +
+    /// PlayerSkin to self (plus abilities/actor-data
+    /// resync), PlayerList ADD + AddPlayer + PlayerSkin +
+    /// SetActorData to seers. Idempotent; sent immediately
+    /// on respawn and again after `MODEL_REFRESH_DELAY`,
+    /// because the first copy can land on the respawn
+    /// loading screen and be discarded, leaving the player
+    /// modelless/invisible until leave/join.
+    fn send_model_refresh(&mut self, addr: SocketAddr) {
+        let (self_packets, seer_packets, dimension, world) = {
+            let Some(player) = self.players.get_mut(&addr)
+            else {
+                return;
+            };
+            if player.dead || !player.spawned {
+                return;
+            }
+            player.sync_state();
+            (
+                vec![
+                    player_list_packet(&player.state),
+                    player_skin_packet(&player.state),
+                    update_abilities_packet_with(
+                        player.runtime_id(),
+                        &player.abilities()),
+                    set_actor_data_packet(&player.state),
+                ],
+                vec![
+                    player_list_packet(&player.state),
+                    add_player_packet(&player.state),
+                    player_skin_packet(&player.state),
+                    set_actor_data_packet(&player.state),
+                ],
+                player.dimension,
+                player.world.clone(),
+            )
+        };
+        if let Some(player) = self.players.get(&addr) {
+            player.send_batch(self_packets);
+        }
+        let seers: Vec<SocketAddr> = self.players.values()
+            .filter(|p| {
+                p.addr != addr && p.initialized
+                    && p.dimension == dimension
+                    && p.world == world
+            })
+            .map(|p| p.addr)
+            .collect();
+        for seer in seers {
+            if let Some(other) = self.players.get(&seer) {
+                other.send_batch(seer_packets.clone());
+            }
+        }
+    }
+
+    /// Single owner for raw health writes (command
+    /// `/data ... Health`, plugin `player.set_health` /
+    /// `entity.set_health`): health <= 0 is a death, not a
+    /// ghost state, and health > 0 on a corpse is a revive
+    /// request that must run the respawn handshake instead
+    /// of silently clearing `dead` while the client stays
+    /// on the death screen with a dead button.
+    fn apply_set_health(&mut self, addr: SocketAddr, health: f32) {
+        let Some((dead, spawned, max_health)) =
+            self.players.get(&addr)
+                .map(|p| (p.dead, p.spawned, p.max_health()))
+        else {
+            return;
+        };
+        if health <= 0.0 {
+            if dead {
+                self.send_death_screen(addr);
+            } else if spawned {
+                self.kill_player_generic(addr);
+            } else if let Some(player) =
+                self.players.get_mut(&addr)
+            {
+                // Not in the world yet: record the value;
+                // the join/dead-save path respawns them.
+                player.state.health = 0.0;
+                player.sync_state();
+            }
+            return;
+        }
+        if dead {
+            // Revive through the handshake: offer
+            // ready-to-spawn; the client's state-2 answer
+            // completes the normal respawn (full vitals,
+            // teleport, model refresh). The watchdog
+            // re-offers state 1 if this copy is discarded.
+            if let Some(player) = self.players.get_mut(&addr) {
+                player.respawn_ready_sent = true;
+                player.respawn_resyncs_left =
+                    RESPAWN_RESYNC_MAX;
+                player.respawn_resync_at = Some(
+                    Instant::now() + RESPAWN_RESYNC_INTERVAL);
+            }
+            if let Some((spawn, _)) = self.respawn_target(addr) {
+                if let Some(player) = self.players.get(&addr) {
+                    let runtime = player.runtime_id();
+                    player.send_packet(respawn_raw(
+                        spawn, 1, runtime));
+                }
+            }
+            return;
+        }
+        if let Some(player) = self.players.get_mut(&addr) {
+            player.state.health =
+                health.clamp(0.0, max_health);
+            player.sync_state();
+            let packets = vec![
+                set_health_packet(player.state.health.ceil()),
+                update_attributes_packet(&player.state),
+            ];
+            player.send_batch(packets);
         }
     }
 
@@ -49685,13 +51101,29 @@ impl Game {
             return;
         };
         if !player.dead {
-            return;
+            // Self-heal a health<=0 ghost (a raw health
+            // write that bypassed kill_player before the
+            // apply_set_health funnel): the client is on
+            // the death screen clicking Respawn, so run
+            // the death properly, then answer readiness.
+            if player.spawned && player.state.health <= 0.0 {
+                self.kill_player_generic(addr);
+            } else {
+                return;
+            }
         }
         let Some((spawn, _spawn_dim)) = self.respawn_target(addr)
         else {
             return;
         };
-        if let Some(player) = self.players.get(&addr) {
+        if let Some(player) = self.players.get_mut(&addr) {
+            // Watchdog now guards the state-1 leg: if the
+            // client's state-2 answer never arrives, the
+            // readiness offer is repeated (bounded).
+            player.respawn_ready_sent = true;
+            player.respawn_resyncs_left = RESPAWN_RESYNC_MAX;
+            player.respawn_resync_at =
+                Some(Instant::now() + RESPAWN_RESYNC_INTERVAL);
             let runtime = player.runtime_id();
             player.send_packet(respawn_raw(spawn, 1, runtime));
         }
@@ -49704,6 +51136,17 @@ impl Game {
         // while actually dead (duplicate acks are no-ops).
         if !matches!(payload.get(12), Some(&1) | Some(&2)) {
             return;
+        }
+        // Self-heal a health<=0 ghost (see
+        // handle_respawn_action): the client already
+        // clicked through, so register the death and let
+        // this same state-2 complete the respawn.
+        if self.players.get(&addr)
+            .map(|p| !p.dead && p.spawned
+                && p.state.health <= 0.0)
+            .unwrap_or(false)
+        {
+            self.kill_player_generic(addr);
         }
         // Single respawn-target selection (duplicate inline
         // spawnpoint/world-spawn choice deleted): same target
@@ -49734,6 +51177,12 @@ impl Game {
                     "dimension": spawn_dim,
                 }))
             else {
+                // Cancelled = stay dead, but the client
+                // already left the death screen by sending
+                // state 2: put the death screen (and its
+                // respawn button) back instead of stranding
+                // a ghost with no way to retry.
+                self.send_death_screen(addr);
                 return;
             };
             let out = crate::plugins::event_outcome(
@@ -49798,11 +51247,22 @@ impl Game {
             }
             player.dead = false;
             player.pending_respawn = None;
+            // Handshake complete: watchdog off, delayed
+            // model refresh armed (the immediate refresh
+            // below can be discarded on the loading screen).
+            player.respawn_ready_sent = false;
+            player.respawn_resyncs_left = 0;
+            player.respawn_resync_at = None;
             // Survival reset (0.7.0): effects/air/fire/sleep/fall.
             // Clears effects first, then refills health to
             // `max_health()` (attribute override, no stale
             // health_boost) and hunger/saturation to vanilla.
             let cleared = player.reset_survival_on_respawn();
+            // Arm after the reset (it clears transients):
+            // delayed model refresh once the respawn
+            // loading screen has cleared.
+            player.model_refresh_at =
+                Some(Instant::now() + MODEL_REFRESH_DELAY);
             player.state.hunger = respawn_food.0;
             player.state.saturation = respawn_food.1;
             // Respawn at full max health, never hardcoded
@@ -49820,11 +51280,15 @@ impl Game {
             player.state.position = spawn;
             player.sync_state();
             // No Respawn packet here: state 2 is client->server
-            // only. Restore vitals + HUD (abilities/actor data)
-            // explicitly — the death screen hid them.
+            // only. Restore vitals + HUD (gamemode/abilities/
+            // actor data) explicitly — the death screen hid
+            // them, and a gamemode desync here is a ghost
+            // player (spectator abilities, survival HUD).
             let packets = vec![
                 set_health_packet(player.max_health().ceil()),
                 update_attributes_packet(&player.state),
+                set_player_game_type_packet(
+                    player.state.gamemode as i64),
                 update_abilities_packet_with(
                         player.runtime_id(), &player.abilities()),
                 set_actor_data_packet(&player.state),
@@ -49850,62 +51314,42 @@ impl Game {
                 player.fall_airborne = false;
             }
             self.queue_chunks(addr, true);
-        }
-        // Respawn skin/model refresh for self AND seers.
-        // Death drops the model on clients: the death
-        // screen can drop the own-skin entry, and seers get
-        // the death ActorEvent (fall-over) with no later
-        // re-add -- probe-verified: after respawn other
-        // players received only ActorEvent 18, no
-        // PlayerList/AddPlayer/PlayerSkin, so the respawned
-        // player stayed modelless/invisible to them, and
-        // the own PlayerSkin could land while the client
-        // was still on the death screen and be discarded.
-        // Send the full entry again: PlayerList ADD +
-        // PlayerSkin to self, PlayerList ADD + AddPlayer +
-        // PlayerSkin + full SetActorData to every seer in
-        // the spawn dimension. Cross-dimension respawn
-        // also gets the dimension stagger steps; this
-        // refresh is idempotent there (same entry resent).
-        {
-            let (self_packets, seer_packets) = {
-                let Some(player) = self.players.get_mut(&addr)
-                else {
-                    return;
-                };
-                player.sync_state();
-                (
-                    vec![
-                        player_list_packet(&player.state),
-                        player_skin_packet(&player.state),
-                    ],
-                    vec![
-                        player_list_packet(&player.state),
-                        add_player_packet(&player.state),
-                        player_skin_packet(&player.state),
-                        set_actor_data_packet(&player.state),
-                    ],
-                )
-            };
-            if let Some(player) = self.players.get(&addr) {
-                player.send_batch(self_packets);
-            }
-            let seers: Vec<SocketAddr> = self
-                .players
-                .values()
-                .filter(|p| {
-                    p.addr != addr
-                        && p.initialized
-                        && p.dimension == spawn_dim
-                })
-                .map(|p| p.addr)
-                .collect();
-            for seer in seers {
-                if let Some(other) = self.players.get(&seer) {
-                    other.send_batch(seer_packets.clone());
+            // Death mid-dimension-change cancelled the
+            // stagger plan before its PLAYER_SPAWN step:
+            // the client is still on that loading screen
+            // and the session heavy gate holds every
+            // PlayerList/PlayerSkin (the model) until a
+            // PLAYER_SPAWN that would otherwise never
+            // come. Re-arm the plan at FirstChunks so the
+            // spawn-ack, skin and world-actor steps run
+            // for the respawned player (probe-reproduced:
+            // ChangeDimension -> death -> same-dimension
+            // respawn sent no PlayStatus/PlayerList/
+            // PlayerSkin at all in 12s).
+            let owed = self.players.get(&addr)
+                .map(|p| p.dim_spawn_ack_owed)
+                .unwrap_or(false);
+            if owed {
+                if let Some(player) =
+                    self.players.get_mut(&addr)
+                {
+                    let now = Instant::now();
+                    player.dim_step = Some(
+                        DimensionChangeStep::FirstChunks);
+                    player.dim_started_at = Some(now);
+                    player.dim_next_at = Some(now);
+                    player.dim_target =
+                        Some((spawn_dim, spawn, true));
                 }
             }
         }
+        // Respawn skin/model refresh for self AND seers
+        // (send_model_refresh owns the packet set; the
+        // delayed repeat armed above covers this copy
+        // landing on the respawn loading screen and being
+        // discarded). Cross-dimension respawn also gets
+        // the dimension stagger steps; idempotent there.
+        self.send_model_refresh(addr);
         // Inventory/armor/offhand as they stand after death
         // drops (or keepInventory): the death-screen client
         // cannot be trusted to still show the right contents.
@@ -50323,6 +51767,11 @@ impl Game {
             }
             player.loading_screen_id += 1;
             player.dimension_change_pending = true;
+            // PLAYER_SPAWN is owed from this ChangeDimension
+            // until the FirstChunks step sends the spawn
+            // ack; death cancelling the plan must not
+            // forget it (see handle_respawn re-arm).
+            player.dim_spawn_ack_owed = true;
             let loading_id = player.loading_screen_id;
             let packets = dimension_change_initial_packets(
                 removals, dimension as i64, position, respawn,
@@ -50400,6 +51849,10 @@ impl Game {
                     if let Some(player) =
                         self.players.get_mut(&addr)
                     {
+                        // Spawn ack (PLAYER_SPAWN) is in
+                        // this batch: the owed flag clears
+                        // even if death cancels later steps.
+                        player.dim_spawn_ack_owed = false;
                         player.sync_state();
                         let packets =
                             dimension_change_spawn_packets(
@@ -59405,6 +60858,7 @@ impl Game {
     fn tick_sessions(&mut self) {
         self.tick_join_packets();
         self.tick_dimension_packets();
+        self.tick_respawn_watchdog();
         self.tick_resource_pack_transfers();
         // Expire pending verified logins (scan is bounded by
         // MAX_PENDING_AUTH) + prune the replay cache (internally
@@ -59507,17 +60961,30 @@ impl Game {
         // After 1s force the reopen.
         {
             let stuck: Vec<SocketAddr> = self.players.iter()
-                .filter(|(_, p)| p.pending_close_window_id.is_some()
-                    && p.pending_open_inventory
+                .filter(|(a, p)| p.pending_close_window_id.is_some()
+                    && (p.pending_open_inventory
+                        || self.pending_open_container.contains_key(a))
                     && self.total_ticks.saturating_sub(p.pending_close_since) > 20)
                 .map(|(a, _)| *a).collect();
             for addr in stuck {
+                let reopen_inventory = self.players.get(&addr)
+                    .map(|p| p.pending_open_inventory)
+                    .unwrap_or(false);
                 if let Some(p) = self.players.get_mut(&addr) {
                     p.pending_close_window_id = None;
                     p.pending_open_inventory = false;
                 }
                 log_line("[inventory] close ack timeout, forcing reopen".to_string());
-                self.open_main_inventory(addr);
+                if reopen_inventory {
+                    self.open_main_inventory(addr);
+                } else if let Some((cpos, kind)) =
+                    self.pending_open_container.remove(&addr)
+                {
+                    // A queued block container behind a lost
+                    // close ack stuck forever: only the main
+                    // inventory had a force-open timeout.
+                    self.do_open_container(addr, cpos, kind);
+                }
             }
         }
         // BH managed lane (EndDragonFight): re-summon
@@ -60717,7 +62184,8 @@ impl Game {
             ThornsAttacker::Player(id) => {
                 if let Some(a) = self.addr_by_runtime(id) {
                     self.damage_player_from(
-                        a, dmg as f64, "thorns", None);
+                        a, dmg as f64, "thorns", None,
+                        Some(TargetRef::Player(wearer_runtime)));
                 }
             }
             ThornsAttacker::Mob(id) => {
@@ -64777,10 +66245,12 @@ impl Game {
                 cause,
                 knockback_from,
                 knockback_strength,
+                attacker,
             } => {
                 if let Some(addr) = self.addr_by_runtime(player_id) {
                     let dealt = self.damage_player_from(
-                        addr, amount, &cause, knockback_from);
+                        addr, amount, &cause, knockback_from,
+                        attacker);
                     // Knockback only when the hit actually
                     // landed (not i-frames / shield / creative),
                     // except knockback-only events (wind burst,
@@ -64804,9 +66274,13 @@ impl Game {
                 ticks,
             } => {
                 if let Some(addr) = self.addr_by_runtime(player_id) {
-                    self.apply_effect_player(
-                        addr, &name, amplifier, ticks,
-                        Some("natural"));
+                    if name == "fire" {
+                        self.ignite_player(addr, ticks);
+                    } else {
+                        self.apply_effect_player(
+                            addr, &name, amplifier, ticks,
+                            Some("natural"));
+                    }
                 }
             }
             EntityEvent::LingeringCloud {
@@ -65008,7 +66482,9 @@ impl Game {
                                 {
                                     self.damage_player_from(
                                         a, dmg as f64,
-                                        "thorns", None);
+                                        "thorns", None,
+                                        Some(TargetRef::Mob(
+                                            target_id)));
                                 }
                             }
                             ThornsAttacker::Mob(id) => {
@@ -65302,6 +66778,22 @@ impl Game {
                 let _ = (cause, position);
             }
             EntityEvent::RemoveMob { id } => {
+                // Remember the display name briefly: a
+                // creeper/TNT removes itself before its
+                // blast, and the explosion death message
+                // still names it.
+                for dim in 0..3 {
+                    if let Some(mob) =
+                        self.dims[dim_idx(dim)].find_mob(id)
+                    {
+                        if self.removed_mob_names.len() > 512 {
+                            self.removed_mob_names.clear();
+                        }
+                        self.removed_mob_names
+                            .insert(id, mob.display_name());
+                        break;
+                    }
+                }
                 for dim in 0..3 {
                     // POI must_use: release tickets in
                     // whichever dimension holds them
@@ -67723,7 +69215,7 @@ impl Game {
         let ctx = self.tick_context();
         let views = self.player_views();
         let world = self.world.clone();
-        let events = {
+        let mut events = {
             let mobs = &mut self.dims[dim_idx(dim)].mobs;
             entities::explode(
                 mobs,
@@ -67739,6 +69231,21 @@ impl Game {
                 &mut self.rng,
             )
         };
+        // Bed / respawn-anchor blast (block.explode with
+        // no entity source): vanilla death message is
+        // [Intentional Game Design], not "blew up".
+        if kind == Some("block.explode") {
+            for event in &mut events {
+                if let EntityEvent::PlayerDamage {
+                    cause, ..
+                } = event
+                {
+                    if cause == "explosion" {
+                        *cause = "bad_respawn_point".into();
+                    }
+                }
+            }
+        }
         self.apply_entity_events(events);
         // Sculk: explosion is a sourceless vibration
         // (frequency 15), blamed on nobody.
@@ -68644,7 +70151,7 @@ impl Game {
                                 runtime, pos, adim, Some(addr));
                         }
                     }
-                    let result = inventory::gameplay::melee_attack(
+                    let mut result = inventory::gameplay::melee_attack(
                         view.held_item.as_deref(),
                         &enchants,
                         critical,
@@ -68653,6 +70160,20 @@ impl Game {
                         view.weakness,
                         "player",
                     );
+                    // Mace smash bonus (fall + Density).
+                    let breach = if view.held_item.as_deref()
+                        == Some("minecraft:mace") && !aground
+                    {
+                        result.damage +=
+                            inventory::items::mace_fall_bonus(
+                                view.fall_distance)
+                            + inventory::items::mace_density_bonus(
+                                inventory::gameplay::enchant_level(
+                                    &enchants, "density"),
+                                view.fall_distance);
+                        inventory::gameplay::enchant_level(
+                            &enchants, "breach")
+                    } else { 0 };
                     self.swing_arm(addr);
                     // Axe vs raised shield: disable 100 ticks.
                     let axe = view.held_item.as_deref()
@@ -68715,9 +70236,11 @@ impl Game {
                         ),
                         _ => (mob_id, 0, [0; 4]),
                     };
-                    let dealt = self.damage_player_from(
+                    let dealt = self.damage_player_from_breach(
                         target, result.damage, "player",
-                        Some(apos3));
+                        Some(apos3),
+                        Some(TargetRef::Player(attacker_runtime)),
+                        breach);
                     if dealt > 0.0 {
                         self.thorns_retaliate_player(
                             target,
@@ -68738,6 +70261,7 @@ impl Game {
                             self.ignite_player(
                                 target, result.fire_ticks);
                         }
+                        self.mace_smash(addr, adim);
                         if amode == 0 {
                             self.damage_held(addr, 1);
                         }
@@ -68956,18 +70480,21 @@ impl Game {
         }
         let ctx = self.tick_context();
         let world = self.world.clone();
-        let events = {
+        let (hit, events) = {
             let Some(mob) = self.dims[dim_idx(dim)]
                 .find_mob_mut(mob_id)
             else {
                 return;
             };
-            let (_hit, events) =
+            let (hit, events) =
                 entities::player_attack_mob(mob, &view, &ctx, Some(&*world));
-            events
+            (hit, events)
         };
         self.swing_arm(addr);
         self.apply_entity_events(events);
+        if hit {
+            self.mace_smash(addr, dim);
+        }
     }
 
     /// Lane 30 entity.interact after: fired ONLY once a
@@ -72489,7 +74016,18 @@ impl Game {
             }
             Effect::Kill { target } => {
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
-                    self.kill_player(addr, None);
+                    let username = self.players.get(&addr)
+                        .map(|p| p.username().to_string())
+                        .unwrap_or_default();
+                    self.kill_player(
+                        addr,
+                        DeathMessage::vanilla(
+                            "death.attack.generic",
+                            vec![username],
+                        ),
+                        "kill",
+                        None,
+                    );
                 } else {
                     // Mob target.
                     let ctx = self.tick_context();
@@ -72508,14 +74046,28 @@ impl Game {
                 target,
                 amount,
                 cause,
+                damager,
             } => {
+                let attacker = damager.map(|id| {
+                    if self.addr_by_runtime(id as i64).is_some() {
+                        TargetRef::Player(id as i64)
+                    } else {
+                        TargetRef::Mob(id as i64)
+                    }
+                });
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
-                    self.damage_player(addr, amount as f64, &cause);
+                    self.damage_player_from(
+                        addr,
+                        amount as f64,
+                        &cause,
+                        None,
+                        attacker,
+                    );
                 } else {
                     self.apply_entity_event(EntityEvent::MobDamage {
                         target_id: target as i64,
                         amount: amount as f64,
-                        source: None,
+                        source: attacker,
                         cause,
                         knockback: None,
                     });
@@ -72523,17 +74075,10 @@ impl Game {
             }
             Effect::SetHealth { target, health } => {
                 if let Some(addr) = self.addr_by_runtime(target as i64) {
-                    let player = self.players.get_mut(&addr).unwrap();
-                    player.state.health = health;
-                    if health > 0.0 {
-                        player.dead = false;
-                    }
-                    player.sync_state();
-                    let packets = vec![
-                        set_health_packet(health.ceil()),
-                        update_attributes_packet(&player.state),
-                    ];
-                    player.send_batch(packets);
+                    // /data Health: 0 is a death with the
+                    // full death screen, not health=0 with
+                    // dead=false and a dead respawn button.
+                    self.apply_set_health(addr, health);
                 }
             }
             Effect::ApplyEffect {
@@ -74323,6 +75868,168 @@ mod worker_d_tests {
             .runtime_id("minecraft:glowstone", &[]);
         assert_eq!(table.get(glow).map(|c| c.1), Some(15));
         assert_eq!(table.get(i32::MAX), None);
+    }
+
+    #[test]
+    fn vanilla_death_message_causes() {
+        let zombie = DeathAttacker {
+            name: "Zombie".into(),
+            is_player: false,
+            item: None,
+        };
+        let steve = DeathAttacker {
+            name: "Steve".into(),
+            is_player: true,
+            item: Some("Excalibur".into()),
+        };
+        let case = |cause: &str,
+                    amount: f64,
+                    attacker: Option<&DeathAttacker>,
+                    recent: Option<&DeathAttacker>| {
+            vanilla_death_message(
+                "Alex", cause, amount, attacker, recent,
+            )
+        };
+        // Environmental causes: exact vanilla keys + plain.
+        for (cause, key, plain) in [
+            ("drown", "death.attack.drown", "Alex drowned"),
+            ("in_fire", "death.attack.inFire",
+             "Alex went up in flames"),
+            ("on_fire", "death.attack.onFire",
+             "Alex burned to death"),
+            ("lava", "death.attack.lava",
+             "Alex tried to swim in lava"),
+            ("suffocation", "death.attack.inWall",
+             "Alex suffocated in a wall"),
+            ("void", "death.attack.outOfWorld",
+             "Alex fell out of the world"),
+            ("starve", "death.attack.starve",
+             "Alex starved to death"),
+            ("wither", "death.attack.wither",
+             "Alex withered away"),
+            ("cactus", "death.attack.cactus",
+             "Alex was pricked to death"),
+            ("sweet_berry_bush", "death.attack.sweetBerry",
+             "Alex was poked to death by a sweet berry bush"),
+            ("explosion", "death.attack.explosion",
+             "Alex blew up"),
+            ("bad_respawn_point",
+             "death.attack.explosion.by.bed",
+             "Alex was killed by [Intentional Game Design]"),
+            ("magic", "death.attack.magic",
+             "Alex was killed by magic"),
+            ("freeze", "death.attack.freeze",
+             "Alex froze to death"),
+            ("magma", "death.attack.magma",
+             "Alex discovered the floor was lava"),
+            ("fireworks", "death.attack.fireworks",
+             "Alex went off with a bang"),
+            ("sonic_boom", "death.attack.sonicBoom",
+             "Alex was obliterated by a sonically-charged \
+              shriek"),
+            ("none", "death.attack.generic", "Alex died"),
+            ("kill", "death.attack.generic", "Alex died"),
+        ] {
+            let m = case(cause, 100.0, None, None);
+            assert_eq!(m.key, key, "{cause}");
+            assert_eq!(m.params, vec!["Alex".to_string()]);
+            assert_eq!(m.plain, plain, "{cause}");
+        }
+        // Fall height classes + assist variant.
+        assert_eq!(
+            case("fall", 1.0, None, None).key,
+            "death.attack.fall"
+        );
+        assert_eq!(
+            case("fall", 9.0, None, None).key,
+            "death.fell.accident.generic"
+        );
+        let m = case("fall", 9.0, None, Some(&steve));
+        assert_eq!(m.key, "death.fell.assist.item");
+        assert_eq!(
+            m.plain,
+            "Alex was doomed to fall by Steve using Excalibur"
+        );
+        // Recent attacker environmental variants.
+        assert_eq!(
+            case("lava", 4.0, None, Some(&zombie)).plain,
+            "Alex tried to swim in lava to escape Zombie"
+        );
+        assert_eq!(
+            case("drown", 2.0, None, Some(&zombie)).key,
+            "death.attack.drown.player"
+        );
+        // Entity / player / projectile attribution + item.
+        assert_eq!(
+            case("zombie", 3.0, Some(&zombie), None).plain,
+            "Alex was slain by Zombie"
+        );
+        assert_eq!(
+            case("zombie", 3.0, None, None).plain,
+            "Alex was slain by Zombie",
+            "mob short name is the fallback attribution"
+        );
+        assert_eq!(
+            case("player", 7.0, Some(&steve), None).plain,
+            "Alex was slain by Steve using Excalibur"
+        );
+        assert_eq!(
+            case("arrow", 5.0, Some(&zombie), None).plain,
+            "Alex was shot by Zombie"
+        );
+        assert_eq!(
+            case("arrow", 5.0, None, None).plain,
+            "Alex was slain by Arrow"
+        );
+        assert_eq!(
+            case("trident", 8.0, Some(&steve), None).key,
+            "death.attack.trident"
+        );
+        assert_eq!(
+            case("explosion", 20.0, Some(&zombie), None).plain,
+            "Alex was blown up by Zombie"
+        );
+        assert_eq!(
+            case("thorns", 2.0, Some(&steve), None).plain,
+            "Alex was killed trying to hurt Steve"
+        );
+        assert_eq!(
+            case("wither", 8.0, Some(&zombie), None).plain,
+            "Alex was slain by Zombie",
+            "wither skull direct hit, not the effect"
+        );
+        assert_eq!(
+            case("indirect_magic", 6.0, Some(&zombie), None)
+                .plain,
+            "Alex was killed by Zombie using magic"
+        );
+        assert_eq!(
+            case("cave_spider", 2.0, None, None).plain,
+            "Alex was slain by Cave Spider"
+        );
+    }
+
+    #[test]
+    fn stack_custom_name_reads_display_name() {
+        // LE-NBT root {display: {Name: "Excalibur"}}.
+        let mut nbt = vec![10, 0, 0];
+        nbt.extend_from_slice(&[10, 7, 0]);
+        nbt.extend_from_slice(b"display");
+        nbt.extend_from_slice(&[8, 4, 0]);
+        nbt.extend_from_slice(b"Name");
+        nbt.extend_from_slice(&[9, 0]);
+        nbt.extend_from_slice(b"Excalibur");
+        nbt.extend_from_slice(&[0, 0]);
+        let mut stack =
+            ItemStack::new("minecraft:diamond_sword", 1, 0);
+        assert_eq!(stack_custom_name(&stack), None);
+        stack.nbt = Some(nbt);
+        assert_eq!(
+            stack_custom_name(&stack).as_deref(),
+            Some("Excalibur")
+        );
+        stack.nbt = Some(vec![10, 0]);
+        assert_eq!(stack_custom_name(&stack), None);
     }
 
     #[test]

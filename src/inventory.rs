@@ -4404,6 +4404,20 @@ impl Inventory {
         )
     }
 
+    /// Mace Breach: armor effectiveness scaled by factor
+    /// (1 - 0.15/level) before the vanilla reduction chain.
+    pub fn damage_after_armor_breach(&self, amount: f64,
+                                     resistance: i32,
+                                     factor: f64) -> f64 {
+        gameplay::damage_after_armor(
+            amount,
+            (self.armor_points() as f64 * factor).round() as i32,
+            self.armor_toughness_total() * factor,
+            self.protection_epf_total("generic"),
+            resistance,
+        )
+    }
+
     /// Enchantment level on one armor piece (0 helmet .. 3 boots).
     /// Worn pieces only (`worn_piece`): reading the raw cell let
     /// a ghost (count<=0) or wrong-slot piece grant soul_speed /
