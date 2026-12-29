@@ -2088,6 +2088,14 @@ impl Default for TickConfig {
     }
 }
 
+/// Effective per-section random tick count for the live
+/// `randomtickspeed` gamerule value. Vanilla: <= 0 disables
+/// random ticks, values above 4096 are capped at 4096 by the
+/// command, and the tick engine's effective ceiling is 1000.
+pub fn effective_random_tick_speed(raw: i64) -> i32 {
+    raw.clamp(0, 1000) as i32
+}
+
 /// Per-tick environment the coordinator supplies.
 #[derive(Clone, Copy, Debug)]
 pub struct TickCtx {
@@ -8044,6 +8052,17 @@ mod tests_bonemeal_composter {
 mod tests {
     use super::*;
 
+    #[test]
+    fn gamerule_random_tick_speed_effective_clamp() {
+        assert_eq!(effective_random_tick_speed(i64::MIN), 0);
+        assert_eq!(effective_random_tick_speed(-1), 0);
+        assert_eq!(effective_random_tick_speed(0), 0);
+        assert_eq!(effective_random_tick_speed(1), 1);
+        assert_eq!(effective_random_tick_speed(1000), 1000);
+        assert_eq!(effective_random_tick_speed(1001), 1000);
+        assert_eq!(effective_random_tick_speed(4096), 1000);
+    }
+
     // Shared by the sibling test modules below (BH wave3
     // dedup: tests_bh_lane12's near-identical local `W` was
     // deleted in favour of this one).
@@ -10744,6 +10763,23 @@ impl LightCache {
                 && sy.contains(&key.3) && cz.contains(&key.4))
         });
     }
+    /// Drop every cached section a newly arrived chunk can
+    /// affect: light travels at most 15 blocks, so sections in
+    /// the chunk column and its 8 neighbours, at every height.
+    /// Sections computed while that chunk was unloaded read its
+    /// cells as air (cached-only light reads); without this they
+    /// would keep serving the air-margin light after the real
+    /// terrain (a roof, a torch) arrived.
+    pub fn invalidate_chunk(&self, dim: i32, cx: i32, cz: i32) {
+        self.generation.fetch_add(1, AtomicOrdering::Relaxed);
+        let mut sections = self.lock_sections();
+        if sections.is_empty() { return; }
+        sections.retain(|key, _| {
+            !(key.1 == dim
+                && (cx - 1..=cx + 1).contains(&key.2)
+                && (cz - 1..=cz + 1).contains(&key.4))
+        });
+    }
     /// Drop everything (world reload / dimension reset).
     pub fn invalidate_all(&self) {
         self.generation.fetch_add(1, AtomicOrdering::Relaxed);
@@ -11324,6 +11360,17 @@ mod tests_bh_lane12 {
         assert!(lw.has_light_engine());
         assert_eq!(lw.block_light(0, (0, 64, 0)), 14);
         assert_eq!(lw.sky_light(0, (0, 64, 0)), 15);
+        // A chunk arriving next door drops sections computed
+        // against its air margin; a far chunk does not.
+        cache.invalidate_chunk(0, 5, 5);
+        assert_eq!(cache.channels(&w, 0, (0, 64, 0)), (15, 14));
+        w.put((1, 64, 0), "minecraft:stone");
+        // Still the cached section until invalidation...
+        assert_eq!(cache.channels(&w, 0, (1, 64, 0)).1, 13);
+        cache.invalidate_chunk(0, 1, 0);
+        // ...then the recompute sees the stone cell itself
+        // (opaque: no block light inside it).
+        assert_eq!(cache.channels(&w, 0, (1, 64, 0)).1, 0);
     }
 
     #[test]
