@@ -12,6 +12,8 @@ final class Homes extends PluginBase {
     private const KV_PREFIX = "homes:";
     private const NAME_MAX = 16;
     private const MOVE_LIMIT = 1.5;
+    private const MENU_LIMIT = 100;
+    private const LIST_LIMIT = 50;
 
     private int $maxHomes = 3;
     private int $warmupSeconds = 3;
@@ -94,7 +96,9 @@ final class Homes extends PluginBase {
         if ($raw !== "") {
             $name = $this->normalizeName($raw);
             if ($name === null || !isset($homes[$name])) {
-                return $this->msg("&cHome &f{$raw}&c not found. Use /homes to list your homes.");
+                return $this->msg(
+                    "&cHome &f" . $this->shownName($raw) . "&c not found. Use /homes to list your homes."
+                );
             }
             return $this->startTeleport($sender, $name, $homes[$name]);
         }
@@ -118,7 +122,9 @@ final class Homes extends PluginBase {
         $name = $this->normalizeName($raw);
         $homes = $this->loadHomes($sender->name);
         if ($name === null || !isset($homes[$name])) {
-            return $this->msg("&cHome &f{$raw}&c not found. Use /homes to list your homes.");
+            return $this->msg(
+                "&cHome &f" . $this->shownName($raw) . "&c not found. Use /homes to list your homes."
+            );
         }
         unset($homes[$name]);
         $this->saveHomes($sender->name, $homes);
@@ -136,10 +142,17 @@ final class Homes extends PluginBase {
             return $this->msg("&7You have no homes. Use /sethome [name] to set one.");
         }
         ksort($homes);
-        $sender->sendMessage($this->msg("&bYour homes (&f" . count($homes) . "&b):"));
-        foreach ($homes as $name => $home) {
+        $total = count($homes);
+        $sender->sendMessage($this->msg("&bYour homes (&f{$total}&b):"));
+        foreach (array_slice($homes, 0, self::LIST_LIMIT, true) as $name => $home) {
             $sender->sendMessage(
                 $this->msg("&7- &f{$name} &7" . $this->coords($home))
+            );
+        }
+        if ($total > self::LIST_LIMIT) {
+            $more = $total - self::LIST_LIMIT;
+            $sender->sendMessage(
+                $this->msg("&7... and &f{$more}&7 more. Use /home <name> to go to one.")
             );
         }
         return "";
@@ -155,6 +168,11 @@ final class Homes extends PluginBase {
     private function openMenu(Player $sender, array $homes): string {
         $names = array_keys($homes);
         sort($names);
+        if (count($names) > self::MENU_LIMIT) {
+            return $this->msg(
+                "&eYou have too many homes for the menu. Use &f/home <name>&e."
+            );
+        }
         $buttons = [];
         foreach ($names as $name) {
             $buttons[] = "{$name}  (" . $this->coords($homes[$name]) . ")";
@@ -174,7 +192,10 @@ final class Homes extends PluginBase {
                 }
                 $name = (string)$names[$index];
                 try {
-                    $this->startTeleport($player, $name, $homes[$name]);
+                    $reply = $this->startTeleport($player, $name, $homes[$name]);
+                    if ($reply !== "") {
+                        $player->sendMessage($reply);
+                    }
                 } catch (\Throwable) {
                 }
             }
@@ -219,7 +240,10 @@ final class Homes extends PluginBase {
                     $this->tell($key, $this->msg("&eTeleport to &f{$name}&e cancelled: dimension changed."));
                     return;
                 }
-                $this->teleportNow(new Player($this, $record), $name, $home);
+                $reply = $this->teleportNow(new Player($this, $record), $name, $home);
+                if ($reply !== "") {
+                    $this->tell($key, $reply);
+                }
             },
             $this->warmupSeconds * 20
         );
@@ -287,13 +311,33 @@ final class Homes extends PluginBase {
         return $name;
     }
 
+    private function shownName(string $raw): string {
+        $raw = trim($raw);
+        return strlen($raw) > 32 ? substr($raw, 0, 32) . "..." : $raw;
+    }
+
     private function loadConfig(): void {
         $c = $this->getConfig();
-        $this->maxHomes = max(0, (int)($c["max_homes"] ?? 3));
-        $this->warmupSeconds = max(0, min(60, (int)($c["warmup_seconds"] ?? 3)));
-        $this->cooldownSeconds = max(0, min(3600, (int)($c["cooldown_seconds"] ?? 10)));
+        $this->maxHomes = $this->configInt($c, "max_homes", 3, 0, 1000);
+        $this->warmupSeconds = $this->configInt($c, "warmup_seconds", 3, 0, 60);
+        $this->cooldownSeconds = $this->configInt($c, "cooldown_seconds", 10, 0, 3600);
         $name = $this->normalizeName((string)($c["default_home_name"] ?? "home"));
         $this->defaultName = $name ?? "home";
+    }
+
+    /** Read an integer config key; a missing or malformed value uses the default. */
+    private function configInt(array $c, string $key, int $default, int $min, int $max): int {
+        $v = $c[$key] ?? null;
+        if (is_int($v)) {
+            $n = $v;
+        } elseif (is_float($v) && is_finite($v)) {
+            $n = (int)$v;
+        } elseif (is_string($v) && preg_match('/^-?\d+$/', trim($v)) === 1) {
+            $n = (int)trim($v);
+        } else {
+            $n = $default;
+        }
+        return max($min, min($max, $n));
     }
 
     private function loadHomes(string $player): array {
@@ -302,7 +346,35 @@ final class Homes extends PluginBase {
         } catch (\Throwable) {
             return [];
         }
-        return is_array($value) ? $value : [];
+        if (!is_array($value)) {
+            return [];
+        }
+        $homes = [];
+        foreach ($value as $name => $home) {
+            $key = $this->normalizeName((string)$name);
+            if ($key === null || !is_array($home)) {
+                continue;
+            }
+            $x = $home["x"] ?? null;
+            $y = $home["y"] ?? null;
+            $z = $home["z"] ?? null;
+            if (!is_numeric($x) || !is_numeric($y) || !is_numeric($z)) {
+                continue;
+            }
+            $fx = (float)$x;
+            $fy = (float)$y;
+            $fz = (float)$z;
+            if (!is_finite($fx) || !is_finite($fy) || !is_finite($fz)) {
+                continue;
+            }
+            $homes[$key] = [
+                "x" => $fx,
+                "y" => $fy,
+                "z" => $fz,
+                "dimension" => (int)($home["dimension"] ?? 0),
+            ];
+        }
+        return $homes;
     }
 
     private function saveHomes(string $player, array $homes): void {
